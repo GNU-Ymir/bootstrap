@@ -24,7 +24,7 @@ check lives:
 | Range | Stage | Catalogue | Live codes |
 |---|---|---|---|
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
-| `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 17 |
+| `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 37 |
 | `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 313 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
@@ -91,6 +91,8 @@ deliberately carry no code, and have no page here.
 | [E2019](E2019.md) | `MOD_WITHOUT_ROOT` | module <> is declared neither a child nor a sibling |
 | [E2020](E2020.md) | `EMPTY_TAG_LIST` | a tag list names at least one tag |
 | [E2021](E2021.md) | `UNEXPECTED_TAGS` | unexpected tag list <> |
+| [E2022](E2022.md) | `UNNAMED_PROTECTED_USE` | a protection applies to the name of a use, but this use binds none |
+| [E2023](E2023.md) | `PUBLIC_USE_GROUP` | a public use binds its name to a single path, neither a brace group nor a wildcard |
 
 ## E3xxx -- declaration
 

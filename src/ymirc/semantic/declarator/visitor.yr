@@ -350,7 +350,7 @@ pub class Declarator {
                 return self.declareGlobalVar(gl, alias parent, protection-> protection);
             }
             u: &UseDecl => {
-                return self.declareUse(u, alias parent);
+                return self.declareUse(u, alias parent, protection-> protection);
             }
             u: &UnitTestDecl => {
                 return self.declareUnitTest(u, alias parent);
@@ -550,19 +550,26 @@ pub class Declarator {
      * Declares a `use` statement.
      *
      * @params:
-     *   - use_:   the `use` declaration to process
-     *   - parent: the symbol into which the imported module is introduced
+     *   - use_:       the `use` declaration to process
+     *   - parent:     the symbol into which the imported module is introduced
+     *   - protection: the protection of the name a named `use` binds
      *
      * @returns: EMPTY_SYMBOL
      *
      * @behavior:
-     *   Registers a `use` declaration under the given parent symbol. The actual
-     *   resolution of the imported module is performed later during the
-     *   finalization phase.
+     *   Registers a `use` declaration under the given parent symbol. A named `use`
+     *   also declares the name it binds, so that the scopes finalized before its
+     *   own can reach it when it is public. The actual resolution of the path is
+     *   performed later during the finalization phase.
      *
      */
-    fn declareUse(self, use_: &UseDecl, dmut parent: &Symbol)-> dmut &Symbol {
+    fn declareUse(self, use_: &UseDecl, dmut parent: &Symbol, protection: Protection = Protection::PRIVATE)-> dmut &Symbol {
         parent:.insertUse(use_);
+        if (!use_.name.isEof) {
+            let dmut al = alias self.getOrDeclareUseAlias(alias parent, use_.name, protection);
+            al:.insertDecl(use_);
+        }
+
         alias EMPTY_SYMBOL
     }
 
@@ -2777,7 +2784,16 @@ pub class Declarator {
         let uses = sym.useDecls;
         for i in 0us .. uses.len {
             {
-                self:.finalizeUse(alias sym, uses[i]);
+                if (uses[i].name.isEof) {
+                    self:.finalizeUse(alias sym, uses[i]);
+                } else {
+                    let dmut al = alias self.findUseAlias(alias sym, uses[i].name);
+                    if (al.decls[0] is uses[i]) { // the paths of a brace group are resolved and reported at once
+                        self:.resolveUseAlias(alias al);
+                        if (al.errors.len == 1us) throw al.errors[0];
+                        if (al.errors.len != 0us) throw copy ErrorMsg::list(al.errors);
+                    }
+                }
             } catch {
                 err: &ErrorMsg => { errors ~= [err]; }
             }
@@ -2802,8 +2818,8 @@ pub class Declarator {
     }
 
     /**
-     * Finalizes a `use` declaration by resolving its path and attaching the
-     * referenced modules to the parent scope.
+     * Finalizes an unnamed `use` declaration by resolving its path and attaching
+     * the referenced modules to the parent scope.
      *
      * @params:
      *   - parent:    the symbol receiving the imported modules
@@ -2815,8 +2831,7 @@ pub class Declarator {
      *   lookup path. The path is then resolved either from the root module
      *   (`use_.isRoot = true`) or from the current parent scope. Resolution
      *   yields one or more modules, each of which is attached via `useModule`
-     *   to the parent scope, or, when the `use` is named, to the alias scope
-     *   that name is bound to.
+     *   to the parent scope.
      *
      *   The function delegates the actual resolution to the lower-level
      *   `finalizeUse` routine, which performs module lookup, ambiguity handling,
@@ -2839,16 +2854,10 @@ pub class Declarator {
             self:.finalizeUse(alias parent, p, useP, throwSelf)
         };
 
-        let dmut receiver = if (use_.name.isEof) {
-            alias parent
-        } else {
-            self:.getOrDeclareUseAlias(alias parent, use_.name)
-        };
-
         let mut imported: [&Symbol] = [];
         for i in 0us .. modules.len {
             let dmut m = alias modules[i];
-            receiver:.useModule(m.path.asStdPath(), alias m);
+            parent:.useModule(m.path.asStdPath(), alias m);
             imported ~= [m];
         }
 
@@ -2857,13 +2866,88 @@ pub class Declarator {
             let loc = self.getPathIndexLoc(useP, parts.len - 1us);
             let pathStr = self.toUsePathStr(p, use_.isRoot);
 
-            if (use_.name.isEof) {
-                let isWildcard = parts[$ - 1us] == Keys::UNDER;
-                let recorded = if (isWildcard) { self.withGlobbedModules(imported) } else { imported };
-                parent:.insertImport(copy ImportInfo(loc, pathStr, isWildcard, recorded));
-            } else { // a named use is only ever reached through the name it binds
-                parent:.insertImport(copy ImportInfo(loc, pathStr, false, copy [receiver]));
+            let isWildcard = parts[$ - 1us] == Keys::UNDER;
+            let recorded = if (isWildcard) { self.withGlobbedModules(imported) } else { imported };
+            parent:.insertImport(copy ImportInfo(loc, pathStr, isWildcard, recorded));
+        }
+    }
+
+    /**
+     * Resolves the paths of a named `use`, binding what they resolved to to its name.
+     *
+     * @params:
+     *   - al: the name a named `use` binds
+     *
+     * @behavior:
+     *   The name binds every symbol the paths end on: the modules are attached to
+     *   it as imports, the other symbols (a class, a function, ...) as its targets.
+     *   It is resolved once, when the scope declaring it is finalized, or earlier
+     *   when it is public and the path of another scope reaches it first. It is
+     *   flagged as resolved before its paths are, so a path reaching it back finds
+     *   it empty instead of resolving it again.
+     *
+     *   The errors are kept by the alias, and reported by the finalization of the
+     *   scope declaring it, whichever resolved it.
+     *
+     *   A public name is an export, so it is never recorded as an import that could
+     *   be reported unused.
+     */
+    fn resolveUseAlias(mut self, dmut al: &UseAliasSymbol) {
+        if (al.isResolved) return;
+        al:.setResolved();
+
+        let dmut parent = alias al.referent;
+        let mut errors: [&ErrorMsg] = [];
+        {
+            self.checkUseAliasName(parent, al);
+            for use_ in al.decls {
+                {
+                    self:.bindUsePath(alias parent, alias al, use_);
+                } catch {
+                    err: &ErrorMsg => { errors ~= [err]; }
+                }
             }
+        } catch {
+            err: &ErrorMsg => { errors ~= [err]; }
+        }
+
+        al:.setErrors(errors);
+    }
+
+    /**
+     * Resolves a path of a named `use`, and binds what it resolved to to its name.
+     *
+     * @params:
+     *   - parent: the symbol declaring the named `use`
+     *   - al:     the name the `use` binds
+     *   - use_:   the path to resolve, one of the paths of 'al'
+     *
+     * @throws:
+     *   ErrorMsg if the path cannot be resolved.
+     */
+    fn bindUsePath(mut self, dmut parent: &Symbol, dmut al: &UseAliasSymbol, use_: &UseDecl)
+        throws ErrorMsg
+    {
+        let useP = use_.path;
+        let p = self.toPath(useP);
+
+        let dmut found = if (use_.isRoot) {
+            self:.finalizeUse(alias self._root, p, useP, true, named-> true)
+        } else {
+            self:.finalizeUse(alias parent, p, useP, true, named-> true)
+        };
+
+        for i in 0us .. found.len {
+            if let dmut m: &ModuleSymbol = alias found[i] {
+                al:.useModule(m.path.asStdPath(), alias m);
+            } else {
+                al:.insertTarget(alias found[i]);
+            }
+        }
+
+        if (found.len != 0us && al.protection != Protection::PUBLIC) { // a named use is only ever reached through the name it binds
+            let loc = self.getPathIndexLoc(useP, p.parts().len - 1us);
+            parent:.insertImport(copy ImportInfo(loc, self.toUsePathStr(p, use_.isRoot), false, copy [al]));
         }
     }
 
@@ -2894,35 +2978,71 @@ pub class Declarator {
     }
 
     /**
-     * Retrieves the scope bound to a `use` name in `parent`, declaring it if the
-     * name is not bound yet.
+     * Retrieves the name a `use` binds in `parent`, declaring it if the `use` did
+     * not declare it yet.
      *
      * @params:
-     *   - parent: the symbol declaring the named `use`
-     *   - name:   the name the `use` binds its result to
+     *   - parent:     the symbol declaring the named `use`
+     *   - name:       the name the `use` binds its result to
+     *   - protection: the protection of the name
      *
      * @returns:
-     *   The alias scope, shared by the paths a single `use` expanded to. Those
-     *   carry the very same name, which is what tells them apart from a second
-     *   `use` writing the same name.
-     *
-     * @throws:
-     *   ErrorMsg if `parent` already binds that name, whether to another `use`
-     *   or to a declaration.
+     *   The alias, shared by the paths a single `use` expanded to. Those carry the
+     *   very same name, which is what tells them apart from a second `use` writing
+     *   the same name.
      */
-    fn getOrDeclareUseAlias(mut self, dmut parent: &Symbol, name: &Word)-> dmut &Symbol
-        throws ErrorMsg
-    {
+    fn getOrDeclareUseAlias(self, dmut parent: &Symbol, name: &Word, protection: Protection)-> dmut &UseAliasSymbol {
         let dmut aliases = alias parent:.getUseAliases();
         for i in 0us .. aliases.len {
             if (aliases[i].loc is name) { // same `use`, the paths of a brace group share their name
-                return alias aliases[i];
+                if let dmut al: &UseAliasSymbol = alias aliases[i] { return alias al; }
             }
+        }
 
-            if (aliases[i].loc.str == name.str) {
+        let dmut al = copy UseAliasSymbol(name, protection-> protection);
+        parent:.insertUseAlias(alias al);
+
+        return alias al;
+    }
+
+    /**
+     * @params:
+     *   - parent: the symbol declaring the named `use`
+     *   - name:   the name the `use` binds
+     * @returns: the alias the `use` declared for 'name'
+     */
+    fn findUseAlias(self, dmut parent: &Symbol, name: &Word)-> dmut &UseAliasSymbol {
+        let dmut aliases = alias parent:.getUseAliases();
+        for i in 0us .. aliases.len {
+            if (aliases[i].loc is name) {
+                if let dmut al: &UseAliasSymbol = alias aliases[i] { return alias al; }
+            }
+        }
+
+        panic;
+    }
+
+    /**
+     * Checks that the name of a named `use` is bound by no other `use` declared
+     * before it, nor by a declaration of the scope.
+     *
+     * @params:
+     *   - parent: the symbol declaring the named `use`
+     *   - al:     the name the `use` binds
+     *
+     * @throws:
+     *   ErrorMsg if `parent` already binds that name.
+     */
+    fn checkUseAliasName(self, parent: &Symbol, al: &UseAliasSymbol)
+        throws ErrorMsg
+    {
+        let name = al.loc;
+        for o in parent.useAliases {
+            if (o is al) break;
+            if (o.loc.str == name.str) {
                 throw copy ErrorMsg::fatal(name,
                                            format(DeclareErrorMessage::SHADOWING_DECL, name.str),
-                                           notes-> copy [copy ErrorMsg::note(aliases[i].loc, DeclareErrorMessage::DECLARED_HERE)]);
+                                           notes-> copy [copy ErrorMsg::note(o.loc, DeclareErrorMessage::DECLARED_HERE)]);
             }
         }
 
@@ -2932,11 +3052,6 @@ pub class Declarator {
                                        format(DeclareErrorMessage::SHADOWING_DECL, name.str),
                                        notes-> copy [copy ErrorMsg::note(syms[0].loc, DeclareErrorMessage::DECLARED_HERE)]);
         }
-
-        let dmut al = copy UseAliasSymbol(name);
-        parent:.insertUseAlias(alias al);
-
-        return alias al;
     }
 
     /**
@@ -2947,10 +3062,14 @@ pub class Declarator {
      *   - p:        the normalized lookup path
      *   - useP:     the syntactic path expression(for diagnostics)
      *   - throwSelf: whether importing the parent module itself should produce an error
+     *   - named:    whether the path is the one of a named `use`, which also binds the
+     *               symbols that are not modules
      *
      * @returns:
-     *   The list of modules reached by the path. Each module is returned as a
-     *   mutable symbol suitable for registration in the caller.
+     *   The list of modules reached by the path, followed, for a named `use` whose
+     *   path does not end with `_`, by the other symbols named like its last segment.
+     *   Each symbol is returned as a mutable symbol suitable for registration in the
+     *   caller. A named `use` the path ends on stands for what it binds.
      *
      * @behavior:
      *   Resolves the path `p` step by step:
@@ -2966,21 +3085,23 @@ pub class Declarator {
      *     parent module itself would otherwise be a self-import.</li>
      *
      *   <li> If a path component exists but does not refer to a module, an error is
-     *     reported with diagnostics pointing to the failing segment.</li>
+     *     reported with diagnostics pointing to the failing segment, unless it is the
+     *     last one of a named `use`.</li>
      *
      *   <li> Self-imports raise a warning, unless they occur through a wildcard
      *     import or `throwSelf` is disabled, in which case they are silent.</li>
      *   </ul>
      *   After resolution, all reachable modules are returned as mutable symbols.
-     *   If no module is ultimately selected(and no wildcard was used), the path
-     *   is considered invalid and an error is reported.
+     *   If no module is ultimately selected(and no wildcard was used), nor any other
+     *   symbol for a named `use`, the path is considered invalid and an error is
+     *   reported.
      *
      * @throws:
      *   ErrorMsg if any path component cannot be resolved, if a non-module is
      *   encountered where a module is required, if protection rules forbid
      *   access, or if a disallowed self-import occurs.
      */
-    fn finalizeUse(mut self, dmut parent: &Symbol, p: Path, useP: &Expression, throwSelf: bool)-> dmut[&ModuleSymbol]
+    fn finalizeUse(mut self, dmut parent: &Symbol, p: Path, useP: &Expression, throwSelf: bool, named: bool = false)-> dmut[&Symbol]
         throws ErrorMsg
     {
         let mut root = self:.getGlobal(p.root(), parent); // absolute access to the root of the path
@@ -3020,7 +3141,7 @@ pub class Declarator {
 
                     match module {
                         m: &ModuleSymbol => { // there can be only one module with a given name in another module, otherwise error would have been thrown during module declaration
-                            root = self.getLocalFromContext(parts[i], parent, m); // relative access, while ensuring protection access
+                            root = self:.getLocalFromContext(parts[i], parent, m); // relative access, while ensuring protection access
                             if (root.len == 0us) { // no module named parts[i] in current module
                                 let errLoc = self.getPathIndexLoc(useP, i);
                                 throw copy ErrorMsg::fatal(errLoc, format(DeclareErrorMessage::NO_MODULE_NAMED, parts[i], m.path.toStr()),
@@ -3040,13 +3161,18 @@ pub class Declarator {
             }
         }
 
-        let mut modules: [dmut &ModuleSymbol] = [];
+        let mut ends: [&Symbol] = [];
         for r in root {
-            let module = match r {
-                l: &LazyModuleSymbol => { self:.finalizeImportDecl(l) }
-                m: _ => { m }
-            };
+            match r {
+                l: &LazyModuleSymbol => { ends ~= [self:.finalizeImportDecl(l)]; }
+                al: &UseAliasSymbol => { ends ~= al.used; } // its targets were reached alongside it
+                s: _ => { ends ~= [s]; }
+            }
+        }
 
+        let bindAny = named && parts[$ - 1us] != Keys::UNDER;
+        let mut modules: [dmut &Symbol] = [];
+        for module in ends {
             match module {
                 m: &ModuleSymbol => { // use all the module found at the end of the path
                     if (parent is m) {
@@ -3059,11 +3185,14 @@ pub class Declarator {
                             all = true;
                         }
                     } else {
-                        if let dmut mm: &ModuleSymbol = alias self:.getMutableSymbol(m) {
-                            modules ~= [alias mm];
-                        } else panic;
-
+                        modules ~= [alias self:.getMutableSymbol(m)];
                         all = true; // set all to true, because at least one module was found
+                    }
+                }
+                s: _ => {
+                    if (bindAny) {
+                        modules ~= [alias self:.getMutableSymbol(s)];
+                        all = true;
                     }
                 }
             }
@@ -3394,8 +3523,10 @@ pub class Declarator {
      *   uses the caller-supplied `protection` value, typically `PUBLIC`.
      *
      *   The function then queries the module’s local symbol table using the
-     *   computed protection level, returning all matching symbols. No fallback
-     *   to parent scopes is performed; this is strictly a local lookup.
+     *   computed protection level, returning all matching symbols, along with
+     *   what the public named uses of the module bind to `name`, resolved first
+     *   if the module is not finalized yet. No fallback to parent scopes is
+     *   performed; this is strictly a local lookup.
      *
      */
     pub fn getLocalFromContext(mut self, name: [c8], context: &Symbol, sym: &Symbol, protection: Protection = Protection::PUBLIC)-> dmut[&Symbol] {
@@ -3407,7 +3538,17 @@ pub class Declarator {
             self.getProtectionFromContext(context, sym)
         };
 
-        let dmut res = (module:.getLocalSymbols(name, protection-> contextProt)):[];
+        let dmut aliases = alias module:.getUseAliases();
+        for i in 0us .. aliases.len {
+            if (aliases[i].loc.str == name && aliases[i].protection == Protection::PUBLIC) {
+                if let dmut al: &UseAliasSymbol = alias aliases[i] { self:.resolveUseAlias(alias al); }
+            }
+        }
+
+        let dmut lst = module:.getLocalSymbols(name, protection-> contextProt);
+        module:.bindAliases(name, exported-> true, alias lst);
+
+        let dmut res = lst:[];
         alias res
     }
 
@@ -3432,8 +3573,9 @@ pub class Declarator {
      *   caller-supplied `protection` value.
      *
      *   The function then queries `sym.getLocalSymbols` with the computed
-     *   protection level and returns all matching symbols. This is a strictly
-     *   local lookup: no parent scopes or global namespaces are consulted.
+     *   protection level and returns all matching symbols, along with what the
+     *   public named uses of `sym` bind to `name`. This is a strictly local
+     *   lookup: no parent scopes or global namespaces are consulted.
      *
      */
     pub fn getLocalFromContext(self, name: [c8], context: &Symbol, sym: &Symbol, protection: Protection = Protection::PUBLIC)-> [&Symbol] {
@@ -3443,7 +3585,10 @@ pub class Declarator {
             self.getProtectionFromContext(context, sym)
         };
 
-        let res = (sym.getLocalSymbols(name, protection-> contextProt))[];
+        let dmut lst = sym.getLocalSymbols(name, protection-> contextProt);
+        sym.bindAliases(name, exported-> true, alias lst);
+
+        let res = lst[];
         res
     }
 
