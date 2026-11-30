@@ -26,7 +26,7 @@ check lives:
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 37 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 313 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 314 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -291,6 +291,7 @@ deliberately carry no code, and have no page here.
 | [E4162](E4162.md) | `NOT_A_TRAIT` | <> is not a trait |
 | [E4163](E4163.md) | `NOT_A_TUPLE` | <> is not a tuple type |
 | [E4315](E4315.md) | `NOT_A_UNION` | <> is not a union type |
+| [E4375](E4375.md) | `NOT_DOCUMENTABLE` | <> names no single symbol to carry a documentation comment |
 | [E4165](E4165.md) | `NOT_MOVABLE` | type <> is not a movable type |
 | [E4339](E4339.md) | `NOT_TAGGABLE` | <> names no single function, class, enum or union to carry tags |
 | [E4337](E4337.md) | `NOT_TAGGED` | <> names no function whose tags are merged into it |
