@@ -48,6 +48,7 @@ in frame;
 use ymirc::global::{core_, state};
 use ymirc::lexing::{keys, word};
 use ymirc::lint::node::_;
+use ymirc::semantic::symbol;
 use ymirc::semantic::generator::_;
 use ymirc::semantic::generator::type::native;
 
@@ -79,10 +80,14 @@ pub mod FrameExpander {
         }
 
         let mut list = StmtList();
-        let enterCoverage = FrameExpander::isCoverageFrame(frame) && !frame.isNoGC;
+        let enterCoverage = FrameExpander::isCoverageFrame(frame) && !frame.isNoGC && !frame.isMock;
 
-        let name = Mangler::mangle(frame);
+        let publicName = Mangler::mangle(frame);
+        let isMockable = FrameExpander::isMockable(frame);
+        let name = if isMockable { Mangler::mangleRealFrame(frame) } else { publicName };
+
         let FRAME_INFO = Mangler::mangleCoverageFrameInfo(frame);
+        let oldReal = context:.setRealNames(frame.realNames);
 
         let frameAddr = copy YILAddrValue(EOF_WORD, YIL_PTR_VOID, copy YILVar(EOF_WORD, name, YIL_VOID, 0us));
         let frameCoverAddr = if enterCoverage {
@@ -141,13 +146,15 @@ pub mod FrameExpander {
 
         context:.exitBlock();
         context:.exitFrame();
+        context:.setRealNames(oldReal);
         let touching = context:.exitSymbol();
 
+        let retType = context:.finalizeType(frame.retType);
         let final = copy YILFrame(frame.loc,
                                   frame.implLoc,
                                   name,
                                   parameters,
-                                  context:.finalizeType(frame.retType),
+                                  retType,
                                   body-> body,
                                   isWeak-> frame.isWeak,
                                   refs-> touching,
@@ -159,10 +166,79 @@ pub mod FrameExpander {
             context:.insertSymbol(name, final);
         }
 
+        if isMockable {
+            FrameExpander::finalizeMockableCall(alias context, frame, publicName, name, parameters, retType);
+        }
+
         if (!frame.isWeak && !state::isUnittestActive() && frame.name.asStdPath().file() == Keys::MAIN) {
             FrameExpander::finalizeMainCall(alias context, frame.loc, name,
                                             isVoid-> (frame.retType of VoidType));
         }
+    }
+
+    /**
+     * @returns: true iff a mock can replace the frame: a mockable function, a method or a
+     * constructor that is not a template instance. The body of such a frame is emitted under its
+     * real name, and reached through a weak frame under its own name that a mock frame replaces.
+     */
+    pub fn isMockable(frame: &FrameGenerator)-> bool {
+        if (frame.isWeak || frame.isMock) return false;
+        match frame.kind {
+            FrameKind::FUNC | FrameKind::METHOD | FrameKind::CTOR | FrameKind::CTOR_CLASS => {}
+            _ => { return false; }
+        }
+
+        MockRules::isMockable(frame.loc, frame.name.asStdPath().file(), frame.externLang)
+    }
+
+    /**
+     * Insert the weak frame a mockable frame is called through, under its name: it calls the real
+     * body, and is replaced by the strong frame of a mock, wherever the two meet
+     *
+     * @params:
+     *   - context:  the expansion context
+     *   - frame:    the mockable frame
+     *   - name:     the name of the frame
+     *   - realName: the name its body is emitted under
+     *   - params:   the parameters of its body
+     *   - retType:  the type its body returns
+     */
+    fn finalizeMockableCall(dmut context: &Expander, frame: &FrameGenerator, name: [c8], realName: [c8], params: [&YILVarDecl], retType: &YILType) {
+        let mut list = StmtList();
+
+        context:.enterSymbol();
+        context:.enterFrame(name);
+        context:.enterBlock();
+
+        let mut decls: [&YILVarDecl] = [];
+        let mut args: [&YILValue] = [];
+        for p in params {
+            let varId = context:.generateVarId();
+            decls ~= [copy YILVarDecl(p.loc, p.name, p.type, varId)];
+            args ~= [copy YILVar(p.loc, p.name, p.type, varId)];
+        }
+
+        let call = copy YILNameCallValue(frame.loc, retType, realName, args);
+        if retType of YILVoid {
+            list:.append(copy YILCall(frame.loc, call));
+        } else {
+            list:.append(copy YILReturn(frame.loc, call));
+        }
+
+        context:.registerTouchSym(realName, frame.implLoc);
+        context:.exitBlock();
+        context:.exitFrame();
+        let touching = context:.exitSymbol();
+
+        context:.insertWeak(name, copy YILFrame(frame.loc,
+                                                frame.implLoc,
+                                                name,
+                                                decls,
+                                                retType,
+                                                body-> copy YILBlock(frame.loc, list[]),
+                                                isWeak-> true,
+                                                refs-> touching,
+                                                isNoGC-> frame.isNoGC));
     }
 
     /**
