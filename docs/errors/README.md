@@ -26,7 +26,7 @@ check lives:
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 37 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 314 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 328 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -261,6 +261,20 @@ deliberately carry no code, and have no page here.
 | [E4129](E4129.md) | `MISMATCH_DCOPY_EXPAND` | cannot copy an expand value, maybe dcopy and expand keywords are inverted? |
 | [E4130](E4130.md) | `MISMATCH_DCOPY_LAZY` | cannot copy a lazy value, maybe dcopy and lazy keywords are inverted? |
 | [E4131](E4131.md) | `MISMATCH_TUPLE_ARITY` | mismatch tuple arity <> and <> |
+| [E4376](E4376.md) | `MOCK_AMBIGUOUS_TARGET` | <> names several functions, the mock selects the one it replaces with its prototype |
+| [E4377](E4377.md) | `MOCK_CTOR_RETURNS` | the constructor <> has no returns slot, it initializes an object allocated before it runs |
+| [E4386](E4386.md) | `MOCK_CYCLE` | the mock <> is used while its target is resolved |
+| [E4378](E4378.md) | `MOCK_DUPLICATE` | <> is already replaced by the mock <> |
+| [E4379](E4379.md) | `MOCK_FORM` | <> is a <>, it is mocked <> |
+| [E4388](E4388.md) | `MOCK_MEMBER_FORM` | a type mock declares methods and constructors with a body and without template parameters |
+| [E4380](E4380.md) | `MOCK_NO_MEMBER` | <> has no <> matching the one the mock declares |
+| [E4381](E4381.md) | `MOCK_NO_OVERLOAD` | no function named <> has the prototype of the mock |
+| [E4382](E4382.md) | `MOCK_NO_SLOT` | <> has no slot named <> |
+| [E4383](E4383.md) | `MOCK_OUTSIDE_TEST` | the mock <> is only reachable from a unit test or another mock |
+| [E4387](E4387.md) | `MOCK_RESUMABLE` | <> is declared <>, the frame its call creates is resumed later and cannot be mocked |
+| [E4384](E4384.md) | `MOCK_TARGET_KIND` | <> cannot be mocked, only a function, a record, a class or a module can |
+| [E4385](E4385.md) | `MOCK_TEMPLATE` | <> is a template, only its instances can be mocked |
+| [E4389](E4389.md) | `MOCK_THROWERS` | the throws clause of the mock differs from the one of <> |
 | [E4133](E4133.md) | `MULTIPLE_FIELD_INIT` | field <> is initialized multiple times |
 | [E4134](E4134.md) | `MULTIPLE_NAMED_PARAM` | named parameter <> is set multiple times |
 | [E4135](E4135.md) | `MULTIPLE_SYMBOL_TYPES` | expression refers to multiple symbols that generate types |
