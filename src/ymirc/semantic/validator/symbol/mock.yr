@@ -1,0 +1,1438 @@
+/*
+ * Declares the validation of the mocks.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::symbol::mock
+ * @File: ymirc/semantic/validator/symbol/mock.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-11-30
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in mock;
+
+use ymirc::errors;
+use ymirc::global::state;
+use ymirc::lexing::{keys, tokens, word};
+use ymirc::semantic::symbol;
+use ymirc::semantic::generator::{_, global::_, type::_, value::_};
+use ymirc::semantic::validator::symbol::function::proto;
+use ymirc::syntax::{declaration::_, expression::_, expression::instruction};
+use ymirc::utils::format;
+
+/**
+ * MockValidation module
+ *
+ * A mock replaces a symbol of the program in a unittest build. Each frame it replaces is
+ * emitted again under the name of the replaced one, as a frame that records the call, runs the
+ * function a test swapped in if any, and otherwise runs the body of the mock or the real frame.
+ * The real frame is reached by the mock frame through the name the expander keeps it under.
+ */
+pub mod MockValidation {
+
+    /**
+     * Validate a mock, once
+     *
+     * The frames of the mock are only produced in a unittest build, outside of one the mock is
+     * only validated when a test refers to it. A mock that failed throws its error again.
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the mock to validate
+     *
+     * @throws:
+     *   - ErrorMsg if the target cannot be mocked, or the mock does not match it
+     */
+    pub fn validate(dmut context: &ValidationContext, dmut sym: &MockSymbol)
+        throws ErrorMsg
+    {
+        if sym.isValidated return;
+        if let Ok(err) = sym.failure throw err;
+        if sym.isValidating {
+            // the members of the mock refer to it once its target and slots are known
+            if sym.target !of EmptySymbol return;
+            throw copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::MOCK_CYCLE, sym.path));
+        }
+
+        sym:.enterValidation();
+        context:.pushReferent(alias sym);
+        context:.enterForeign(isFnBody-> false);
+
+        let mut success = false;
+        {
+            MockValidation::validateTarget(alias context, alias sym);
+            success = true;
+        } catch {
+            err => {
+                let failure = copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::VALIDATING_SYMBOL, sym.path.toStr()),
+                                                   notes-> copy [err]);
+                sym:.fail(failure);
+                throw failure;
+            }
+        } exit {
+            context:.exitForeign();
+            context:.popReferent();
+            sym:.exitValidation(success);
+        }
+    }
+
+    /**
+     * Resolve the target of a mock, and validate the mock against it
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the mock
+     *
+     * @throws:
+     *   - ErrorMsg if the target cannot be mocked, or the mock does not match it
+     */
+    fn validateTarget(dmut context: &ValidationContext, dmut sym: &MockSymbol)
+        throws ErrorMsg
+    {
+        let decl = sym.decl;
+        if let Ok(type) = MockValidation::resolveType(alias context, decl) {
+            match type {
+                c: &ClassPtrType => {
+                    MockValidation::validateType(alias context, alias sym, c.inner);
+                    return;
+                }
+                c: &ClassRefType => {
+                    MockValidation::validateType(alias context, alias sym, c);
+                    return;
+                }
+                TemplateRefType() => {
+                    throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_TEMPLATE, decl.target));
+                }
+            }
+
+            throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_TARGET_KIND, type));
+        }
+
+        if decl.kind == MockKind::TYPE {
+            MockValidation::resolveTypeTarget(alias context, decl);
+        }
+
+        let target = MockValidation::resolveTarget(alias context, decl);
+
+        match target {
+            m: &ModuleRefValue => {
+                if decl.kind != MockKind::TRANSPARENT {
+                    throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_FORM, m, "module", "without a body"));
+                }
+
+                sym:.setTarget(m.sym, m);
+            }
+            TemplateRefValue() => {
+                throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_TEMPLATE, decl.target));
+            }
+            _ => {
+                let all = MockValidation::functionCandidates(target);
+                if all.len == 0us {
+                    throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_TARGET_KIND, decl.target));
+                }
+
+                if decl.kind == MockKind::TYPE {
+                    throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_FORM, decl.target, "function", "with its prototype"));
+                }
+
+                let candidates = copy [c for c in all if MockValidation::resumableKind(c) == ""];
+                if candidates.len == 0us {
+                    throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_RESUMABLE, all[0].sym.path, MockValidation::resumableKind(all[0])),
+                                               notes-> copy [copy ErrorMsg::note(all[0].loc, ValidateErrorMessage::DECLARED_HERE)]);
+                }
+
+                MockValidation::validateFunction(alias context, alias sym, candidates);
+            }
+        }
+    }
+
+    /**
+     * Validate the target of a mock with the protection of the symbols lifted
+     *
+     * @params:
+     *   - context: validation context
+     *   - decl:    the declaration of the mock
+     *
+     * @returns: the value naming the target
+     *
+     * @throws:
+     *   - ErrorMsg if the target is not a symbol of the program
+     */
+    fn resolveTarget(dmut context: &ValidationContext, decl: &MockDecl)-> &Value
+        throws ErrorMsg
+    {
+        let referent = context.referent;
+        context.mockContext:.liftPrivacy(referent);
+        {
+            return ValueValidation::validate(alias context, decl.target);
+        } exit {
+            context.mockContext:.restorePrivacy();
+        }
+    }
+
+    /**
+     * Validate the target of a mock as a type, with the protection lifted
+     *
+     * @params:
+     *   - context: validation context
+     *   - decl:    the declaration of the mock
+     *
+     * @returns: the type mocked, none if the target is not a type
+     */
+    fn resolveType(dmut context: &ValidationContext, decl: &MockDecl)-> (&Type)? {
+        let referent = context.referent;
+        context.mockContext:.liftPrivacy(referent);
+        let type = TypeValidation::validate(alias context, decl.target)?;
+        context.mockContext:.restorePrivacy();
+
+        type
+    }
+
+    /**
+     * Report why the target of a type mock, that is not a type, cannot be mocked
+     *
+     * @params:
+     *   - context: validation context
+     *   - decl:    the declaration of the mock
+     *
+     * @throws:
+     *   - ErrorMsg always, the target being neither a record nor a class
+     */
+    fn resolveTypeTarget(dmut context: &ValidationContext, decl: &MockDecl)
+        throws ErrorMsg
+    {
+        let value = MockValidation::resolveTarget(alias context, decl);
+        if let TemplateRefValue() = value {
+            throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_TEMPLATE, decl.target));
+        }
+
+        if MockValidation::functionCandidates(value).len != 0us {
+            throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_FORM, decl.target, "function", "with its prototype"));
+        }
+
+        throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_TARGET_KIND, decl.target));
+    }
+
+    /**
+     * @params:
+     *   - target: the value naming the target of a mock
+     *
+     * @returns: the functions named by the target, empty if it names something else
+     */
+    fn functionCandidates(target: &Value)-> [&PrototypeValue] {
+        match target {
+            p: &PrototypeValue if p !of MethodPrototypeValue && p.sym of FunctionSymbol => {
+                return copy [p];
+            }
+            m: &MultSymValue => {
+                let mut res: [&PrototypeValue] = [];
+                for v in m.values {
+                    res ~= MockValidation::functionCandidates(v);
+                }
+
+                return res;
+            }
+        }
+
+        []
+    }
+
+    /**
+     * @returns: the keyword declaring `proto` when its call creates a frame resumed later, a
+     * generator or an async, empty otherwise
+     * */
+    fn resumableKind(proto: &PrototypeValue)-> [c8] {
+        let (isYield, isAsync) = match proto {
+            m: &MethodPrototypeValue => { (m.isYield, m.isAsync) }
+            _ => {
+                match proto.sym {
+                    f: &FunctionSymbol => { (f.decl.isYield, f.decl.isAsync) }
+                    _ => { (false, false) }
+                }
+            }
+        };
+
+        if isYield return Keys::YIELD;
+        if isAsync return Keys::ASYNC;
+        ""
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          FUNCTIONS          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Validate the mock of a function, selecting the overload it replaces by its prototype
+     *
+     * @params:
+     *   - context:    validation context
+     *   - sym:        the mock
+     *   - candidates: the functions named by the target
+     *
+     * @throws:
+     *   - ErrorMsg if no overload or several match the mock, if its `throws` clause differs, if
+     *     the function is already mocked, or if the body of the mock is invalid
+     */
+    fn validateFunction(dmut context: &ValidationContext, dmut sym: &MockSymbol, candidates: [&PrototypeValue])
+        throws ErrorMsg
+    {
+        let decl = sym.decl;
+        context:.enterBlock();
+        let mut errors: (&ErrorMsg)? = none;
+        {
+            let (proto, params) = if decl.kind == MockKind::FUNCTION {
+                let (retType, params) = FunctionPrototypeValidation::validateParamsAndRetType(alias context, decl.loc, sym, decl.proto,
+                                                                                            forMethod-> false,
+                                                                                            withValue-> false);
+                let selected = MockValidation::selectOverload(decl, candidates, params, retType);
+                MockValidation::verifyThrowers(alias context, decl, selected);
+                (selected, params)
+            } else {
+                if candidates.len != 1us {
+                    throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_AMBIGUOUS_TARGET, decl.target));
+                }
+
+                (candidates[0], MockValidation::declareParams(alias context, candidates[0].params))
+            };
+
+            MockValidation::register(alias context, sym, proto, Mangler::mangle(proto));
+            sym:.setTarget(proto.sym, proto);
+
+            let slot = MockValidation::createSlot(alias context, alias sym, proto, "", withReturns-> true);
+            sym:.insertSlot(slot);
+
+            let body = if decl.body of EmptyExpr {
+                MockValidation::createRealCall(decl.loc, proto, params)
+            } else {
+                decl.body
+            };
+
+            let frame = MockValidation::createFrame(alias context, alias sym, decl.loc, proto, slot, params, body);
+            MockValidation::inheritRealNames(alias context, sym, frame.realNames);
+            if state::isUnittestActive() {
+                context:.insertGenerator(alias sym, frame);
+            }
+        } catch {
+            err => {
+                errors = (err)?;
+            }
+        }
+
+        {
+            context:.quitBlock(warnUnused-> !errors.hasValue);
+        } catch {
+            err => {
+                errors = (err)?;
+            }
+        }
+
+        if let Ok(err) = errors {
+            throw err;
+        }
+    }
+
+    /**
+     * Select the function whose prototype is the one of the mock
+     *
+     * @params:
+     *   - decl:       the declaration of the mock
+     *   - candidates: the functions named by the target
+     *   - params:     the parameters of the mock
+     *   - retType:    the return type of the mock
+     *
+     * @returns: the function the mock replaces
+     *
+     * @throws:
+     *   - ErrorMsg if no candidate has the prototype of the mock
+     */
+    fn selectOverload(decl: &MockDecl, candidates: [&PrototypeValue], params: [&ProtoVarDeclValue], retType: &Type)-> &PrototypeValue
+        throws ErrorMsg
+    {
+        for c in candidates {
+            if MockValidation::sameProto(c.params, c.retType, params, retType) return c;
+        }
+
+        let notes = copy [copy ErrorMsg::note(c.loc, format(ValidateErrorMessage::CANDIDATE_ARE, c, tags-> FormatTags(withParams-> true))) for c in candidates];
+        throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_NO_OVERLOAD, decl.target), notes-> notes);
+    }
+
+    /**
+     * Verify that the `throws` clause of a function mock is the one of the function it replaces
+     *
+     * @params:
+     *   - context: validation context
+     *   - decl:    the declaration of the mock
+     *   - proto:   the function the mock replaces
+     *
+     * @throws:
+     *   - ErrorMsg if a thrower is invalid, or if the two clauses do not name the same types
+     */
+    fn verifyThrowers(dmut context: &ValidationContext, decl: &MockDecl, proto: &PrototypeValue)
+        throws ErrorMsg
+    {
+        let loc = if decl.throwers.len != 0us { decl.throwers[0].loc } else { decl.target.loc };
+        let throwers = FunctionPrototypeValidation::validateThrowers(alias context, loc, decl.throwers);
+
+        let mut same = throwers.len == proto.throwers.len;
+        for t in throwers if same {
+            same = false;
+            for u in proto.throwers if t.type == u.type { same = true; break; }
+        }
+
+        if !same {
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::MOCK_THROWERS, proto.sym.path),
+                                       notes-> copy [copy ErrorMsg::note(proto.loc, ValidateErrorMessage::DECLARED_HERE)]);
+        }
+    }
+
+    /**
+     * @returns: true iff the two prototypes take the same parameters and return the same type
+     * */
+    fn sameProto(leftParams: [&ProtoVarDeclValue], leftRet: &Type, rightParams: [&ProtoVarDeclValue], rightRet: &Type)-> bool {
+        if leftParams.len != rightParams.len return false;
+        if leftRet != rightRet return false;
+        for i, p in leftParams {
+            let q = rightParams[i];
+            if p.type != q.type || p.isReference != q.isReference || p.isLazy != q.isLazy || p.isMutable != q.isMutable {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /**
+     * Declare the parameters of a mock that replaces a frame without a prototype of its own
+     *
+     * @params:
+     *   - context: validation context
+     *   - params:  the parameters of the replaced frame
+     *
+     * @returns: the parameters of the mock frame
+     */
+    fn declareParams(dmut context: &ValidationContext, params: [&ProtoVarDeclValue])-> [&ProtoVarDeclValue]
+        throws ErrorMsg
+    {
+        let mut res: [&ProtoVarDeclValue] = [];
+        for p in params {
+            let param = copy ProtoVarDeclValue(p.loc, p.type, UNIT_VALUE,
+                                               isMutable-> p.isMutable,
+                                               isReference-> p.isReference,
+                                               isLazy-> p.isLazy,
+                                               isSelf-> false,
+                                               nbConsume-> p.nbConsume,
+                                               isForcedNamed-> false);
+
+            context:.insertLocal(param.loc, param.loc.str, param);
+            res ~= [param];
+        }
+
+        res
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FRAMES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Record that a frame is replaced by a mock
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the mock
+     *   - target:  the replaced frame
+     *   - key:     the key of the replaced frame
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is already replaced by another mock
+     */
+    fn register(dmut context: &ValidationContext, sym: &MockSymbol, target: &Generator, key: [c8])
+        throws ErrorMsg
+    {
+        if let Ok(old) = context.mockContext:.register(key, sym) {
+            throw copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::MOCK_DUPLICATE, target, old.path),
+                                       notes-> copy [copy ErrorMsg::note(old.loc, ValidateErrorMessage::DECLARED_HERE)]);
+        }
+    }
+
+    /**
+     * Create the slots of a frame replaced by a mock: the global recording its calls, and the
+     * one holding the function a test swaps in
+     *
+     * @params:
+     *   - context:     validation context
+     *   - sym:         the mock
+     *   - proto:       the prototype of the replaced frame
+     *   - member:      the name of the replaced member, empty for a function
+     *   - withReturns: false for a constructor, that has no returns slot
+     *
+     * @returns: the slots of the frame
+     */
+    fn createSlot(dmut context: &ValidationContext, dmut sym: &MockSymbol, proto: &PrototypeValue, member: [c8], withReturns: bool)-> MockSlot
+        throws ErrorMsg
+    {
+        let loc = sym.loc;
+        let index = sym.slots.len;
+        let explicit = MockValidation::explicitParams(proto);
+
+        let elems = copy [p.type.clone(mutLevel-> 0u32) for p in explicit];
+        let callsType = copy SliceType(loc, copy TupleType(loc, elems, isMutable-> false), isMutable-> true);
+        let callsInit = TypeInference::inferValueForType(alias context, loc,
+                                                         ValueValidation::validate(alias context, copy ListExpr(loc, loc, [], isArray-> true)),
+                                                         callsType,
+                                                         byReference-> false);
+
+        let calls = MockValidation::createSlotVar(alias context, alias sym, format("__calls%", index), callsType, callsInit);
+
+        let returns: &Symbol = if withReturns {
+            let params = if let m: &MethodPrototypeValue = proto {
+                copy [FunctionPrototypeValidation::validateSelfParamDecl(loc, m.classRef, m.isMutable)] ~ m.params
+            } else {
+                proto.params
+            };
+
+            let retType = if proto.throwers.len != 0us {
+                copy OptionType(loc, proto.retType, isMutable-> false)
+            } else {
+                proto.retType
+            };
+
+            let dgType = copy DelegateType(loc,
+                                           references-> copy [p.isReference for p in params],
+                                           lazys-> copy [p.isLazy for p in params],
+                                           params-> copy [p.type for p in params],
+                                           retType-> retType,
+                                           isMutable-> false);
+
+            let returnsType = copy OptionType(loc, dgType, isMutable-> true);
+            let returnsInit = TypeInference::inferValueForType(alias context, loc,
+                                                               ValueValidation::validate(alias context, copy NoneExpr(loc)),
+                                                               returnsType,
+                                                               byReference-> false);
+
+            MockValidation::createSlotVar(alias context, alias sym, format("__returns%", index), returnsType, returnsInit)
+        } else {
+            EMPTY_SYMBOL
+        };
+
+        MockSlot(member, proto, calls, returns)
+    }
+
+    /**
+     * @returns: the parameters of a prototype a call is recorded with, all but the object of a
+     * method and the lazy ones, that recording would evaluate
+     * */
+    fn explicitParams(proto: &PrototypeValue)-> [&ProtoVarDeclValue] {
+        copy [p for p in proto.params if !p.isSelf && !p.isLazy]
+    }
+
+    /**
+     * Create a thread local global variable of a mock, generated in a unittest build only
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the mock
+     *   - name:    the name of the variable
+     *   - type:    the type of the variable
+     *   - init:    its initial value
+     *
+     * @returns: the symbol of the variable, its generator set
+     */
+    fn createSlotVar(dmut context: &ValidationContext, dmut sym: &MockSymbol, name: [c8], type: &Type, init: &Value)-> &Symbol {
+        let loc = sym.loc.locate(name);
+        let var = copy VarDeclExpr(loc-> loc, name-> loc,
+                                   isLazyOrRef-> EOF_WORD,
+                                   isMutOrDmut-> EOF_WORD,
+                                   type-> EMPTY_EXPR,
+                                   value-> EMPTY_EXPR);
+
+        let decl = copy GlobalVarDecl(loc, "", var, attrs-> [], isField-> false, isStatic-> false);
+        let dmut gsym = copy GlobalVarSymbol(loc, "", decl,
+                                             isExtern-> false,
+                                             isStatic-> false,
+                                             isThreadLocal-> true,
+                                             protection-> Protection::PUBLIC);
+        gsym:.setReferent(alias sym);
+
+        let gen = copy GlobalVarGenerator(loc, gsym.path,
+                                          type-> type,
+                                          value-> init,
+                                          isMutable-> true,
+                                          isLazy-> false,
+                                          isThreadLocal-> true);
+        gsym.generator = gen;
+
+        if state::isUnittestActive() {
+            context:.insertGenerator(alias gsym, gen);
+        }
+
+        gsym
+    }
+
+    /**
+     * @returns: a reference to the global variable of a slot
+     * */
+    pub fn slotRef(loc: &Word, slot: &Symbol)-> &Value {
+        if let g: &GlobalVarSymbol = slot {
+            if let gen: &GlobalVarGenerator = g.generator {
+                return copy GlobalVarRefValue(loc, g, gen);
+            }
+        }
+
+        panic;
+    }
+
+    /**
+     * @returns: the call of the replaced frame with the parameters of the mock frame
+     * */
+    fn createRealCall(loc: &Word, proto: &PrototypeValue, params: [&ProtoVarDeclValue])-> &Expression {
+        copy MultOperatorExpr(loc, loc, MultOperators::CALL,
+                              copy ValueWrapperExpr(loc, proto),
+                              copy [MockValidation::passedArg(MockValidation::paramRef(p), p) for p in params])
+    }
+
+    /**
+     * @returns: the reference to a parameter of a mock frame
+     * */
+    fn paramRef(p: &ProtoVarDeclValue)-> &Expression {
+        if p.loc.str == Keys::UNDER || p.loc.str == "" {
+            return copy ValueWrapperExpr(p.loc, VariableCreation::createVarFromDecl(p, isReference-> p.isReference));
+        }
+
+        copy VarExpr(p.loc, isQuoted-> false)
+    }
+
+    /**
+     * Create the frame replacing a frame of the program
+     *
+     * The frame records its call, returns the result of the function a test swapped in if any,
+     * and runs `body` otherwise.
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the mock
+     *   - loc:     the location of the mock frame
+     *   - proto:   the prototype of the replaced frame
+     *   - slot:    the slots of the replaced frame
+     *   - params:  the parameters of the mock frame, declared in the current scope
+     *   - body:    what the mock frame runs when no function is swapped in
+     *
+     * @returns: the mock frame
+     *
+     * @throws:
+     *   - ErrorMsg if the body is invalid
+     */
+    fn createFrame(dmut context: &ValidationContext, dmut sym: &MockSymbol, loc: &Word, proto: &PrototypeValue, slot: MockSlot,
+                   params: [&ProtoVarDeclValue], body: &Expression)-> &FrameGenerator
+        throws ErrorMsg
+    {
+        let explicit = copy [p for p in params if !p.isSelf && !p.isLazy];
+        let rec = copy BinaryExpr(loc.locate(Tokens::TILDE_AFF),
+                                     copy ValueWrapperExpr(loc, MockValidation::slotRef(loc, slot.calls)),
+                                     copy ListExpr(loc, loc, copy [copy ListExpr(loc, loc, copy [MockValidation::recordedParam(p) for p in explicit],
+                                                                                 isArray-> false)],
+                                                   isArray-> true));
+
+        let mut content: [&Expression] = copy [rec];
+        if slot.returns !of EmptySymbol {
+            content ~= [MockValidation::createSwappedRun(loc, slot, copy [MockValidation::passedArg(MockValidation::paramRef(p), p) for p in params],
+                                                         proto.retType, proto.throwers)];
+        }
+
+        content ~= [body];
+        let func = copy FunctionDecl(loc-> loc, comm-> "",
+                                     name-> sym.decl.name,
+                                     proto-> sym.decl.proto,
+                                     body-> copy BlockExpr(loc, loc, content-> content),
+                                     attrs-> [],
+                                     throwers-> [],
+                                     throwerLoc-> EOF_WORD,
+                                     isOver-> false);
+
+        let bodyValue = FunctionValidation::validateBody(alias context, sym.path, func, proto.retType, proto.throwers,
+                                                         isUnsafe-> false,
+                                                         params-> params);
+
+        let path = match proto.templateMapper {
+            Ok(x: _) => { proto.sym.path.withTemplates(x?) }
+            _ => { proto.sym.path }
+        };
+
+        copy FrameGenerator(loc,
+                            implLoc-> loc,
+                            path,
+                            params,
+                            proto.retType,
+                            bodyValue,
+                            FrameKind::FUNC,
+                            externLang-> proto.sym.externLang,
+                            isWeak-> false,
+                            realNames-> copy [Mangler::mangle(proto)])
+    }
+
+    /**
+     * Create the run of the function a test swapped in through the returns slot of a frame
+     *
+     * The function swapped in a frame that throws returns an option: its value is returned, its
+     * error thrown again when the frame throws its type, and anything else panics.
+     *
+     * @params:
+     *   - loc:      the location of the mock frame
+     *   - slot:     the slots of the replaced frame
+     *   - args:     the arguments of the frame, passed to the swapped function
+     *   - retType:  the return type of the frame
+     *   - throwers: the types the frame throws
+     *
+     * @returns: the conditional running the swapped function, when one is set
+     */
+    fn createSwappedRun(loc: &Word, slot: MockSlot, args: [&Expression], retType: &Type, throwers: [Thrower])-> &Expression {
+        let returns = MockValidation::slotRef(loc, slot.returns);
+        let dgType = if let o: &OptionType = returns.type { o.wrapped } else { panic; };
+        let isSet = copy OptionFieldAccessValue(loc, BOOL_TYPE, returns, OptionKeys::SET, isLvalue-> false);
+        let swapped = copy OptionFieldAccessValue(loc, dgType, returns, OptionKeys::VALUE);
+        let call = copy MultOperatorExpr(loc, loc, MultOperators::CALL, copy ValueWrapperExpr(loc, swapped), args);
+
+        let run = if throwers.len == 0us {
+            MockValidation::createReturn(loc, call, retType)
+        } else {
+            let value = loc.locate("#_result");
+            let error = loc.locate("#_error");
+            let (okPattern, okResult) = if retType of VoidType {
+                (EMPTY_EXPR, EMPTY_EXPR)
+            } else {
+                (MockValidation::patternVar(value, copy TypeWrapperExpr(loc, retType)), copy VarExpr(value, isQuoted-> false))
+            };
+
+            let mut lines = copy [MatchLine(copy MatchOptionFilterExpr(loc, MatchOptionFilters::SOME, okPattern), EMPTY_EXPR,
+                                            copy BlockExpr(loc, loc, content-> copy [copy ReturnExpr(loc, okResult)]))];
+            for t in throwers {
+                lines ~= [MatchLine(copy MatchOptionFilterExpr(loc, MatchOptionFilters::NONE,
+                                                               MockValidation::patternVar(error, copy TypeWrapperExpr(loc, MockValidation::thrownType(loc, t.type)))),
+                                    EMPTY_EXPR,
+                                    copy BlockExpr(loc, loc, content-> copy [copy ThrowExpr(loc, copy VarExpr(error, isQuoted-> false))]))];
+            }
+
+            let msg = copy StringValue(loc, "the function swapped in a mock returned none, or an error its target does not throw");
+            lines ~= [MatchLine(MockValidation::patternVar(loc.locate(Keys::UNDER), EMPTY_EXPR), EMPTY_EXPR,
+                                copy BlockExpr(loc, loc, content-> copy [copy PanicExpr(loc, copy ValueWrapperExpr(loc, msg))]))];
+
+            copy MatcherExpr(loc, call, lines, isCatcher-> false)
+        };
+
+        copy ConditionalExpr(loc, EOF_WORD, copy ValueWrapperExpr(loc, isSet), copy BlockExpr(loc, loc, content-> copy [run]))
+    }
+
+    /**
+     * @returns: the return of `call` from a frame returning `retType`
+     * */
+    fn createReturn(loc: &Word, call: &Expression, retType: &Type)-> &Expression {
+        if retType of VoidType {
+            return copy BlockExpr(loc, loc, content-> copy [call, copy ReturnExpr(loc, EMPTY_EXPR)]);
+        }
+
+        copy ReturnExpr(loc, call)
+    }
+
+    /**
+     * @returns: the type of the error caught for a thrower of the class `type`, a reference to it
+     * */
+    fn thrownType(loc: &Word, type: &Type)-> &Type {
+        if let c: &ClassRefType = type return c.createInstance(loc-> loc, false, false);
+        type
+    }
+
+    /**
+     * @returns: a pattern binding the matched value to `name`, of type `type` if any
+     * */
+    fn patternVar(name: &Word, type: &Expression)-> &Expression {
+        copy VarDeclExpr(loc-> name, name-> name,
+                         isLazyOrRef-> EOF_WORD,
+                         isMutOrDmut-> EOF_WORD,
+                         type-> type,
+                         value-> EMPTY_EXPR)
+    }
+
+    /**
+     * @returns: the value of a parameter recorded in the calls of a mock frame, deeply copied
+     * when the callee can mutate what it refers to
+     * */
+    fn recordedParam(p: &ProtoVarDeclValue)-> &Expression {
+        let ref_ = MockValidation::paramRef(p);
+        if p.type of SliceType && (p.isMutable || p.isReference) {
+            return copy CopyExpr(p.loc, ref_, isDeep-> true);
+        }
+
+        ref_
+    }
+
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          TYPES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Validate the mock of a record or a class
+     *
+     * Every method the type declares, but its generators and asyncs, and every constructor of
+     * the type is replaced, by the member the mock declares for it if any, by a member running
+     * the real one otherwise.
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the mock
+     *   - cref:    the type mocked
+     *
+     * @throws:
+     *   - ErrorMsg if a member of the mock matches no member of the type, or the same as
+     *     another, if the type is already mocked, or if a member of the mock is invalid
+     */
+    fn validateType(dmut context: &ValidationContext, dmut sym: &MockSymbol, cref: &ClassRefType)
+        throws ErrorMsg
+    {
+        let decl = sym.decl;
+        if decl.kind == MockKind::FUNCTION {
+            throw copy ErrorMsg::fatal(decl.target.loc, format(ValidateErrorMessage::MOCK_FORM, cref, if cref.sym.isStruct { "record" } else { "class" }, "with its members"));
+        }
+
+        let dmut cl = context:.getClassFromRef(cref.sym);
+        let full = ClassValidation::validate(alias context, alias cl, inModule-> false);
+
+        MockValidation::register(alias context, sym, full, full.sym.path.toStr());
+        sym:.setTarget(full.sym, full);
+
+        let methods = copy [m for m in full.vtable if m.classRef.sym is full.sym && !m.isEmpty && MockValidation::resumableKind(m) == ""];
+        let ctors = full.ctors;
+        let realNames = copy [Mangler::mangle(m) for m in methods] ~ copy [Mangler::mangle(c) for c in ctors];
+
+        let mut declared: mut [mut &Declaration] = copy [EMPTY_BLOCK_DECL ; methods.len + ctors.len];
+        let mut errors: [&ErrorMsg] = [];
+        for m in decl.members {
+            {
+                let index = MockValidation::findMember(alias context, alias cl, full, m, methods, ctors);
+                if declared[index] !is EMPTY_BLOCK_DECL {
+                    let replaced: &Generator = if index < methods.len { methods[index] } else { ctors[index - methods.len] };
+                    throw copy ErrorMsg::fatal(m.loc, format(ValidateErrorMessage::MOCK_DUPLICATE, replaced, sym.path),
+                                               notes-> copy [copy ErrorMsg::note(declared[index].loc, ValidateErrorMessage::DECLARED_HERE)]);
+                }
+
+                declared[index] = m;
+            } catch {
+                err => { errors ~= [err]; }
+            }
+        }
+
+        if errors.len != 0us {
+            throw copy ErrorMsg::list(errors);
+        }
+
+        let mut slots: [MockSlot] = [];
+        for m in methods {
+            let slot = MockValidation::createSlot(alias context, alias sym, m, m.sym.path.file, withReturns-> true);
+            sym:.insertSlot(slot);
+            slots ~= [slot];
+        }
+
+        for c in ctors {
+            let slot = MockValidation::createSlot(alias context, alias sym, c, MockValidation::ctorName(c), withReturns-> false);
+            sym:.insertSlot(slot);
+            slots ~= [slot];
+        }
+
+        for i, m in methods {
+            let member = if declared[i] is EMPTY_BLOCK_DECL { MockValidation::createForwardMethod(sym.loc, m) } else { declared[i] };
+            {
+                MockValidation::validateMember(alias context, sym, alias cl, full, member, slots[i], realNames);
+            } catch {
+                err => { errors ~= [err]; }
+            }
+        }
+
+        for i, c in ctors {
+            let j = methods.len + i;
+            let member = if declared[j] is EMPTY_BLOCK_DECL { MockValidation::createForwardCtor(sym.loc, c) } else { declared[j] };
+            {
+                MockValidation::validateMember(alias context, sym, alias cl, full, member, slots[j], realNames);
+            } catch {
+                err => { errors ~= [err]; }
+            }
+        }
+
+        if errors.len != 0us {
+            throw copy ErrorMsg::list(errors);
+        }
+    }
+
+    /**
+     * @returns: the name a test reaches a constructor through, `self` for an unnamed one
+     * */
+    fn ctorName(c: &CtorPrototypeValue)-> [c8] {
+        if c.name == "" return Keys::SELF;
+        c.name
+    }
+
+    /**
+     * Find the member of the type a member of a type mock replaces
+     *
+     * @params:
+     *   - context: validation context
+     *   - cl:      the class mocked
+     *   - cref:    the type mocked
+     *   - member:  the member declared by the mock
+     *   - methods: the methods of the type
+     *   - ctors:   the constructors of the type
+     *
+     * @returns: the index of the member replaced, the constructors following the methods
+     *
+     * @throws:
+     *   - ErrorMsg if no member of the type has the name and the prototype of `member`, or if
+     *     `member` is not a method or a constructor with a body
+     */
+    fn findMember(dmut context: &ValidationContext, dmut cl: &ClassSymbol, cref: &ClassRefType, member: &Declaration,
+                  methods: [&MethodPrototypeValue], ctors: [&CtorPrototypeValue])-> usize
+        throws ErrorMsg
+    {
+        match member {
+            c: &CtorDecl => {
+                let dmut csym = MockValidation::createCtorSymbol(alias context, alias cl, c);
+                let proto = CtorValidation::validateProto(alias context, alias csym, cref);
+                let name = if c.name.isEof { Keys::SELF } else { c.name.str };
+                for i, t in ctors if MockValidation::ctorName(t) == name && MockValidation::sameProto(t.params, VOID_TYPE, proto.params, VOID_TYPE) {
+                    return methods.len + i;
+                }
+
+                throw copy ErrorMsg::fatal(c.loc, format(ValidateErrorMessage::MOCK_NO_MEMBER, cref, "constructor"));
+            }
+            f: &FunctionDecl => {
+                let dmut fsym = MockValidation::createMethodSymbol(alias context, alias cl, f);
+                let proto = MethodValidation::validateProto(alias context, alias fsym, cref);
+                for i, t in methods if t.sym.path.file == f.name.str && t.isMutable == proto.isMutable
+                    && MockValidation::sameProto(t.params, t.retType, proto.params, proto.retType) {
+                    return i;
+                }
+
+                throw copy ErrorMsg::fatal(f.name, format(ValidateErrorMessage::MOCK_NO_MEMBER, cref, "method"));
+            }
+        }
+
+        throw copy ErrorMsg::fatal(member.loc, ValidateErrorMessage::MOCK_MEMBER_FORM);
+    }
+
+    /**
+     * @returns: a method symbol declared by a type mock, a member of the mocked class that the
+     * class does not list
+     * */
+    fn createMethodSymbol(dmut context: &ValidationContext, dmut cl: &ClassSymbol, f: &FunctionDecl)-> dmut &FunctionSymbol {
+        let dmut fsym = copy FunctionSymbol(f.name, "", f,
+                                            isMethod-> true,
+                                            isCVariadic-> false,
+                                            isOver-> f.isOver,
+                                            isFinal-> false,
+                                            isUnsafe-> false,
+                                            isInline-> false,
+                                            isField-> false,
+                                            protection-> Protection::PUBLIC);
+        fsym:.setReferent(alias cl);
+        context.mockContext:.insertMember(fsym);
+        alias fsym
+    }
+
+    /**
+     * @returns: a constructor symbol declared by a type mock, a member of the mocked class that
+     * the class does not list
+     * */
+    fn createCtorSymbol(dmut context: &ValidationContext, dmut cl: &ClassSymbol, c: &CtorDecl)-> dmut &CtorSymbol {
+        let dmut csym = copy CtorSymbol(c.loc, "", c, alias cl, isUnsafe-> false, protection-> Protection::PUBLIC);
+        csym:.setReferent(alias cl);
+        context.mockContext:.insertMember(csym);
+        alias csym
+    }
+
+    /**
+     * Validate a member of a type mock as a member of the mocked type, and replace its frame by
+     * the mock frame recording its calls
+     *
+     * @params:
+     *   - context:   validation context
+     *   - sym:       the mock
+     *   - cl:        the class mocked
+     *   - cref:      the type mocked
+     *   - member:    the member, declared by the mock or forwarding to the real one
+     *   - slot:      the slots of the member of the type replaced
+     *   - realNames: the mangled names of the members of the type
+     *
+     * @throws:
+     *   - ErrorMsg if the member is invalid
+     */
+    fn validateMember(dmut context: &ValidationContext, sym: &MockSymbol, dmut cl: &ClassSymbol, cref: &ClassRefType,
+                      member: &Declaration, slot: MockSlot, realNames: [[c8]])
+        throws ErrorMsg
+    {
+        let memberSym: &Symbol = match member {
+            c: &CtorDecl => {
+                let dmut csym = MockValidation::createCtorSymbol(alias context, alias cl, c);
+                CtorValidation::validate(alias context, alias csym, cref);
+                alias csym
+            }
+            f: &FunctionDecl => {
+                let dmut fsym = MockValidation::createMethodSymbol(alias context, alias cl, f);
+                MethodValidation::validate(alias context, alias fsym, cref);
+                alias fsym
+            }
+            _ => { panic; }
+        };
+
+        for g in memberSym.localGenerators if let frame: &FrameGenerator = g && frame.kind != FrameKind::LMBD {
+            let wrapped = MockValidation::wrapFrame(alias context, sym, frame, slot, realNames);
+            if state::isUnittestActive() {
+                context:.replaceGenerator(frame, wrapped);
+            } else {
+                context:.replaceGenerator(frame, EMPTY_GENERATOR);
+            }
+        }
+
+        MockValidation::inheritRealNames(alias context, memberSym, realNames);
+    }
+
+    /**
+     * Make the lambdas of the body of a mock frame call the frames it replaces through their
+     * real body, as the mock frame does
+     *
+     * @params:
+     *   - context:   validation context
+     *   - owner:     the symbol the body of the mock frame was validated in
+     *   - realNames: the mangled names of the frames the mock frame replaces
+     */
+    fn inheritRealNames(dmut context: &ValidationContext, owner: &Symbol, realNames: [[c8]]) {
+        for g in owner.localGenerators if let l: &FrameGenerator = g && (l.kind == FrameKind::LMBD && l.realNames.len == 0us) {
+            context:.replaceGenerator(l, l.withRealNames(realNames));
+        }
+    }
+
+    /**
+     * Wrap the frame of a member of a type mock into a frame recording its calls, and running
+     * the function swapped in through its returns slot if any, implemented where the member is
+     * declared, in the module of the mock and not the one of the type
+     *
+     * @params:
+     *   - context:   validation context
+     *   - sym:       the mock
+     *   - frame:     the frame of the member
+     *   - slot:      the slots of the replaced member
+     *   - realNames: the mangled names of the members of the type
+     *
+     * @returns: the mock frame
+     */
+    fn wrapFrame(dmut context: &ValidationContext, sym: &MockSymbol, frame: &FrameGenerator, slot: MockSlot, realNames: [[c8]])-> &FrameGenerator
+        throws ErrorMsg
+    {
+        let loc = sym.loc;
+        let explicit = MockValidation::explicitFrameParams(frame);
+        let args = copy [MockValidation::passedArg(copy ValueWrapperExpr(p.loc, VariableCreation::createVarFromDecl(p, isReference-> p.isReference)), p) for p in frame.params];
+
+        context:.enterForeign(isFnBody-> true);
+        context:.enterBlock();
+        context:.setFunctionReturn(frame.retType);
+
+        let mut content: [&Value] = [];
+        {
+            let rec = copy BinaryExpr(loc.locate(Tokens::TILDE_AFF),
+                                      copy ValueWrapperExpr(loc, MockValidation::slotRef(loc, slot.calls)),
+                                      copy ListExpr(loc, loc, copy [copy ListExpr(loc, loc, copy [MockValidation::recordedArg(p) for p in explicit],
+                                                                                  isArray-> false)],
+                                                    isArray-> true));
+            content ~= [ValueValidation::validate(alias context, rec)];
+
+            if let p: &Value = slot.proto && slot.returns !of EmptySymbol {
+                content ~= [ValueValidation::validate(alias context, MockValidation::createSwappedRun(loc, slot, args, frame.retType, p.throwers))];
+            }
+        } exit {
+            context:.safeQuitBlock();
+            context:.exitForeign();
+        }
+
+        content ~= [frame.body];
+        copy FrameGenerator(frame.loc,
+                            implLoc-> frame.loc,
+                            frame.name,
+                            frame.params,
+                            frame.retType,
+                            copy BlockValue(frame.body.loc, frame.body.type, content),
+                            frame.kind,
+                            externLang-> frame.externLang,
+                            isWeak-> false,
+                            templateMapper-> frame.templateMapper,
+                            isNoGC-> frame.isNoGC,
+                            realNames-> realNames)
+    }
+
+    /**
+     * @returns: the parameters of a member frame its calls are recorded with, all but the
+     * object, the lazy ones and the constructor called next by a class constructor
+     * */
+    fn explicitFrameParams(frame: &FrameGenerator)-> [&ProtoVarDeclValue] {
+        let mut res: [&ProtoVarDeclValue] = [];
+        for i, p in frame.params {
+            if p.isSelf || p.isLazy continue;
+            if frame.kind == FrameKind::CTOR_CLASS && i == frame.params.len - 1us continue;
+            res ~= [p];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the value of a parameter of a member frame recorded in its calls, deeply copied
+     * when the callee can mutate what it refers to
+     * */
+    fn recordedArg(p: &ProtoVarDeclValue)-> &Expression {
+        let ref_ = copy ValueWrapperExpr(p.loc, VariableCreation::createVarFromDecl(p, isReference-> p.isReference));
+        if p.type of SliceType && (p.isMutable || p.isReference) {
+            return copy CopyExpr(p.loc, ref_, isDeep-> true);
+        }
+
+        ref_
+    }
+
+    /**
+     * @returns: the declaration of a method forwarding to the real method `m`
+     * */
+    fn createForwardMethod(loc: &Word, m: &MethodPrototypeValue)-> &Declaration {
+        let selfParam = copy VarDeclExpr(loc-> loc.locate(Keys::SELF), name-> loc.locate(Keys::SELF),
+                                         isLazyOrRef-> EOF_WORD,
+                                         isMutOrDmut-> if m.isMutable { loc.locate(Keys::MUTABLE) } else { EOF_WORD },
+                                         type-> EMPTY_EXPR,
+                                         value-> EMPTY_EXPR);
+
+        let params = MockValidation::forwardParams(loc, m.params);
+        let call = copy MultOperatorExpr(loc, loc, MultOperators::CALL,
+                                         copy BinaryExpr(loc.locate(Tokens::DOT), copy VarExpr(loc.locate(Keys::SELF), isQuoted-> false),
+                                                         copy VarExpr(loc.locate(m.sym.path.file), isQuoted-> false)),
+                                         MockValidation::forwardArgs(params, m.params));
+
+        copy FunctionDecl(loc-> loc, comm-> "",
+                          name-> loc.locate(m.sym.path.file),
+                          proto-> FunctionPrototype(copy [selfParam] ~ params, MockValidation::typeExpr(loc, m.retType), false),
+                          body-> copy BlockExpr(loc, loc, content-> copy [call]),
+                          attrs-> [],
+                          throwers-> copy [copy TypeWrapperExpr(loc, t.type) for t in m.throwers],
+                          throwerLoc-> if m.throwers.len != 0us { loc } else { EOF_WORD },
+                          isOver-> false)
+    }
+
+    /**
+     * @returns: the declaration of a constructor forwarding to the real constructor `c`
+     * */
+    fn createForwardCtor(loc: &Word, c: &CtorPrototypeValue)-> &Declaration {
+        let params = MockValidation::forwardParams(loc, c.params);
+        let name = if c.name == "" { EOF_WORD } else { loc.locate(c.name) };
+        let redirect = RedirectCtor(loc.locate(Keys::SELF), name, MockValidation::forwardArgs(params, c.params), []);
+
+        copy CtorDecl(loc, "", name, FunctionPrototype(params, EMPTY_EXPR, false),
+                      redirect-> redirect?,
+                      fields-> [],
+                      body-> copy BlockExpr(loc, loc, content-> []),
+                      attrs-> [],
+                      throwers-> copy [copy TypeWrapperExpr(loc, t.type) for t in c.throwers],
+                      throwerLoc-> if c.throwers.len != 0us { loc } else { EOF_WORD })
+    }
+
+    /**
+     * @returns: the declaration of the parameters of a forwarding member, named after their
+     * position, and located one column apart so that the lazy values forwarding them do not share
+     * a frame
+     * */
+    fn forwardParams(loc: &Word, params: [&ProtoVarDeclValue])-> [&VarDeclExpr] {
+        let mut res: [&VarDeclExpr] = [];
+        for i, p in params {
+            let name = loc.locate(format("arg%", i), 0u64, cast!u64(i));
+            res ~= [copy VarDeclExpr(loc-> name, name-> name,
+                                     isLazyOrRef-> if p.isReference { loc.locate(Keys::REF) } else if p.isLazy { loc.locate(Keys::LAZY) } else { EOF_WORD },
+                                     isMutOrDmut-> if p.isMutable { loc.locate(Keys::MUTABLE) } else { EOF_WORD },
+                                     type-> MockValidation::typeExpr(loc, p.type),
+                                     value-> EMPTY_EXPR)];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the arguments a forwarding member passes its parameters `decls` with, to a
+     * member whose parameters are `params`
+     * */
+    fn forwardArgs(decls: [&VarDeclExpr], params: [&ProtoVarDeclValue])-> [&Expression] {
+        copy [MockValidation::passedArg(copy VarExpr(d.name, isQuoted-> false), params[i]) for i, d in decls]
+    }
+
+    /**
+     * @returns: `arg` passed to the parameter `p`, by reference or alias when `p` requires it,
+     * or as a lazy value evaluating it only when `p` is
+     * */
+    fn passedArg(arg: &Expression, p: &ProtoVarDeclValue)-> &Expression {
+        if p.isSelf return arg;
+        if p.isLazy return copy LazyExpr(arg.loc, arg);
+        if p.isReference return copy RefExpr(arg.loc, arg);
+        if p.isMutable && p.type.needsExplicitAlias return copy AliasExpr(arg.loc, arg);
+        arg
+    }
+
+    /**
+     * @returns: the syntax of a type already validated, its mutability kept, empty for void
+     * */
+    fn typeExpr(loc: &Word, type: &Type)-> &Expression {
+        if type of VoidType return EMPTY_EXPR;
+        copy TypeWrapperExpr(loc, type, asIs-> true)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          USES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Validate the call of a mock, running what it replaces
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     the location of the call
+     *   - mref:    the mock called
+     *   - rights:  the arguments of the call
+     *   - nbNamed: the number of named arguments
+     *   - inCopy:  whether the call occurs inside a copy expression
+     *
+     * @returns: the call
+     *
+     * @throws:
+     *   - ErrorMsg if the mock replaces nothing callable, or the call is invalid
+     */
+    pub fn validateCall(dmut context: &ValidationContext, loc: &Word, mref: &MockRefValue, rights: [&Value], nbNamed: usize, inCopy: bool)-> &Value
+        throws ErrorMsg
+    {
+        if mref.member == "" {
+            if let p: &PrototypeValue = mref.sym.targetValue {
+                let call = CallValidation::validate(alias context, loc, p, rights, nbNamed-> nbNamed, inCopy-> inCopy);
+                return MockValidation::throughMock(call);
+            }
+        } else if mref.member != Keys::SELF && rights.len != 0us {
+            let method = FieldValidation::validate(alias context, loc, BinaryOperators::DOT, rights[0],
+                                                   copy VarExpr(loc.locate(mref.member), isQuoted-> false),
+                                                   inCall-> true);
+
+            let call = CallValidation::validate(alias context, loc, method, rights[1us .. $], nbNamed-> nbNamed, inCopy-> inCopy);
+            return MockValidation::throughMock(call);
+        }
+
+        throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::IS_NOT_CALLABLE, mref));
+    }
+
+    /**
+     * @returns: `call`, marked as made through a mock
+     * */
+    fn throughMock(call: &Value)-> &Value {
+        if let p: &PrototypeCallValue = call return p.withThroughMock();
+        if let m: &MethodCallValue = call return m.withThroughMock();
+        call
+    }
+
+    /**
+     * Validate the access to a slot of a mock, `.calls` or `.returns`
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     the location of the access
+     *   - mref:    the mock, or the member of its target, accessed
+     *   - right:   the name of the slot
+     *
+     * @returns: the global variable of the slot
+     *
+     * @throws:
+     *   - ErrorMsg if the slot does not exist
+     */
+    pub fn validateField(loc: &Word, mref: &MockRefValue, right: &Expression)-> &Value
+        throws ErrorMsg
+    {
+        let name = if let v: &VarExpr = right { v.name.str } else { "" };
+        let slot = MockValidation::findSlot(loc, mref, name);
+        match name {
+            MockKeys::CALLS => {
+                return MockValidation::slotRef(loc, slot.calls);
+            }
+            MockKeys::RETURNS => {
+                if slot.returns of EmptySymbol {
+                    throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::MOCK_CTOR_RETURNS, mref));
+                }
+
+                return MockValidation::slotRef(loc, slot.returns);
+            }
+        }
+
+        throw copy ErrorMsg::fatal(right.loc, format(ValidateErrorMessage::MOCK_NO_SLOT, mref, name));
+    }
+
+    /**
+     * Validate the assignment of the function a test swaps in through the `.returns` slot
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     the location of the assignment
+     *   - mref:    the mock, or the member of its target, assigned
+     *   - right:   the assigned function
+     *
+     * @returns: the assignment
+     *
+     * @throws:
+     *   - ErrorMsg if the function does not have the prototype of the replaced frame
+     */
+    pub fn validateReturnsAssign(dmut context: &ValidationContext, loc: &Word, mref: &MockRefValue, right: &Expression)-> &Value
+        throws ErrorMsg
+    {
+        let slot = MockValidation::findSlot(loc, mref, MockKeys::RETURNS);
+        if slot.returns of EmptySymbol {
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::MOCK_CTOR_RETURNS, mref));
+        }
+
+        let returns = MockValidation::slotRef(loc, slot.returns);
+        let dgType = if let o: &OptionType = returns.type { o.wrapped } else { panic; };
+
+        let value = ValueValidation::validate(alias context, right);
+        let swapped = TypeInference::inferValueForType(alias context, right.loc, value, dgType, byReference-> false);
+        let opt = copy OptionValue(right.loc, returns.type, swapped);
+
+        return BinaryAffectValidation::validate(alias context, loc, BinaryOperators::EQUAL, returns, copy ValueWrapperExpr(right.loc, opt));
+    }
+
+    /**
+     * @returns: the slot of the frame named by `mref`
+     *
+     * @throws:
+     *   - ErrorMsg if the mock replaces no such frame, or several
+     */
+    fn findSlot(loc: &Word, mref: &MockRefValue, name: [c8])-> MockSlot
+        throws ErrorMsg
+    {
+        let mut found: [MockSlot] = [];
+        for s in mref.sym.slots if s.name == mref.member {
+            found ~= [s];
+        }
+
+        if found.len == 1us return found[0];
+        if found.len == 0us {
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::MOCK_NO_SLOT, mref, name));
+        }
+
+        throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::MOCK_AMBIGUOUS_TARGET, mref));
+    }
+
+    /**
+     * Validate a path through a mock: a member of the module it names, or a member of the type
+     * it mocks
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     the location of the path
+     *   - mref:    the mock
+     *   - right:   the name of the member
+     *
+     * @returns: the member
+     *
+     * @throws:
+     *   - ErrorMsg if the mock names no such member
+     */
+    pub fn validatePath(dmut context: &ValidationContext, loc: &Word, mref: &MockRefValue, right: &VarExpr)-> &Value
+        throws ErrorMsg
+    {
+        if mref.member == "" {
+            if let m: &ModuleRefValue = mref.sym.targetValue {
+                let referent = context.referent;
+                context.mockContext:.liftPrivacy(referent);
+                {
+                    let dmut res = context:.getLocalFromMod(m, right.name.str);
+                    if res.len != 0us {
+                        return VariableValidation::validateMultSymbols(alias context, loc, alias res, nameLoc-> right.name);
+                    }
+                } exit {
+                    context.mockContext:.restorePrivacy();
+                }
+            }
+
+            for s in mref.sym.slots if s.name == right.name.str {
+                return copy MockRefValue(loc, mref.sym, member-> right.name.str);
+            }
+        }
+
+        throw copy ErrorMsg::fatal(right.loc, format(ValidateErrorMessage::MOCK_NO_SLOT, mref, right.name.str));
+    }
+
+    /**
+     * Validate a path through a mock used as a type: a type of the module it names
+     *
+     * @params:
+     *   - context:         validation context
+     *   - mref:            the mock
+     *   - right:           the name of the type
+     *   - parentMutable:   whether the enclosing type is mutable
+     *   - isMutable:       whether the type is mutable
+     *   - isDeeplyMutable: whether the type is deeply mutable
+     *
+     * @returns: the type
+     *
+     * @throws:
+     *   - ErrorMsg if the mock names no such type
+     */
+    pub fn validateTypePath(dmut context: &ValidationContext, mref: &MockRefValue, right: &VarExpr,
+                            parentMutable: bool, isMutable: bool, isDeeplyMutable: bool)-> &Type
+        throws ErrorMsg
+    {
+        if mref.member == "" {
+            if let m: &ModuleRefValue = mref.sym.targetValue {
+                let referent = context.referent;
+                context.mockContext:.liftPrivacy(referent);
+                {
+                    let dmut res = context:.getLocalFromMod(m, right.name.str);
+                    if res.len != 0us {
+                        return TypeValidation::validateMultSymbols(alias context, right.loc, alias res, parentMutable, isMutable, isDeeplyMutable);
+                    }
+                } exit {
+                    context.mockContext:.restorePrivacy();
+                }
+            }
+        }
+
+        throw copy ErrorMsg::fatal(right.loc, format(ValidateErrorMessage::MOCK_NO_SLOT, mref, right.name.str));
+    }
+}
