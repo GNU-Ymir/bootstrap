@@ -550,6 +550,9 @@ Things that will bite you here:
   the rest of the run.
 - **A test that crashes the process takes the whole run down.** There is no worker process to
   lose and attribute the crash to; the segfault handler prints the trace of the faulty thread.
+- **SIGINT and SIGTERM keep a handler of the runner** (`test-rt/run.c`) that does what `SIG_DFL`
+  does: SDL and the like install theirs only over `SIG_DFL`, turning Ctrl+C into a quit event no
+  test polls, and the run went on with gyllir gone (MID-189). Don't remove it as a no-op.
 - **Stack trace resolution is serialized** (`__YRT_STACK_TRACE_MUTEX__` in
   `rt/except/stacktrace.c`, around the shared `__ELF_LOADER__`/`__DWARF_LOADER__`). The DWARF
   loader keeps its parsed compile units for the whole process — loading one sorts its line table

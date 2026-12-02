@@ -55,12 +55,35 @@ uint8_t _yrt_next_parameter_set (void * closure, uint8_t (*func) (void *, void *
   return func (closure, out);
 }
 
+static void terminate_on_signal (int sig) {
+  signal (sig, SIG_DFL);
+  raise (sig);
+}
+
+// Libraries a test initializes may take SIGINT and SIGTERM over while they are left at SIG_DFL
+// (SDL turns them into a quit event nobody polls), leaving the run deaf to Ctrl+C. A handler doing
+// what SIG_DFL does holds the slot; a signal the parent made ignored stays ignored.
+static void keep_terminating_signals () {
+  int sigs[] = { SIGINT, SIGTERM };
+  for (size_t i = 0; i < sizeof (sigs) / sizeof (sigs[0]); i++) {
+    struct sigaction old;
+    if (sigaction (sigs[i], NULL, &old) != 0 || old.sa_handler != SIG_DFL) continue;
+
+    struct sigaction sa;
+    memset (&sa, 0, sizeof (sa));
+    sa.sa_handler = &terminate_on_signal;
+    sigemptyset (&sa.sa_mask);
+    sigaction (sigs[i], &sa, NULL);
+  }
+}
+
 int _yrt_run_unittests (int argc, char ** argv) {
   // The generated main of a unittest binary calls this entry point directly,
   // instead of _yrt_run_main[_debug], so the runtime is still uninitialized
   // here. Test binaries are always compiled with debug enabled, hence the
   // isDebug argument, which is what makes stack traces available in tests.
   _yrt_init_runtime (1);
+  keep_terminating_signals ();
 
   int ret = _yrt_run_unittests_impl (_yrt_create_args_slice (argc, argv));
   _yrt_nh_exit ();
