@@ -1,0 +1,876 @@
+/**
+ * This module implements the class `UdpSocket`, to send and receive udp datagrams.
+ * @Authors: Emile Cadorel
+ * @Licence: GPLv3
+ * <hr>
+ * */
+
+in udp_socket;
+
+use std::net;
+use std::net::udp::{udp_error, udp_error_code};
+use std::time;
+use std::traits;
+
+use etc::c::{files, socket};
+use etc::runtime::errno;
+
+/**
+ * A udp socket, bound to a local address, sending and receiving datagrams.
+ * A datagram is sent and received whole: it either fits a single send, or the send fails, and
+ * a datagram longer than the buffer it is received in is truncated to that buffer.
+ * @example:
+ * ```
+ * use std::net::udp;
+ * use std::net;
+ *
+ * fn exchange ()
+ *    throws UdpError
+ * {
+ *    // port 0 lets the system choose a free port, that `addr` reports
+ *    let dmut a = UdpSocket::bind(SockAddr(Ipv4::LOCALHOST, 0u16));
+ *    let dmut b = UdpSocket::bind(SockAddr(Ipv4::LOCALHOST, 0u16));
+ *
+ *    a:.sendTo("ping"s8, b.addr);
+ *    let (datagram, from) = b:.recvFrom();
+ *    println(datagram, " from ", from); // [112, 105, 110, 103] from 127.0.0.1 <port of a>
+ *
+ *    a:.dispose();
+ *    b:.dispose();
+ * }
+ * ```
+ */
+@final
+pub class UdpSocket {
+
+    // The file descriptor of the socket, -1 once disposed
+    let mut _sockFd: i32 = -1;
+
+    // The local address to which the socket is bound
+    let mut _addr: SockAddr;
+
+    // The peer of a connected socket
+    let mut _peer: SockAddr;
+
+    // True if the socket is connected to `_peer`
+    let mut _connected: bool = false;
+
+    // True for an ipv4 socket, false for an ipv6 one
+    let mut _isV4: bool = false;
+
+    // The longest wait of a reception, zero waiting forever
+    let mut _recvTimeout: Duration = Duration(0u64, 0u64);
+
+    // The longest wait of a send, zero waiting forever
+    let mut _sendTimeout: Duration = Duration(0u64, 0u64);
+
+    // True if the socket never waits
+    let mut _nonBlocking: bool = false;
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          CTORS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Create a udp socket bound to `addr`, ipv4 or ipv6 depending on its ip
+     * @params:
+     *    - addr: the local address to bind, port 0 letting the system choose a free one
+     *    - reuseAddr: set SO_REUSEADDR before binding, to let other sockets bind the same address (several receivers of a multicast group)
+     * @throws:
+     *    - UdpError: if the socket cannot be created or bound
+     * @example:
+     * ```
+     * use std::net::udp;
+     * use std::net;
+     *
+     * fn listen ()
+     *    throws UdpError
+     * {
+     *    let dmut sock = UdpSocket::bind(SockAddr(Ipv6::UNSPECIFIED, 0u16));
+     *    println("listening on port ", sock.addr.port);
+     *    sock:.dispose();
+     * }
+     * ```
+     * */
+    pub self bind(addr: SockAddr, reuseAddr: bool = false)
+        with _addr = addr
+        , _peer = SockAddr(Ipv4::UNSPECIFIED, 0u16)
+        throws UdpError
+    {
+        if let SockAddr(ip-> ip: &Ipv6Addr, port-> p) = addr {
+            self._isV4 = false;
+            self:.open(AddressFamily::AF_INET6, reuseAddr);
+
+            let mut servaddr = c_addr::toC(ip, p);
+            if socket::bind(self._sockFd, &servaddr, cast!usize(sockaddr_in6::size)) != 0 {
+                self:.abort(UdpErrorCode::BIND, "failed to bind");
+            }
+
+            let mut len = sockaddr_in6::size;
+            if socket::getsockname(self._sockFd, alias &servaddr, alias &len) == 0 {
+                self._addr = SockAddr(ip, ntohs(servaddr.sin6_port));
+            }
+        }
+
+        else if let SockAddr(ip-> ip: &Ipv4Addr, port-> p) = addr {
+            self._isV4 = true;
+            self:.open(AddressFamily::AF_INET, reuseAddr);
+
+            let mut servaddr = c_addr::toC(ip, p);
+            if socket::bind(self._sockFd, &servaddr, cast!usize(sockaddr_in::size)) != 0 {
+                self:.abort(UdpErrorCode::BIND, "failed to bind");
+            }
+
+            let mut len = sockaddr_in::size;
+            if socket::getsockname(self._sockFd, alias &servaddr, alias &len) == 0 {
+                self._addr = SockAddr(ip, ntohs(servaddr.sin_port));
+            }
+        }
+
+        else {
+            throw copy UdpError(UdpErrorCode::ADDR_TYPE, "unknown address type " ~ (addr.ip.__typeinfo__.name));
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the local address to which the socket is bound, with the port the system chose if it was bound to port 0
+     * */
+    @field
+    pub fn addr(self)-> SockAddr {
+        self._addr
+    }
+
+    /**
+     * @returns: the address to which the socket is connected
+     * @throws:
+     *    - UdpError: if the socket is not connected
+     * */
+    pub fn peer(self)-> SockAddr
+        throws UdpError
+    {
+        if !self._connected {
+            throw copy UdpError(UdpErrorCode::NOT_CONNECTED, "socket is not connected");
+        }
+
+        self._peer
+    }
+
+    /**
+     * @returns: true iif the socket is connected to a peer
+     * */
+    pub fn isConnected(self)-> bool {
+        self._connected
+    }
+
+    /**
+     * @returns: true iif the socket is not disposed
+     * */
+    pub fn isOpen(self)-> bool {
+        self._sockFd >= 0
+    }
+
+    /**
+     * @returns: the file descriptor of the socket
+     * @warning: for low level management only
+     * */
+    pub fn getHandle(self)-> i32 {
+        self._sockFd
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          CONNECTION          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Connect the socket to `addr`: `send` then sends to it, and the socket only receives the datagrams it sends.
+     * No packet is exchanged, a udp connection only sets the default destination.
+     * @params:
+     *    - addr: the peer, of the same family as the socket
+     * @throws:
+     *    - UdpError: if `addr` is of the other family, or the system refuses it (e.g. no route to it)
+     * @example:
+     * ```
+     * use std::net::udp;
+     * use std::net;
+     *
+     * fn ping (server: SockAddr)
+     *    throws UdpError
+     * {
+     *    let dmut sock = UdpSocket::bind(SockAddr(Ipv4::UNSPECIFIED, 0u16));
+     *    sock:.connect(server);
+     *    sock:.send("ping"s8);
+     *    println(sock:.recv());
+     *    sock:.dispose();
+     * }
+     * ```
+     * */
+    pub fn connect(mut self, addr: SockAddr)
+        throws UdpError
+    {
+        self.checkOpen();
+        errno(ErrnoValue::NONE);
+        let res = if self._isV4 {
+            let servaddr = self.toC4(addr);
+            socket::connect(self._sockFd, cast!{*sockaddr} (&servaddr), cast!u32(sockaddr_in::size))
+        } else {
+            let servaddr = self.toC6(addr);
+            socket::connect(self._sockFd, cast!{*sockaddr} (&servaddr), cast!u32(sockaddr_in6::size))
+        };
+
+        if res != 0 {
+            throw errnoError(UdpErrorCode::CONNECT, "failed to connect", errno());
+        }
+
+        self._peer = addr;
+        self._connected = true;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SENDING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Send the bytes of `data` as one datagram to the peer of a connected socket
+     * @throws:
+     *    - UdpError: if the socket is not connected, the datagram is too long, or the send would block a non blocking socket
+     * */
+    pub fn if isScalar!{U} send {T of [U], U} (mut self, data: T)
+        throws UdpError
+    {
+        if !self._connected {
+            throw copy UdpError(UdpErrorCode::NOT_CONNECTED, "socket is not connected");
+        }
+
+        self:.innerSend(cast!{*void} (data.ptr), data.len * cast!usize(U::size), null, 0u32);
+    }
+
+    /**
+     * Send the bytes of `data` as one datagram to `addr`
+     * @params:
+     *    - data: the content of the datagram
+     *    - addr: the destination, of the same family as the socket
+     * @throws:
+     *    - UdpError: if `addr` is of the other family, the datagram is too long, or the send would block a non blocking socket
+     * @example:
+     * ```
+     * use std::net::udp;
+     * use std::net;
+     *
+     * fn notify (dmut sock: &UdpSocket, to: SockAddr)
+     *    throws UdpError
+     * {
+     *    sock:.sendTo("deploy.count:1|c"s8, to);
+     *    sock:.sendTo(copy [1u32, 2u32], to); // 8 bytes, in the byte order of the host
+     * }
+     * ```
+     * */
+    pub fn if isScalar!{U} sendTo {T of [U], U} (mut self, data: T, addr: SockAddr)
+        throws UdpError
+    {
+        let len = data.len * cast!usize(U::size);
+        if self._isV4 {
+            let dest = self.toC4(addr);
+            self:.innerSend(cast!{*void} (data.ptr), len, cast!{*sockaddr} (&dest), cast!u32(sockaddr_in::size));
+        } else {
+            let dest = self.toC6(addr);
+            self:.innerSend(cast!{*void} (data.ptr), len, cast!{*sockaddr} (&dest), cast!u32(sockaddr_in6::size));
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          RECEIVING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Wait for a datagram, from the peer if the socket is connected, from anyone otherwise
+     * @params:
+     *    - limit: the longest datagram accepted, a longer one being truncated
+     * @returns: the content of the datagram
+     * @throws:
+     *    - UdpError: if the receive timeout expired, or no datagram is waiting on a non blocking socket (WOULD_BLOCK), or the reception failed
+     * */
+    pub fn recv(mut self, limit: usize = 65536us)-> [u8]
+        throws UdpError
+    {
+        let dmut buffer = core::types::array::allocArray!{u8} (limit);
+        let len = self:.recv(alias buffer).len;
+
+        copy buffer[0us .. len]
+    }
+
+    /**
+     * Wait for a datagram, from the peer if the socket is connected, from anyone otherwise
+     * @params:
+     *    - buffer: where to write the datagram, a longer one being truncated to its length
+     * @returns: the part of `buffer` the datagram filled
+     * @throws:
+     *    - UdpError: if the receive timeout expired, or no datagram is waiting on a non blocking socket (WOULD_BLOCK), or the reception failed
+     * @example:
+     * ```
+     * use std::net::udp;
+     *
+     * fn drain (dmut sock: &UdpSocket)
+     *    throws UdpError
+     * {
+     *    // the buffer is reused for each datagram, nothing is allocated
+     *    let dmut buffer = copy [0u8 ; 1500us];
+     *    loop {
+     *       let datagram = sock:.recv(alias buffer);
+     *       println(datagram.len, " bytes");
+     *    }
+     * }
+     * ```
+     * */
+    pub fn recv(mut self, dmut buffer: [u8])-> [u8]
+        throws UdpError
+    {
+        let len = self:.innerRecv(cast!{*void} (buffer.ptr), buffer.len, null, null);
+        buffer[0us .. len]
+    }
+
+    /**
+     * Wait for a datagram, from the peer if the socket is connected, from anyone otherwise
+     * @params:
+     *    - limit: the longest datagram accepted, a longer one being truncated
+     * @returns: the content of the datagram, and the address that sent it
+     * @throws:
+     *    - UdpError: if the receive timeout expired, or no datagram is waiting on a non blocking socket (WOULD_BLOCK), or the reception failed
+     * @example:
+     * ```
+     * use std::net::udp;
+     *
+     * fn echo (dmut sock: &UdpSocket)
+     *    throws UdpError
+     * {
+     *    let (datagram, from) = sock:.recvFrom();
+     *    sock:.sendTo(datagram, from);
+     * }
+     * ```
+     * */
+    pub fn recvFrom(mut self, limit: usize = 65536us)-> ([u8], SockAddr)
+        throws UdpError
+    {
+        let dmut buffer = core::types::array::allocArray!{u8} (limit);
+        let (datagram, from) = self:.recvFrom(alias buffer);
+
+        (copy datagram, from)
+    }
+
+    /**
+     * Wait for a datagram, from the peer if the socket is connected, from anyone otherwise
+     * @params:
+     *    - buffer: where to write the datagram, a longer one being truncated to its length
+     * @returns: the part of `buffer` the datagram filled, and the address that sent it
+     * @throws:
+     *    - UdpError: if the receive timeout expired, or no datagram is waiting on a non blocking socket (WOULD_BLOCK), or the reception failed
+     * */
+    pub fn recvFrom(mut self, dmut buffer: [u8])-> ([u8], SockAddr)
+        throws UdpError
+    {
+        if self._isV4 {
+            let mut src = sockaddr_in();
+            let mut srclen = sockaddr_in::size;
+            let len = self:.innerRecv(cast!{*void} (buffer.ptr), buffer.len, cast!{*sockaddr} (&src), &srclen);
+
+            (buffer[0us .. len], c_addr::fromC(src))
+        } else {
+            let mut src = sockaddr_in6();
+            let mut srclen = sockaddr_in6::size;
+            let len = self:.innerRecv(cast!{*void} (buffer.ptr), buffer.len, cast!{*sockaddr} (&src), &srclen);
+
+            (buffer[0us .. len], c_addr::fromC(src))
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          OPTIONS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Bound the time a reception waits for a datagram, after which it throws a WOULD_BLOCK UdpError
+     * @params:
+     *    - timeout: the longest wait, a null or negative one waiting forever
+     * @throws:
+     *    - UdpError: if the socket is disposed
+     * @example:
+     * ```
+     * use std::net::udp;
+     * use std::time;
+     *
+     * fn poll (dmut sock: &UdpSocket)-> [u8]
+     *    throws UdpError
+     * {
+     *    sock:.setRecvTimeout(millis(250u64));
+     *    {
+     *       return sock:.recv();
+     *    } catch {
+     *       err: &UdpError => {
+     *          if err.code != UdpErrorCode::WOULD_BLOCK { throw err; }
+     *          return [];
+     *       }
+     *    }
+     * }
+     * ```
+     * */
+    pub fn setRecvTimeout(mut self, timeout: Duration)
+        throws UdpError
+    {
+        self.checkOpen();
+        self._recvTimeout = if timeout.isNegative() { Duration(0u64, 0u64) } else { timeout };
+    }
+
+    /**
+     * Bound the time a send waits for room in the send buffer, after which it throws a WOULD_BLOCK UdpError
+     * @params:
+     *    - timeout: the longest wait, a null or negative one waiting forever
+     * @throws:
+     *    - UdpError: if the socket is disposed
+     * */
+    pub fn setSendTimeout(mut self, timeout: Duration)
+        throws UdpError
+    {
+        self.checkOpen();
+        self._sendTimeout = if timeout.isNegative() { Duration(0u64, 0u64) } else { timeout };
+    }
+
+    /**
+     * Make the sends and receptions of the socket fail with a WOULD_BLOCK UdpError instead of waiting
+     * @params:
+     *    - nonBlocking: true to never wait, false to wait again
+     * @throws:
+     *    - UdpError: if the system refuses the option
+     * */
+    pub fn setNonBlocking(mut self, nonBlocking: bool)
+        throws UdpError
+    {
+        self.checkOpen();
+        let old = fcntl(self._sockFd, FileFlags::F_GETFL, 0u32);
+        let flags = if nonBlocking { old | SocketFlag::O_NONBLOCK } else { old & !SocketFlag::O_NONBLOCK };
+        if old == u32::max || fcntl(self._sockFd, FileFlags::F_SETFL, flags) == u32::max {
+            throw errnoError(UdpErrorCode::OPTION, "failed to set O_NONBLOCK", errno());
+        }
+
+        self._nonBlocking = nonBlocking;
+    }
+
+    /**
+     * Allow or forbid sending to a broadcast address (SO_BROADCAST)
+     * @throws:
+     *    - UdpError: if the system refuses the option
+     * @example:
+     * ```
+     * use std::net::udp;
+     * use std::net;
+     *
+     * fn announce (dmut sock: &UdpSocket)
+     *    throws UdpError
+     * {
+     *    sock:.setBroadcast(true);
+     *    sock:.sendTo("hello"s8, SockAddr(Ipv4::BROADCAST, 9999u16));
+     * }
+     * ```
+     * */
+    pub fn setBroadcast(mut self, enable: bool)
+        throws UdpError
+    {
+        let val: i32 = if enable { 1 } else { 0 };
+        self.setOption(socket::SOL_SOCKET, SocketOptions::SO_BROADCAST, cast!{*void} (&val), cast!u32(i32::size), "SO_BROADCAST");
+    }
+
+    /**
+     * Join the ipv4 multicast group `group`, to receive the datagrams sent to it
+     * @params:
+     *    - group: the multicast address
+     *    - iface: the address of the local interface joining, the unspecified address letting the system choose
+     * @throws:
+     *    - UdpError: if the system refuses to join (e.g. `group` is not a multicast address)
+     * @example:
+     * ```
+     * use std::net::udp;
+     * use std::net;
+     *
+     * fn subscribe ()-> dmut &UdpSocket
+     *    throws UdpError
+     * {
+     *    let dmut sock = UdpSocket::bind(SockAddr(Ipv4::UNSPECIFIED, 5007u16), reuseAddr-> true);
+     *    sock:.joinMulticast(copy Ipv4Addr([239u8, 1u8, 2u8, 3u8]));
+     *    alias sock
+     * }
+     * ```
+     * */
+    pub fn joinMulticast(mut self, group: &Ipv4Addr, iface: &Ipv4Addr = Ipv4::UNSPECIFIED)
+        throws UdpError
+    {
+        let req = ip_mreq(in_addr(s_addr-> group.toN()), in_addr(s_addr-> iface.toN()));
+        self.setOption(IpOptions::IPPROTO_IP, IpOptions::IP_ADD_MEMBERSHIP, cast!{*void} (&req), cast!u32(ip_mreq::size), "IP_ADD_MEMBERSHIP");
+    }
+
+    /**
+     * Leave the ipv4 multicast group `group`
+     * @params:
+     *    - group: the multicast address
+     *    - iface: the address of the local interface that joined it
+     * @throws:
+     *    - UdpError: if the socket did not join it
+     * */
+    pub fn leaveMulticast(mut self, group: &Ipv4Addr, iface: &Ipv4Addr = Ipv4::UNSPECIFIED)
+        throws UdpError
+    {
+        let req = ip_mreq(in_addr(s_addr-> group.toN()), in_addr(s_addr-> iface.toN()));
+        self.setOption(IpOptions::IPPROTO_IP, IpOptions::IP_DROP_MEMBERSHIP, cast!{*void} (&req), cast!u32(ip_mreq::size), "IP_DROP_MEMBERSHIP");
+    }
+
+    /**
+     * Join the ipv6 multicast group `group`, to receive the datagrams sent to it
+     * @params:
+     *    - group: the multicast address
+     *    - iface: the index of the local interface joining, 0 letting the system choose
+     * @throws:
+     *    - UdpError: if the system refuses to join (e.g. `group` is not a multicast address)
+     * */
+    pub fn joinMulticast(mut self, group: &Ipv6Addr, iface: u32 = 0u32)
+        throws UdpError
+    {
+        let req = ipv6_mreq(in6_addr(s6_addr-> group.toN()), iface);
+        self.setOption(Ipv6Options::IPPROTO_IPV6, Ipv6Options::IPV6_ADD_MEMBERSHIP, cast!{*void} (&req), cast!u32(ipv6_mreq::size), "IPV6_ADD_MEMBERSHIP");
+    }
+
+    /**
+     * Leave the ipv6 multicast group `group`
+     * @params:
+     *    - group: the multicast address
+     *    - iface: the index of the local interface that joined it
+     * @throws:
+     *    - UdpError: if the socket did not join it
+     * */
+    pub fn leaveMulticast(mut self, group: &Ipv6Addr, iface: u32 = 0u32)
+        throws UdpError
+    {
+        let req = ipv6_mreq(in6_addr(s6_addr-> group.toN()), iface);
+        self.setOption(Ipv6Options::IPPROTO_IPV6, Ipv6Options::IPV6_DROP_MEMBERSHIP, cast!{*void} (&req), cast!u32(ipv6_mreq::size), "IPV6_DROP_MEMBERSHIP");
+    }
+
+    /**
+     * Choose the local interface the ipv4 multicast datagrams the socket sends leave from
+     * @params:
+     *    - iface: the address of the interface, the unspecified address letting the system choose
+     * @throws:
+     *    - UdpError: if no local interface has the address `iface`
+     * */
+    pub fn setMulticastInterface(mut self, iface: &Ipv4Addr)
+        throws UdpError
+    {
+        let val = in_addr(s_addr-> iface.toN());
+        self.setOption(IpOptions::IPPROTO_IP, IpOptions::IP_MULTICAST_IF, cast!{*void} (&val), cast!u32(in_addr::size), "IP_MULTICAST_IF");
+    }
+
+    /**
+     * Choose the local interface the ipv6 multicast datagrams the socket sends leave from
+     * @params:
+     *    - iface: the index of the interface, 0 letting the system choose
+     * @throws:
+     *    - UdpError: if no local interface has the index `iface`
+     * */
+    pub fn setMulticastInterface(mut self, iface: u32)
+        throws UdpError
+    {
+        let val: i32 = cast!i32(iface);
+        self.setOption(Ipv6Options::IPPROTO_IPV6, Ipv6Options::IPV6_MULTICAST_IF, cast!{*void} (&val), cast!u32(i32::size), "IPV6_MULTICAST_IF");
+    }
+
+    /**
+     * Choose whether the multicast datagrams the socket sends are looped back to the local sockets that joined their group (true by default)
+     * @throws:
+     *    - UdpError: if the system refuses the option
+     * */
+    pub fn setMulticastLoop(mut self, enable: bool)
+        throws UdpError
+    {
+        let val: i32 = if enable { 1 } else { 0 };
+        if self._isV4 {
+            self.setOption(IpOptions::IPPROTO_IP, IpOptions::IP_MULTICAST_LOOP, cast!{*void} (&val), cast!u32(i32::size), "IP_MULTICAST_LOOP");
+        } else {
+            self.setOption(Ipv6Options::IPPROTO_IPV6, Ipv6Options::IPV6_MULTICAST_LOOP, cast!{*void} (&val), cast!u32(i32::size), "IPV6_MULTICAST_LOOP");
+        }
+    }
+
+    /**
+     * Set how many routers the multicast datagrams the socket sends may cross (1 by default, the local network)
+     * @throws:
+     *    - UdpError: if the system refuses the option (`ttl` > 255)
+     * */
+    pub fn setMulticastTtl(mut self, ttl: u32)
+        throws UdpError
+    {
+        let val: i32 = cast!i32(ttl);
+        if self._isV4 {
+            self.setOption(IpOptions::IPPROTO_IP, IpOptions::IP_MULTICAST_TTL, cast!{*void} (&val), cast!u32(i32::size), "IP_MULTICAST_TTL");
+        } else {
+            self.setOption(Ipv6Options::IPPROTO_IPV6, Ipv6Options::IPV6_MULTICAST_HOPS, cast!{*void} (&val), cast!u32(i32::size), "IPV6_MULTICAST_HOPS");
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CLOSING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Close the socket, any later operation on it throwing a SOCKET_CLOSED UdpError
+     * */
+    pub fn dispose(mut self) {
+        if self._sockFd >= 0 {
+            socket::close(self._sockFd);
+            self._sockFd = -1;
+            self._connected = false;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          MISC          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    impl std::stream::Streamable {
+        pub over toStream(self, dmut stream: &std::stream::StringStream) {
+            stream:.write(self.__typeinfo__.name):.write(" (");
+            if self._sockFd < 0 {
+                stream:.write("CLOSED)");
+            } else if self._connected {
+                stream:.write("OPEN-> ", self._addr, " => ", self._peer, "/", self._sockFd, ")");
+            } else {
+                stream:.write("OPEN-> ", self._addr, "/", self._sockFd, ")");
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          INNER          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Create the socket of the family `family`
+     * */
+    prv fn open(mut self, family: AddressFamily, reuseAddr: bool)
+        throws UdpError
+    {
+        errno(ErrnoValue::NONE);
+        self._sockFd = socket::socket(family, SocketType::SOCK_DGRAM, 0);
+        if self._sockFd < 0 {
+            throw errnoError(UdpErrorCode::SOCKET_CREATION, "failed to create socket", errno());
+        }
+
+        if reuseAddr {
+            let reuse: i32 = 1;
+            if socket::setsockopt(self._sockFd, socket::SOL_SOCKET, SocketOptions::SO_REUSEADDR, cast!{*void} (&reuse), cast!u32(i32::size)) != 0 {
+                self:.abort(UdpErrorCode::OPTION, "failed to set SO_REUSEADDR");
+            }
+        }
+    }
+
+    /**
+     * Close the socket, and throw the error errno holds
+     * */
+    prv fn abort(mut self, code: UdpErrorCode, what: [c8])
+        throws UdpError
+    {
+        let err = errno();
+        socket::close(self._sockFd);
+        self._sockFd = -1;
+
+        throw errnoError(code, what, err);
+    }
+
+    /**
+     * Throw a SOCKET_CLOSED UdpError if the socket was disposed
+     * */
+    prv fn checkOpen(self)
+        throws UdpError
+    {
+        if self._sockFd < 0 {
+            throw copy UdpError(UdpErrorCode::SOCKET_CLOSED, "socket closed");
+        }
+    }
+
+    /**
+     * @returns: the C structure of `addr`, that must be an ipv4 address
+     * */
+    prv fn toC4(self, addr: SockAddr)-> sockaddr_in
+        throws UdpError
+    {
+        if let SockAddr(ip-> ip: &Ipv4Addr, port-> p) = addr {
+            return c_addr::toC(ip, p);
+        }
+
+        throw copy UdpError(UdpErrorCode::ADDR_TYPE, "an ipv4 socket cannot reach " ~ (addr.ip.__typeinfo__.name));
+    }
+
+    /**
+     * @returns: the C structure of `addr`, that must be an ipv6 address
+     * */
+    prv fn toC6(self, addr: SockAddr)-> sockaddr_in6
+        throws UdpError
+    {
+        if let SockAddr(ip-> ip: &Ipv6Addr, port-> p) = addr {
+            return c_addr::toC(ip, p);
+        }
+
+        throw copy UdpError(UdpErrorCode::ADDR_TYPE, "an ipv6 socket cannot reach " ~ (addr.ip.__typeinfo__.name));
+    }
+
+    /**
+     * Send one datagram to `dest`, or to the peer if `dest` is null
+     * */
+    prv fn innerSend(mut self, ptr: *void, len: usize, dest: *sockaddr, destlen: u32)
+        throws UdpError
+    {
+        self.checkOpen();
+        let deadline = Instant::now() + self._sendTimeout;
+        let mut sent = false;
+        while !sent {
+            let flags = self.waitReady(UdpErrorCode::SEND, PollEvent::POLLOUT, self._sendTimeout, deadline);
+
+            errno(ErrnoValue::NONE);
+            sent = socket::sendto(self._sockFd, ptr, len, flags, dest, destlen) >= 0;
+            if !sent {
+                self.checkRetry(UdpErrorCode::SEND, "failed to send", self._sendTimeout);
+            }
+        }
+    }
+
+    /**
+     * Receive one datagram, writing its sender into `src` unless it is null
+     * @returns: the length of the datagram, at most `len`
+     * */
+    prv fn innerRecv(mut self, ptr: *void, len: usize, src: *sockaddr, srclen: *u32)-> usize
+        throws UdpError
+    {
+        self.checkOpen();
+        let deadline = Instant::now() + self._recvTimeout;
+        let mut res: isize = -1;
+        while res < 0 {
+            let flags = self.waitReady(UdpErrorCode::RECEIVE, PollEvent::POLLIN, self._recvTimeout, deadline);
+
+            errno(ErrnoValue::NONE);
+            res = socket::recvfrom(self._sockFd, ptr, len, flags, src, srclen);
+            if res < 0 {
+                self.checkRetry(UdpErrorCode::RECEIVE, "failed to receive", self._recvTimeout);
+            }
+        }
+
+        cast!usize(res)
+    }
+
+    /**
+     * @returns: true if a transfer waits at most `timeout`, instead of not at all or forever
+     * */
+    prv fn waits(self, timeout: Duration)-> bool {
+        !self._nonBlocking && !timeout.isNegative() && timeout != Duration(0u64, 0u64)
+    }
+
+    /**
+     * Wait until the socket is ready for `event`, if a transfer waits at most `timeout`.
+     * The deadline is checked again after each wake up, a signal interrupting the wait included.
+     * @returns: the flags of the transfer, that must not wait once the socket is ready
+     * */
+    prv fn waitReady(self, code: UdpErrorCode, event: PollEvent, timeout: Duration, deadline: Instant)-> i32
+        throws UdpError
+    {
+        if !self.waits(timeout) { return 0; }
+
+        let mut ready = false;
+        while !ready {
+            let left = deadline - Instant::now();
+            if left.isNegative() || left == Duration(0u64, 0u64) {
+                throw copy UdpError(UdpErrorCode::WOULD_BLOCK, "timed out");
+            }
+
+            let ms = if left.allMillis >= 1_000_000_000u64 { 1_000_000_000u64 } else { left.allMillis + 1u64 };
+            let fds = pollfd_t(self._sockFd, event);
+
+            errno(ErrnoValue::NONE);
+            let res = socket::poll(&fds, 1us, cast!u32(ms));
+            if res < 0 && errno() != ErrnoValue::EINTR {
+                throw errnoError(code, "failed to wait", errno());
+            }
+
+            ready = res > 0;
+        }
+
+        cast!i32(SocketFlag::MSG_DONTWAIT)
+    }
+
+    /**
+     * Throw the error of a failed transfer, unless it is to be retried: interrupted, or woken up for nothing while waiting at most `timeout`
+     * */
+    prv fn checkRetry(self, code: UdpErrorCode, what: [c8], timeout: Duration)
+        throws UdpError
+    {
+        let err = errno();
+        if err == ErrnoValue::EAGAIN && !self.waits(timeout) {
+            throw copy UdpError(UdpErrorCode::WOULD_BLOCK, "the transfer would block");
+        }
+
+        if err != ErrnoValue::EINTR && err != ErrnoValue::EAGAIN {
+            throw errnoError(code, what, err);
+        }
+    }
+
+    /**
+     * Set the option `opt` of level `level` to the value `val` points to
+     * */
+    prv fn setOption {O} (self, level: i32, opt: O, val: *void, len: u32, name: [c8])
+        throws UdpError
+    {
+        self.checkOpen();
+        errno(ErrnoValue::NONE);
+        if socket::setsockopt(self._sockFd, level, opt, val, len) != 0 {
+            throw errnoError(UdpErrorCode::OPTION, "failed to set " ~ name, errno());
+        }
+    }
+}
+
+/**
+ * @returns: an error of code `code`, its message `what` followed by the description of `err`
+ * */
+fn errnoError(code: UdpErrorCode, what: [c8], err: ErrnoValue)-> &UdpError {
+    copy UdpError(code, what ~ ": (errno = " ~ strerrno(err) ~ " (" ~ std::conv::to!{[c8], i32} (err) ~ "))")
+}
