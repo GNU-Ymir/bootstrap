@@ -24,6 +24,12 @@ pub def NOSCAN = 1u8;
  * */
 pub def DYNAMIC_TLS = 64us;
 
+/**
+ * The words of the registers a thread interrupted by a handshake signal is scanned with: its general
+ * registers, and its x87, vector, mask and APX ones
+ * */
+pub def REGS = 320us;
+
 /*!
  * ====================================================================================================
  * ====================================================================================================
@@ -55,6 +61,7 @@ pub fn register ()-> usize {
         _yrt_i_nh_tls_bounds (cast!usize (&((*t).tlsLo)), cast!usize (&((*t).tlsHi)));
         (*t).tp = _yrt_i_nh_thread_pointer ();
         (*t).dynamicTls = words (2us * DYNAMIC_TLS);
+        (*t).regs = words (REGS);
         (*t).cache = words (NLISTS);
         (*t).returned = words (NLISTS);
         (*t).grey = words (GREY_WORDS);
@@ -111,6 +118,7 @@ pub extern (C) fn _yrt_i_nh_thread_exit (ts: usize) {
     _yrt_i_nh_mutex_unlock ((*g).threadsLock);
 
     free ((*t).dynamicTls);
+    free ((*t).regs);
     free ((*t).cache);
     free ((*t).returned);
     free ((*t).grey);
@@ -163,10 +171,11 @@ pub def OUT_RETRY = 2u8;
  * Do the task of the handshake the collector asked for, in the handler of the handshake signal,
  * then park the calling thread until the collector lets it go if it could not
  * @params:
- *    - sp: the lowest address of its stack in use, the registers it was interrupted with included
+ *    - sp: the lowest address of its stack in use
+ *    - ctx: the context the signal interrupted it with, its registers, or 0 if they are below `sp`
  * */
 @nogc
-pub extern (C) fn _yrt_i_nh_handshake (sp: usize) {
+pub extern (C) fn _yrt_i_nh_handshake (sp: usize, ctx: usize) {
     let ts = _yrt_i_nh_get_self ();
     if (ts == 0us) return;
 
@@ -180,6 +189,7 @@ pub extern (C) fn _yrt_i_nh_handshake (sp: usize) {
     let parks = cast!usize (&((*G ()).parks));
     let start = _yrt_i_nh_now_ns ();
     (*t).sp = sp;
+    (*t).nregs = if (ctx == 0us) { 0us } else { cast!usize (_yrt_i_nh_save_regs (ctx, (*t).regs, cast!u64 (REGS))) };
     (*t).parkedAt = start;
     let outcome = doTask (ts);
     (*t).outcome = outcome;
@@ -413,7 +423,7 @@ fn dynamicTlsBlock (ts: usize, i: usize)-> (usize, usize) {
 }
 
 /**
- * Copy the grey objects of the thread `ts`, and its stack and its TLS blocks if `stack` is set,
+ * Copy the grey objects of the thread `ts`, and its stack, registers and TLS blocks if `stack` is set,
  * into a record of the copies, scanned once the round let the threads go (scanCopies)
  * @returns: false iif the copies have no room for them
  * @info: called by the thread itself, in the handler of the handshake signal, or by the collector
@@ -427,9 +437,10 @@ fn copyThread (ts: usize, stack: bool)-> bool {
         let ng = (*t).greyLen;
         let stackLo = (((*t).sp + 7us) / 8us) * 8us;
         let tlsLo = (((*t).tlsLo + 7us) / 8us) * 8us;
-        let mut stackLen = 0us, mut tlsLen = 0us, mut nd = 0us, mut dynLen = 0us;
+        let mut stackLen = 0us, mut regsLen = 0us, mut tlsLen = 0us, mut nd = 0us, mut dynLen = 0us;
         if (stack) {
             stackLen = if ((*t).stackHi > stackLo) { (((*t).stackHi - stackLo) / 8us) * 8us } else { 0us };
+            regsLen = (*t).nregs * 8us;
             tlsLen = if ((*t).tlsHi > tlsLo) { (((*t).tlsHi - tlsLo) / 8us) * 8us } else { 0us };
             nd = dynamicTlsBlocks (ts);
             for i in 0us .. nd {
@@ -438,7 +449,7 @@ fn copyThread (ts: usize, stack: bool)-> bool {
             }
         }
 
-        let ns = (stackLen + tlsLen + dynLen) / 8us;
+        let ns = (stackLen + regsLen + tlsLen + dynLen) / 8us;
         if (ng == 0us && ns == 0us) return true;
 
         let size = (2us + ng + ns) * 8us;
@@ -455,8 +466,9 @@ fn copyThread (ts: usize, stack: bool)-> bool {
         st (rec + 8us, ns);
         memmove (rec + 16us, (*t).grey + 16us, ng * 8us);
         memmove (rec + 16us + ng * 8us, stackLo, stackLen);
-        memmove (rec + 16us + ng * 8us + stackLen, tlsLo, tlsLen);
-        let mut dst = rec + 16us + ng * 8us + stackLen + tlsLen;
+        memmove (rec + 16us + ng * 8us + stackLen, (*t).regs, regsLen);
+        memmove (rec + 16us + ng * 8us + stackLen + regsLen, tlsLo, tlsLen);
+        let mut dst = rec + 16us + ng * 8us + stackLen + regsLen + tlsLen;
         for i in 0us .. nd {
             let (lo, hi) = dynamicTlsBlock (ts, i);
             memmove (dst, lo, hi - lo);
@@ -472,13 +484,14 @@ fn copyThread (ts: usize, stack: bool)-> bool {
 }
 
 /**
- * Scan the stack and the TLS blocks of the thread `ts` in place, while it is parked
+ * Scan the stack, the registers and the TLS blocks of the thread `ts` in place, while it is parked
  * */
 @{nogc, unsafe}
 fn scanThread (ts: usize) {
     let dmut t = thread (ts);
     {
         scanRange ((*t).sp, (*t).stackHi);
+        scanRange ((*t).regs, (*t).regs + (*t).nregs * 8us);
         scanRange ((*t).tlsLo, (*t).tlsHi);
         let mut dynWords = 0us;
         for i in 0us .. dynamicTlsBlocks (ts) {
@@ -487,7 +500,7 @@ fn scanThread (ts: usize) {
             dynWords = dynWords + (hi - lo) / 8us;
         }
 
-        (*t).parkWords = cast!u64 (((*t).stackHi - (*t).sp) / 8us + ((*t).tlsHi - (*t).tlsLo) / 8us + dynWords);
+        (*t).parkWords = cast!u64 (((*t).stackHi - (*t).sp) / 8us + (*t).nregs + ((*t).tlsHi - (*t).tlsLo) / 8us + dynWords);
     }
 }
 

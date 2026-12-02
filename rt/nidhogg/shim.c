@@ -16,6 +16,11 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <ucontext.h>
+
+#if defined (__x86_64__)
+#  include <cpuid.h>
+#endif
 
 // SIGPWR is the one Boehm used, so nothing linked with the runtime expects to own it
 #define _YRT_NH_SIGNAL SIGPWR
@@ -340,6 +345,99 @@ void _yrt_i_nh_spawn (uint8_t which) {
  * ====================================================================================================
  */
 
+#if defined (__x86_64__) && defined (__linux__)
+
+// the bytes of the red zone, below its stack pointer, that the interrupted code may use
+#define _YRT_NH_RED_ZONE 128
+
+// the XSAVE components a register of the interrupted code can be in, past the legacy region: the
+// upper halves of the AVX registers, the opmask and AVX-512 registers, the APX general registers
+static const uint32_t __NH_XCOMPS__ [] = { 2, 5, 6, 7, 19 };
+#define _YRT_NH_NXCOMPS (sizeof (__NH_XCOMPS__) / sizeof (__NH_XCOMPS__ [0]))
+static uint32_t __NH_XOFFSET__ [_YRT_NH_NXCOMPS];
+static uint32_t __NH_XSIZE__ [_YRT_NH_NXCOMPS];
+
+// where the kernel marks a signal frame holding an XSAVE area, in the reserved bytes of the legacy one
+#define _YRT_NH_FP_SW_BYTES 464
+#define _YRT_NH_FP_XSTATE_MAGIC1 0x46505853U
+
+static void _read_xsave_layout (void) {
+    for (uint64_t i = 0 ; i < _YRT_NH_NXCOMPS ; i++) {
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        if (__get_cpuid_count (0xD, __NH_XCOMPS__ [i], &a, &b, &c, &d)) {
+            __NH_XSIZE__ [i] = a;
+            __NH_XOFFSET__ [i] = b;
+        }
+    }
+}
+
+static uint64_t _append_words (uint64_t * regs, uint64_t n, uint64_t cap, const uint8_t * src, uint64_t size) {
+    uint64_t words = size / sizeof (uint64_t);
+    if (words > cap - n) words = cap - n;
+    memcpy (regs + n, src, words * sizeof (uint64_t));
+    return n + words;
+}
+
+uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
+    const ucontext_t * uc = (const ucontext_t *) ctx;
+    uint64_t n = _append_words (regs, 0, cap, (const uint8_t *) uc-> uc_mcontext.gregs, sizeof (uc-> uc_mcontext.gregs));
+
+    const uint8_t * fp = (const uint8_t *) uc-> uc_mcontext.fpregs;
+    if (fp == NULL) return n;
+
+    // a component whose bit is clear in the XSAVE header is in its initial state, zeros, and the
+    // kernel may not have written its bytes in the frame
+    uint64_t used = 3, size = 512;
+    uint32_t magic;
+    memcpy (&magic, fp + _YRT_NH_FP_SW_BYTES, sizeof (magic));
+    if (magic == _YRT_NH_FP_XSTATE_MAGIC1) {
+        uint64_t saved, header;
+        uint32_t xsize;
+        memcpy (&saved, fp + _YRT_NH_FP_SW_BYTES + 8, sizeof (saved));
+        memcpy (&xsize, fp + _YRT_NH_FP_SW_BYTES + 16, sizeof (xsize));
+        memcpy (&header, fp + 512, sizeof (header));
+        used = saved & header;
+        size = xsize;
+    }
+
+    // the x87/MMX registers, then the XMM ones, in the legacy region
+    if (used & 1) n = _append_words (regs, n, cap, fp + 32, 128);
+    if (used & 2) n = _append_words (regs, n, cap, fp + 160, 256);
+    for (uint64_t i = 0 ; i < _YRT_NH_NXCOMPS ; i++) {
+        uint64_t off = __NH_XOFFSET__ [i], len = __NH_XSIZE__ [i];
+        if (((used >> __NH_XCOMPS__ [i]) & 1) && len != 0 && off + len <= size) {
+            n = _append_words (regs, n, cap, fp + off, len);
+        }
+    }
+
+    return n;
+}
+
+static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
+    (void) sig;
+    (void) info;
+
+    int saved = errno;
+
+    // the frame of the signal lies below the red zone of the interrupted code, and words the kernel
+    // did not write in it are left from older frames: the registers are read from it instead
+    uint64_t sp = (uint64_t) ((ucontext_t *) uctx)-> uc_mcontext.gregs [REG_RSP] - _YRT_NH_RED_ZONE;
+    _yrt_i_nh_handshake (sp, (uint64_t) uctx);
+
+    errno = saved;
+}
+
+#else
+
+static void _read_xsave_layout (void) {}
+
+uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
+    (void) ctx;
+    (void) regs;
+    (void) cap;
+    return 0;
+}
+
 static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
     (void) sig;
     (void) info;
@@ -349,17 +447,19 @@ static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
 
     // the registers of the interrupted code are in the signal frame, above this one on the stack
     volatile uint64_t marker = 0;
-    _yrt_i_nh_handshake ((uint64_t) &marker);
+    _yrt_i_nh_handshake ((uint64_t) &marker, 0);
 
     errno = saved;
 }
+
+#endif
 
 __attribute__ ((noinline)) void _yrt_i_nh_park (void) {
     // the callee saved registers, which may hold the pointers of the frames above, are pushed
     // in this frame
     __builtin_unwind_init ();
     volatile uint64_t marker = 0;
-    _yrt_i_nh_handshake ((uint64_t) &marker);
+    _yrt_i_nh_handshake ((uint64_t) &marker, 0);
 }
 
 static inline __attribute__ ((always_inline)) void _nh_enter_busy (void) {
@@ -441,6 +541,8 @@ __attribute__ ((optimize ("O2"))) void _yrt_nh_clear (void * dst, uint64_t size)
 }
 
 void _yrt_i_nh_install_handshake (void) {
+    _read_xsave_layout ();
+
     struct sigaction sa;
     memset (&sa, 0, sizeof (sa));
     sa.sa_sigaction = &_handshake_handler;

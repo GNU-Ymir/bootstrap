@@ -139,6 +139,14 @@ void     _yrt_i_nh_spawn (uint8_t which);
 void     _yrt_i_nh_install_handshake (void);
 
 /**
+ * Copy the registers a thread was interrupted with, from the context 'ctx' its handshake signal
+ * handler was given, into 'regs': the general ones, and the x87, vector and mask registers that are
+ * not in their initial state
+ * @returns: the number of words written, at most 'cap', 0 off Linux on x86_64
+ * */
+uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap);
+
+/**
  * Park the calling thread as the handler of the handshake signal does, a handshake having
  * interrupted it in a write barrier or an assist
  * */
@@ -212,7 +220,7 @@ void     _yrt_i_nh_fatal (const char * msg, uint64_t len);
 /**
  * Implemented in Ymir by core::nidhogg, called by the shim
  * */
-void _yrt_i_nh_handshake (uint64_t sp);
+void _yrt_i_nh_handshake (uint64_t sp, uint64_t ctx);
 void _yrt_i_nh_collector_main (void);
 void _yrt_i_nh_finalizer_main (void);
 void _yrt_i_nh_thread_exit (void * state);

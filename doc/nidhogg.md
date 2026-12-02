@@ -25,7 +25,12 @@ interior pointers included, one byte past its end too (`allocate` adds that byte
 runtime registers (`_yrt_nh_add_roots`), the objects whose finalizer is queued
 (`scanFinalizerQueue`), and for every registered thread its stack from the address it parked at up
 to its top, its registers, and the static TLS block of the main executable in that thread, where
-the loader put it (`_yrt_i_nh_tls_bounds`), all copied by `copyThread`. An object is *reachable*
+the loader put it (`_yrt_i_nh_tls_bounds`), all copied by `copyThread`. A thread the handshake
+signal parks has parked at its interrupted stack pointer less the red zone, and its registers are
+the ones the kernel saved in the context of the signal (`_yrt_i_nh_save_regs`): the frame of the
+signal, below, is not scanned, since the kernel leaves words of older frames in the parts of it it
+does not write. A thread parking out of the handler (`_yrt_i_nh_park`) has pushed them below the
+address it parked at. An object is *reachable*
 when a chain of pointers leads to it from a root.
 
 **Colors during the marking of cycle *N*.** An object is *white* while unmarked, *grey* while marked
@@ -51,7 +56,8 @@ Then *M* < *a(T)* < *s(T)* < *E* < *G* for every thread registered at *M*.
 
 **Assumptions.**
 - **A1 (no hidden pointers).** A collected pointer is stored only in memory the collector scans:
-  collected objects, roots, stacks, registers and TLS blocks of registered threads. Memory from
+  collected objects, roots, stacks, registers and TLS blocks of registered threads. The registers
+  are the general, x87, vector, mask and APX ones, never an AMX tile. Memory from
   `malloc` holding such a pointer is registered as a root (the exception headers are). A thread the
   collector does not know holds no collected pointer.
 - **A2 (barriers).** Every store of a pointer into memory other than the storing thread's own frame
@@ -97,8 +103,8 @@ there: the collector has nothing more to do on *T*, and what the round needs of 
 `_yrt_nh_marking` as the collector stored it before the request, that no barrier of *T* started
 before is still running, and that its task is done, holds from the park on.
 
-The task runs on *T*'s own stack, below `sp`: copying the stack from `sp` up does not read the
-frames doing it. It takes no lock and allocates nothing (*T* may hold any lock, the one of the C
+The task runs on *T*'s own stack, below `sp` and the frame of the signal: copying the stack from
+`sp` up does not read the frames doing it. It takes no lock and allocates nothing (*T* may hold any lock, the one of the C
 allocator included): a record of the copies is reserved by a compare and swap on `copiesLen`, and a
 thread finding no room leaves it, to wait for the collector, which then scans *T* in place
 (`scanThread`). The grey buffer of *T* is written by *T* in a barrier or an assist, which the
