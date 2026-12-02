@@ -36,6 +36,7 @@
 
 in completion;
 
+use ymirc::global::state;
 use ymirc::lexing::{keys, word};
 use ymirc::semantic::{index, symbol};
 use ymirc::semantic::generator::{type::_, value};
@@ -55,6 +56,7 @@ pub enum CompletionKind : i32
 | INTERFACE   = 8
 | MODULE      = 9
 | ENUM        = 13
+| KEYWORD     = 14
 | CONSTANT    = 21
 | STRUCT      = 22
 ;
@@ -79,9 +81,12 @@ pub mod CompletionQuery {
     /**
      * @returns: the names that can be written at the column `col` of the line
      * `line` of `file`, whose content is `content`, starting with the identifier
-     * the position ends: the members of the value before a `.`, the symbols of
-     * the module before a `::`, and the locals in scope and the visible symbols
-     * otherwise
+     * the position ends: the pragmas after `__pragma!`, the active versions in
+     * the condition of a `#if` or of `__pragma!has_version`, the tags in a tag
+     * list `#[...]` and the parameters of a tag in its arguments, the members of
+     * the value or the mock before a `.`, the symbols of the module or the
+     * methods of the mock before a `::`, and the locals in scope, the visible
+     * symbols and the keywords starting with a prefix otherwise
      */
     pub fn at(index: &SemanticIndex, root: &Symbol, file: [c8], content: [c8], line: u64, col: u64)-> [CompletionItem] {
         let offset = offsetOf(content, line, col);
@@ -93,17 +98,22 @@ pub mod CompletionQuery {
         while (before > 0us && isBlank(content[before - 1us])) { before -= 1us; }
 
         let locals = visibleLocals(index, file, line, col);
-        let items = if (before >= 2us && content[before - 2us .. before] == "::") {
+        let items = if let Ok(special) = directive(root, file, content, start, before) {
+            special
+        } else if (before >= 2us && content[before - 2us .. before] == "::") {
             if let Ok(base) = resolveBase(index, root, file, content, locals, before - 2us) {
-                symbolMembers(base.symbol)
+                if let m: &MockSymbol = base.symbol { mockedMethods(m) } else { symbolMembers(base.symbol) }
             } else { [] }
         } else if (before >= 1us && content[before - 1us] == '.' && !(before >= 2us && content[before - 2us] == '.')) {
             let dot = if (before >= 2us && content[before - 2us] == ':') { before - 2us } else { before - 1us };
-            if let Ok(base) = resolveBase(index, root, file, content, locals, dot) {
-                if let Ok(t) = typeOf(base) { typeMembers(t, enclosingClass(locals)) } else { [] }
+            if (isMockSlot(index, root, file, content, locals, dot)) {
+                mockSlots()
+            } else if let Ok(base) = resolveBase(index, root, file, content, locals, dot) {
+                if (base.symbol of MockSymbol) { mockSlots() }
+                else if let Ok(t) = typeOf(base) { typeMembers(t, enclosingClass(locals)) } else { [] }
             } else { [] }
         } else {
-            inScope(root, file, locals)
+            inScope(root, file, locals) ~ (if (prefix.len != 0us) { keywords() } else { [] })
         };
 
         let dmut seen: [[c8] => ()] = copy [];
@@ -114,6 +124,214 @@ pub mod CompletionQuery {
         }
 
         res
+    }
+
+    /**
+     * @returns: the names written at a directive whose identifier starts at
+     * `start`, `before` being the end of what precedes it: the pragmas after
+     * `__pragma!`, the active versions in the condition of a `#if` or of
+     * `__pragma!has_version`, the tags in a tag list and the parameters of the
+     * tag in its arguments, none out of a directive
+     */
+    fn directive(root: &Symbol, file: [c8], content: [c8], start: usize, before: usize)-> ([CompletionItem])? {
+        if (endsWith(content, before, "__pragma!")) return pragmas()?;
+
+        if let Ok(paren) = unclosed(content, start, '(', ')') && endsWith(content, paren, "__pragma!" ~ PragmaKeys::HAS_VERSION) {
+            return versions()?;
+        }
+
+        if (isIfCondition(content, start)) return versions()?;
+
+        if let Ok(bracket) = unclosed(content, start, '[', ']') && (bracket > 0us && content[bracket - 1us] == '#') {
+            if let Ok(paren) = unclosed(content, start, '(', ')') && paren > bracket {
+                let mut end = paren;
+                while (end > bracket && isBlank(content[end - 1us])) { end -= 1us; }
+                let mut begin = end;
+                while (begin > bracket && isIdentChar(content[begin - 1us])) { begin -= 1us; }
+                return tagParams(root, file, content[begin .. end])?;
+            }
+
+            return tags(root, file)?;
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the pragmas, written after `__pragma!`
+     */
+    fn pragmas()-> [CompletionItem] {
+        copy [CompletionItem(cast!{[c8]} (k), CompletionKind::FUNCTION, "__pragma!" ~ cast!{[c8]} (k)) for k in PragmaKeys::__members__]
+    }
+
+    /**
+     * @returns: the versions active in the compilation
+     */
+    fn versions()-> [CompletionItem] {
+        use std::algorithm::sorting;
+        copy [CompletionItem(v, CompletionKind::CONSTANT, "version") for v in sort(copy state::activeVersions())]
+    }
+
+    /**
+     * @returns: the tags declared in the module of `file` and the modules it uses
+     */
+    fn tags(root: &Symbol, file: [c8])-> [CompletionItem] {
+        let mut res: [CompletionItem] = [];
+        for s in visibleSymbols(root, file) if s of TagSymbol {
+            res ~= [CompletionItem(s.loc.str, CompletionKind::INTERFACE, format("%", s.path))];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the parameters of the tag `name` visible in `file`, as named arguments
+     */
+    fn tagParams(root: &Symbol, file: [c8], name: [c8])-> [CompletionItem] {
+        for s in visibleSymbols(root, file) if s.loc.str == name {
+            if let t: &TagSymbol = s {
+                return copy [CompletionItem(p.name.str, CompletionKind::FIELD, format("%", p.type)) for p in t.proto.params];
+            }
+        }
+
+        []
+    }
+
+    /**
+     * @returns: the module of `file`, the modules it uses, and the symbols they declare
+     */
+    fn visibleSymbols(root: &Symbol, file: [c8])-> [&Symbol] {
+        let mut res: [&Symbol] = [];
+        if let Ok(m) = moduleOf(root, file) {
+            for s in [m] ~ m.used {
+                let base = if let l: &LazyModuleSymbol = s { l.finalized } else { s };
+                res ~= [s];
+                for l in base.allLocalSymbols(protection-> if (s is m) { Protection::PRIVATE } else { Protection::PUBLIC }) {
+                    res ~= [l];
+                }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the slots a mock gives to a frame it replaces
+     */
+    fn mockSlots()-> [CompletionItem] {
+        copy [CompletionItem(cast!{[c8]} (MockKeys::CALLS), CompletionKind::FIELD, "the calls of the frame"),
+              CompletionItem(cast!{[c8]} (MockKeys::RETURNS), CompletionKind::FIELD, "the function the frame returns the result of")]
+    }
+
+    /**
+     * @returns: the methods of the type the mock `m` mocks, and the ones it declares
+     */
+    fn mockedMethods(m: &MockSymbol)-> [CompletionItem] {
+        let mut res: [CompletionItem] = [];
+        if (m.target !of EmptySymbol) {
+            for i in symbolMembers(m.target, protection-> Protection::PRIVATE) if i.kind == CompletionKind::METHOD {
+                res ~= [i];
+            }
+        }
+
+        for d in m.decl.members {
+            if let f: &FunctionDecl = d && f !of CtorDecl {
+                res ~= [CompletionItem(f.name.str, CompletionKind::METHOD, format("%::%", m.path, f.name.str))];
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: true iif the name ending before `end` is a method of a mock, `Mock::name`
+     */
+    fn isMockSlot(index: &SemanticIndex, root: &Symbol, file: [c8], content: [c8], locals: [Occurrence], end: usize)-> bool {
+        let mut stop = end;
+        while (stop > 0us && isBlank(content[stop - 1us])) { stop -= 1us; }
+        let mut begin = stop;
+        while (begin > 0us && isIdentChar(content[begin - 1us])) { begin -= 1us; }
+        let mut colons = begin;
+        while (colons > 0us && isBlank(content[colons - 1us])) { colons -= 1us; }
+        if (begin == stop || colons < 2us || content[colons - 2us .. colons] != "::") return false;
+
+        if let Ok(base) = resolveBase(index, root, file, content, locals, colons - 2us) {
+            return base.symbol of MockSymbol;
+        }
+
+        false
+    }
+
+    /**
+     * @returns: the keywords, and the words starting a declaration
+     */
+    fn keywords()-> [CompletionItem] {
+        let mut res: [CompletionItem] = [];
+        for k in ForbiddenKeys::__members__ if cast!{[c8]} (k) != Keys::UNDER {
+            res ~= [CompletionItem(cast!{[c8]} (k), CompletionKind::KEYWORD, "")];
+        }
+
+        for k in [Keys::OVER, Keys::PRIVATE, Keys::PROTECTED, Keys::PUBLIC, Keys::TAG] {
+            res ~= [CompletionItem(k, CompletionKind::KEYWORD, "")];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the offset of the bracket `open` left unclosed before `end`,
+     * none if a `;`, a `{` or a `}` comes first
+     */
+    fn unclosed(content: [c8], end: usize, open: c8, close: c8)-> (usize)? {
+        let mut depth = 0us;
+        let mut i = end;
+        while (i > 0us) {
+            i -= 1us;
+            let c = content[i];
+            if (c == close) {
+                depth += 1us;
+            } else if (c == open) {
+                if (depth == 0us) return i?;
+                depth -= 1us;
+            } else if (c == ';' || c == '{' || c == '}') {
+                return none;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: true iif the position `end` is in the condition of a `#if` or a
+     * `#else if` of its line
+     */
+    fn isIfCondition(content: [c8], end: usize)-> bool {
+        let mut i = end;
+        while (i > 0us && content[i - 1us] != '\n') {
+            i -= 1us;
+            if (content[i] == '{') return false;
+            if (content[i] == '#') {
+                let mut j = i + 1us;
+                while (j < end && isBlank(content[j])) { j += 1us; }
+                if (j + 4us <= end && content[j .. j + 4us] == Keys::ELSE) {
+                    j += 4us;
+                    while (j < end && isBlank(content[j])) { j += 1us; }
+                }
+
+                return j + 2us <= end && content[j .. j + 2us] == Keys::IF && (j + 2us == end || !isIdentChar(content[j + 2us]));
+            }
+        }
+
+        false
+    }
+
+    /**
+     * @returns: true iif `content` ends with `word` before `end`, blanks excepted
+     */
+    fn endsWith(content: [c8], end: usize, word: [c8])-> bool {
+        let mut stop = end;
+        while (stop > 0us && isBlank(content[stop - 1us])) { stop -= 1us; }
+        stop >= word.len && content[stop - word.len .. stop] == word
     }
 
     /**
@@ -223,9 +441,15 @@ pub mod CompletionQuery {
 
     /**
      * @returns: the fields and methods of the class `type` is an instance of,
-     * the inherited ones included, those visible from the class `current`
+     * the inherited ones included, those visible from the class `current`, or
+     * `run` and `poll` for an async value
      */
     fn typeMembers(type: &Type, current: (&ClassRefType)?)-> [CompletionItem] {
+        if (type of AsyncType) {
+            return copy [CompletionItem(cast!{[c8]} (AsyncKeys::RUN), CompletionKind::METHOD, format("%", type)),
+                         CompletionItem(cast!{[c8]} (AsyncKeys::POLL), CompletionKind::METHOD, format("%", type))];
+        }
+
         let mut cref = classOf(type);
         let mut res: [CompletionItem] = [];
         if let Ok(c) = cref {
