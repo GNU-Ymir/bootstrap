@@ -310,9 +310,11 @@ release note, and anything gymir calls has to be changed there in the same breat
 Níðhöggr replaced Boehm: a concurrent, non-moving tri-color mark and sweep collector, close to
 Go's, that never stops all the threads at once. It marks while the program runs, interrupts a few
 threads at a time through a handshake (`SIGPWR`: the thread does the task of the round itself in
-the handler, `doTask`, copying its stack, TLS blocks and grey objects into a record of the copies the
-collector scans once the round let the threads go, or handing the spans of its cache back, and goes
-on; it parks on a futex for the collector to do it only when the copies, 64MiB reserved, have no
+the handler, `doTask`, copying its stack, registers, TLS blocks and grey objects into a record of the
+copies the collector scans once the round let the threads go, or handing the spans of its cache back,
+and goes on; the stack from the interrupted stack pointer less the red zone, the registers from the
+context of the signal (`_yrt_i_nh_save_regs`), never the frame of the signal itself, whose parts the
+kernel does not write hold stale words of older frames (MID-192); it parks on a futex for the collector to do it only when the copies, 64MiB reserved, have no
 room for it; a thread local stores no barrier, so its TLS blocks go with its stack: the static one of
 the executable, and those of the shared objects, read from glibc's dynamic thread vector through
 the thread pointer (`_yrt_i_nh_dynamic_tls`, x86_64 only) for the modules `_yrt_i_nh_data_segments`
