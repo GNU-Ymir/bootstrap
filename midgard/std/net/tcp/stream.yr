@@ -9,6 +9,7 @@ in stream;
 
 use std::time;
 use std::net;
+use std::net::wait;
 use std::net::tcp::{tcp_error, tcp_error_code};
 
 use etc::c::{files, socket, time};
@@ -81,6 +82,15 @@ pub class TcpStream {
 
     // The ip address to which the stream is connected
     let mut _addr: SockAddr;
+
+    // The longest wait of a reception, zero waiting forever
+    let mut _recvTimeout: Duration = Duration(0u64, 0u64);
+
+    // The longest wait of a send, zero waiting forever
+    let mut _sendTimeout: Duration = Duration(0u64, 0u64);
+
+    // True if the stream never waits
+    let mut _nonBlocking: bool = false;
 
     /*!
      * ====================================================================================================
@@ -200,33 +210,44 @@ pub class TcpStream {
      */
 
     /**
-     * Set the timeout of the scoket send
+     * Bound the time a send waits for room in the send buffer, after which it throws a WOULD_BLOCK TcpError.
+     * The bound is for a whole call, sending every element of a slice or tuple, however many times signals interrupt it.
+     * The stream stays open after a timeout, but the part of the value already sent is not taken back.
+     * @params:
+     *    - timeout: the longest wait, a null or negative one waiting forever
      * */
     pub fn setSendTimeout(mut self, timeout: Duration) {
-        if self._sockFd != 0 && !self._error {
-            let dmut tv = if timeout.isNegative() {
-                etc::c::time::timeval_t(0, 0)
-            } else {
-                etc::c::time::timeval_t(timeout.getSec(), timeout.getUSec())
-            };
-
-            setsockopt(self._sockFd, SocketOptions::SOL_SOCKET, SocketOptions::SO_SNDTIMEO, cast!{*void} (&tv), typeof(tv)::size);
-        }
+        self._sendTimeout = if timeout.isNegative() { Duration(0u64, 0u64) } else { timeout };
     }
 
     /**
-     * Set the timeout of the scoket recv
+     * Bound the time a reception waits for data, after which it throws a WOULD_BLOCK TcpError.
+     * The bound is for a whole call, receiving every element of a slice or tuple, however many times signals interrupt it.
+     * The stream stays open after a timeout, but the part of the value already received is lost.
+     * @params:
+     *    - timeout: the longest wait, a null or negative one waiting forever
+     * @example:
+     * ```
+     * use std::net::tcp;
+     * use std::time;
+     *
+     * fn poll (dmut stream: &TcpStream)-> [c8]
+     *    throws TcpError
+     * {
+     *    stream:.setRecvTimeout(millis(250u64));
+     *    {
+     *       return stream:.receive!{[c8]} ();
+     *    } catch {
+     *       err: &TcpError => {
+     *          if err.code != TcpErrorCode::WOULD_BLOCK { throw err; }
+     *          return "";
+     *       }
+     *    }
+     * }
+     * ```
      * */
     pub fn setRecvTimeout(mut self, timeout: Duration) {
-        if self._sockFd != 0 && !self._error {
-            let dmut tv = if timeout.isNegative() {
-                etc::c::time::timeval_t(0, 0)
-            } else {
-                etc::c::time::timeval_t(timeout.getSec(), timeout.getUSec())
-            };
-
-            setsockopt(self._sockFd, SocketOptions::SOL_SOCKET, SocketOptions::SO_RCVTIMEO, cast!{*void} (&tv), typeof(tv)::size);
-        }
+        self._recvTimeout = if timeout.isNegative() { Duration(0u64, 0u64) } else { timeout };
     }
 
     /*!
@@ -278,7 +299,7 @@ pub class TcpStream {
     pub fn if isScalar!{T} send {T} (mut self, val: T)
         throws TcpError
     {
-        self:.innerSendRaw(cast!{*u8} (cast!{*void} (&val)), cast!u32(T::size));
+        self:.sendValue(val, Instant::now() + self._sendTimeout);
     }
 
     /**
@@ -291,9 +312,7 @@ pub class TcpStream {
     pub fn if isTuple!{T} send {T} (mut self, val: T)
         throws TcpError
     {
-        for i in val {
-            self:.send(i);
-        }
+        self:.sendValue(val, Instant::now() + self._sendTimeout);
     }
 
     /**
@@ -320,10 +339,7 @@ pub class TcpStream {
     pub fn send {T of [U], U} (mut self, val: T)
         throws TcpError
     {
-        self:.send(val.len);
-        for i in val {
-            self:.send(i);
-        }
+        self:.sendValue(val, Instant::now() + self._sendTimeout);
     }
 
     /**
@@ -352,7 +368,7 @@ pub class TcpStream {
     pub fn if isScalar!{U} sendRaw {T of [U], U} (mut self, val: T)
         throws TcpError
     {
-        self:.innerSendRaw(cast!{*u8} (cast!{*void} (val.ptr)), cast!u32(val.len));
+        self:.innerSendRaw(cast!{*u8} (cast!{*void} (val.ptr)), cast!u32(val.len), Instant::now() + self._sendTimeout);
     }
 
     /*!
@@ -372,9 +388,7 @@ pub class TcpStream {
     pub fn if isScalar!{T} receive {T} (mut self)-> T
         throws TcpError
     {
-        let mut t: T = T::init;
-        self:.innerReceiveRaw(cast!{*u8} (cast!{*void} (&t)), cast!u32(T::size));
-        t
+        self:.receiveValue!{T} (Instant::now() + self._recvTimeout)
     }
 
     /**
@@ -387,16 +401,7 @@ pub class TcpStream {
     pub fn if isTuple!{T} receive {T} (mut self)-> T
         throws TcpError
     {
-        let dmut buffer: [u8 ; T::size] = [0u8 ; T::size];
-        let infos = __pragma!field_infos(T);
-        cte for i in 0 .. T::arity {
-            let f = self:.receive!{__pragma!field_type(T, i)} ();
-            etc::c::memory::memory(cast!{*void} (buffer.ptr + infos[i].offset), cast!{*void} (&f), typeof(f)::size);
-        }
-
-        unsafe {
-            return *(etc::runtime::memory::Runtime!{*u8, *T}::_yrt_unsafe_cast(buffer.ptr));
-        }
+        self:.receiveValue!{T} (Instant::now() + self._recvTimeout)
     }
 
     /**
@@ -426,19 +431,7 @@ pub class TcpStream {
     pub fn receive {T of [U], U} (mut self, limit: usize = 1024)-> mut[mut U]
         throws TcpError
     {
-        let len = self:.receive!{usize} ();
-        if len > limit {
-            let a = std::conv::to!{[c8]} (limit);
-            let b = std::conv::to!{[c8]} (len);
-            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Slice reception too big: " ~ a ~ " < " ~ b);
-        }
-
-        let mut result: [mut U] = core::types::array::allocArray!{U} (len);
-        for i in 0us .. len {
-            result[i] = self:.receive!{U} ();
-        }
-
-        alias result
+        self:.receiveValue!{T} (Instant::now() + self._recvTimeout, limit-> limit)
     }
 
     /**
@@ -467,7 +460,7 @@ pub class TcpStream {
     pub fn if isScalar!{U} receiveRaw {T of [U], U} (mut self, dmut result: T)
         throws TcpError
     {
-        self:.innerReceiveRaw(cast!{*u8} (cast!{*void} (result.ptr)), cast!u32(result.len));
+        self:.innerReceiveRaw(cast!{*u8} (cast!{*void} (result.ptr)), cast!u32(result.len), Instant::now() + self._recvTimeout);
     }
 
     /*!
@@ -689,31 +682,58 @@ pub class TcpStream {
      */
 
     /**
-     * Send raw datas to the stream
+     * Send the bytes of `val` before `deadline`
      * */
-    prv fn innerSendRaw(mut self, val: *u8, len: u32)
+    prv fn if isScalar!{T} sendValue {T} (mut self, val: T, deadline: Instant)
         throws TcpError
     {
+        self:.innerSendRaw(cast!{*u8} (cast!{*void} (&val)), cast!u32(T::size), deadline);
+    }
+
+    /**
+     * Send each field of `val` before `deadline`
+     * */
+    prv fn if isTuple!{T} sendValue {T} (mut self, val: T, deadline: Instant)
+        throws TcpError
+    {
+        for i in val {
+            self:.sendValue(i, deadline);
+        }
+    }
+
+    /**
+     * Send the length of `val`, then each of its elements, before `deadline`
+     * */
+    prv fn sendValue {T of [U], U} (mut self, val: T, deadline: Instant)
+        throws TcpError
+    {
+        self:.sendValue(val.len, deadline);
+        for i in val {
+            self:.sendValue(i, deadline);
+        }
+    }
+
+    /**
+     * Send `len` bytes from `val` before `deadline`
+     * */
+    prv fn innerSendRaw(mut self, val: *u8, len: u32, deadline: Instant)
+        throws TcpError
+    {
+        self.checkOpen();
+
         let mut lenToSend = len;
         let mut cur: *u8 = val;
-        if self._sockFd == 0 || self._error {
-            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Remote connection closed");
-        }
-
         while lenToSend != 0 {
+            let flags = self:.waitReady(PollEvent::POLLOUT, self._sendTimeout, deadline);
+
             errno(ErrnoValue::NONE);
-            let sent = socket::send(self._sockFd, cast!{*void} (cur), lenToSend, 16384);
-            if sent < 0 && errno() == ErrnoValue::EINTR { continue; }
+            let sent = socket::send(self._sockFd, cast!{*void} (cur), lenToSend, flags | cast!i32(SocketFlag::MSG_NOSIGNAL));
             if sent <= 0 {
-                let err = errno();
-                self._error = true;
-                let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8], i32} (err) ~ "," ~ std::conv::to!{[c8]} (self._sockFd) ~ ")";
-
-                throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "failed to send: (errno = " ~ errStr ~ ")");
+                self:.checkRetry("failed to send", self._sendTimeout);
+            } else {
+                lenToSend -= cast!u32(sent);
+                cur += cast!usize(sent);
             }
-
-            lenToSend -= cast!u32(sent);
-            cur += cast!usize(sent);
         }
     }
 
@@ -726,32 +746,152 @@ pub class TcpStream {
      */
 
     /**
-     * Raw receive of datas from the stream
+     * Receive the bytes of a `T` before `deadline`
      * */
-    prv fn innerReceiveRaw(mut self, val: *u8, len: u32)
+    prv fn if isScalar!{T} receiveValue {T} (mut self, deadline: Instant)-> T
         throws TcpError
     {
+        let mut t: T = T::init;
+        self:.innerReceiveRaw(cast!{*u8} (cast!{*void} (&t)), cast!u32(T::size), deadline);
+        t
+    }
+
+    /**
+     * Receive each field of a `T` before `deadline`
+     * */
+    prv fn if isTuple!{T} receiveValue {T} (mut self, deadline: Instant)-> T
+        throws TcpError
+    {
+        let dmut buffer: [u8 ; T::size] = [0u8 ; T::size];
+        let infos = __pragma!field_infos(T);
+        cte for i in 0 .. T::arity {
+            let f = self:.receiveValue!{__pragma!field_type(T, i)} (deadline);
+            etc::c::memory::memory(cast!{*void} (buffer.ptr + infos[i].offset), cast!{*void} (&f), typeof(f)::size);
+        }
+
+        unsafe {
+            return *(etc::runtime::memory::Runtime!{*u8, *T}::_yrt_unsafe_cast(buffer.ptr));
+        }
+    }
+
+    /**
+     * Receive the length of a slice, at most `limit`, then each of its elements, before `deadline`
+     * */
+    prv fn receiveValue {T of [U], U} (mut self, deadline: Instant, limit: usize = 1024)-> mut [mut U]
+        throws TcpError
+    {
+        let len = self:.receiveValue!{usize} (deadline);
+        if len > limit {
+            let a = std::conv::to!{[c8]} (limit);
+            let b = std::conv::to!{[c8]} (len);
+            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Slice reception too big: " ~ a ~ " < " ~ b);
+        }
+
+        let mut result: [mut U] = core::types::array::allocArray!{U} (len);
+        for i in 0us .. len {
+            result[i] = self:.receiveValue!{U} (deadline);
+        }
+
+        alias result
+    }
+
+    /**
+     * Receive `len` bytes into `val` before `deadline`
+     * */
+    prv fn innerReceiveRaw(mut self, val: *u8, len: u32, deadline: Instant)
+        throws TcpError
+    {
+        self.checkOpen();
+
         let mut cur: *u8 = val;
         let mut lenToRecv = len;
+        while lenToRecv > 0 {
+            let flags = self:.waitReady(PollEvent::POLLIN, self._recvTimeout, deadline);
 
+            errno(ErrnoValue::NONE);
+            let recv = socket::recv(self._sockFd, cast!{*void} (cur), lenToRecv, flags);
+            if recv == 0 {
+                self._error = true;
+                throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "connection closed by the peer after " ~ to!{[c8]} (len - lenToRecv) ~ "/" ~ to!{[c8]} (len) ~ " bytes");
+            } else if recv < 0 {
+                self:.checkRetry("failed to receive", self._recvTimeout);
+            } else {
+                cur += cast!usize(recv);
+                lenToRecv -= cast!u32(recv);
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          WAITING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Throw a SOCKET_CLOSED TcpError if the stream is closed, or failed
+     * */
+    prv fn checkOpen(self)
+        throws TcpError
+    {
         if self._sockFd == 0 || self._error {
             throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Remote connection closed " ~ to!{[c8]} (self._sockFd));
         }
+    }
 
-        while lenToRecv > 0 {
-            errno(ErrnoValue::NONE);
-            let recv = socket::recv(self._sockFd, cast!{*void} (cur), lenToRecv, 0);
-            if recv < 0 && errno() == ErrnoValue::EINTR { continue; }
-            if recv <= 0 {
-                let err = errno();
-                self._error = true;
-                let errStr = "(" ~ std::conv::to!{[c8], i32} (err) ~ "," ~ std::conv::to!{[c8]} (self._sockFd) ~ ") -- " ~ to!{[c8]} (len - lenToRecv) ~ "/" ~ to!{[c8]} (len);
+    /**
+     * @returns: true if a transfer waits at most `timeout`, instead of not at all or forever
+     * */
+    prv fn waits(self, timeout: Duration)-> bool {
+        !self._nonBlocking && timeout != Duration(0u64, 0u64)
+    }
 
-                throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "failed to receive: (errno = " ~ errStr ~ ")");
-            }
+    /**
+     * Wait until the socket is ready for `event` or `deadline` passes, if a transfer waits at most `timeout`
+     * @returns: the flags of the transfer, that must not wait once the socket is ready
+     * */
+    prv fn waitReady(mut self, event: PollEvent, timeout: Duration, deadline: Instant)-> i32
+        throws TcpError
+    {
+        if !self.waits(timeout) { return 0; }
 
-            cur += cast!usize(recv);
-            lenToRecv -= cast!u32(recv);
+        let ready = pollUntil(self._sockFd, event, deadline);
+        if ready == 0 {
+            throw copy TcpError(TcpErrorCode::WOULD_BLOCK, "timed out");
+        } else if ready < 0 {
+            self:.fail("failed to wait", errno());
         }
+
+        cast!i32(SocketFlag::MSG_DONTWAIT)
+    }
+
+    /**
+     * Throw the error of a failed transfer, unless it is to be retried: interrupted, or woken up for nothing while waiting at most `timeout`
+     * */
+    prv fn checkRetry(mut self, what: [c8], timeout: Duration)
+        throws TcpError
+    {
+        let err = errno();
+        if err == ErrnoValue::EAGAIN && !self.waits(timeout) {
+            throw copy TcpError(TcpErrorCode::WOULD_BLOCK, "the transfer would block");
+        }
+
+        if err != ErrnoValue::EINTR && err != ErrnoValue::EAGAIN {
+            self:.fail(what, err);
+        }
+    }
+
+    /**
+     * Mark the stream as failed, and throw a SOCKET_CLOSED TcpError describing `err`
+     * */
+    prv fn fail(mut self, what: [c8], err: ErrnoValue)
+        throws TcpError
+    {
+        self._error = true;
+        let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8], i32} (err) ~ "," ~ std::conv::to!{[c8]} (self._sockFd) ~ ")";
+
+        throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, what ~ ": (errno = " ~ errStr ~ ")");
     }
 }
