@@ -93,6 +93,7 @@ deliberately carry no code, and have no page here.
 | [E2021](E2021.md) | `UNEXPECTED_TAGS` | unexpected tag list <> |
 | [E2022](E2022.md) | `UNNAMED_PROTECTED_USE` | a protection applies to the name of a use, but this use binds none |
 | [E2023](E2023.md) | `PUBLIC_USE_GROUP` | a public use binds its name to a single path, neither a brace group nor a wildcard |
+| [E2024](E2024.md) | `LET_ELSE_BLOCK_VALUE` | the value of a let cannot end with a block before its else |
 
 ## E3xxx -- declaration
 
@@ -477,6 +478,7 @@ deliberately carry no code, and have no page here.
 | [E4393](E4393.md) | `EXTRACTOR_ARITY` | the extractor <> produces a value of type <>, it cannot be matched by <> patterns |
 | [E4394](E4394.md) | `EXTRACTOR_REF` | the extractor <> binds copies of the value it produces, its patterns cannot bind references |
 | [E4395](E4395.md) | `CALL_PATTERN_MIXED` | a call pattern names either all of its patterns, matching fields, or none of them, calling an extractor |
+| [E4396](E4396.md) | `LET_ELSE_COMPLETES` | the else block of a let must leave the scope, by a return, a throw, a break, a continue or a panic |
 
 ## E5xxx -- lowering (YIL)
 
