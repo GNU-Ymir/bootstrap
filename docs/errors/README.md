@@ -25,8 +25,8 @@ check lives:
 |---|---|---|---|
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
-| `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 37 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 328 |
+| `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 334 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -94,6 +94,7 @@ deliberately carry no code, and have no page here.
 | [E2022](E2022.md) | `UNNAMED_PROTECTED_USE` | a protection applies to the name of a use, but this use binds none |
 | [E2023](E2023.md) | `PUBLIC_USE_GROUP` | a public use binds its name to a single path, neither a brace group nor a wildcard |
 | [E2024](E2024.md) | `LET_ELSE_BLOCK_VALUE` | the value of a let cannot end with a block before its else |
+| [E2025](E2025.md) | `IMPL_FOR_IN_TYPE` | an impl inside a type cannot name a type with for |
 
 ## E3xxx -- declaration
 
@@ -136,6 +137,8 @@ deliberately carry no code, and have no page here.
 | [E3043](E3043.md) | `COMPANION_WITHOUT_TYPE` | the companion module <> is not named after a class, a record or an entity of module <> |
 | [E3044](E3044.md) | `NOT_SUPPORTED_IN` | <> is not supported in version ymir <> |
 | [E3045](E3045.md) | `UNEXPECTED_IN_TAG` | a declaration of a tag is a global, an apply or a self overload, not <> |
+| [E3046](E3046.md) | `EXTERNAL_IMPL_IN_TEMPLATE` | a trait cannot be implemented for a type inside a template |
+| [E3047](E3047.md) | `BLANKET_IMPL` | the type of an impl cannot be its template parameter <>, blanket impls are not supported |
 
 ## E4xxx -- validation
 
@@ -479,6 +482,12 @@ deliberately carry no code, and have no page here.
 | [E4394](E4394.md) | `EXTRACTOR_REF` | the extractor <> binds copies of the value it produces, its patterns cannot bind references |
 | [E4395](E4395.md) | `CALL_PATTERN_MIXED` | a call pattern names either all of its patterns, matching fields, or none of them, calling an extractor |
 | [E4396](E4396.md) | `LET_ELSE_COMPLETES` | the else block of a let must leave the scope, by a return, a throw, a break, a continue or a panic |
+| [E4397](E4397.md) | `EXTERNAL_IMPL_ORPHAN` | trait <> can be implemented for <> only in the module of the trait or in the module of the type |
+| [E4398](E4398.md) | `EXTERNAL_IMPL_CLASS` | trait <> can be implemented for class <> only in the body of the class |
+| [E4399](E4399.md) | `EXTERNAL_IMPL_CONFLICT` | <> implements trait <> more than once |
+| [E4400](E4400.md) | `TYPE_NOT_IMPL` | <> does not implement trait <> |
+| [E4401](E4401.md) | `EXTERNAL_IMPL_INCOMPLETE` | the impl of trait <> for <> gives no body to some methods of the trait |
+| [E4402](E4402.md) | `EXTERNAL_IMPL_NOT_IN_SCOPE` | the method <> of trait <>, implemented for <>, is callable by method syntax only where the module of the trait is in scope |
 
 ## E5xxx -- lowering (YIL)
 
