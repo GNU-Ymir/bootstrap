@@ -27,7 +27,7 @@ use ymirc::errors;
 use ymirc::lexing::{keys, word};
 use ymirc::semantic::generator::type::_;
 use ymirc::semantic::generator::value;
-use ymirc::semantic::generator::value::{template_, variable};
+use ymirc::semantic::generator::value::{delegate, memory, multsym, prototype, template_, variable};
 use ymirc::semantic::validator::value::operator::fields::_;
 use ymirc::syntax::expression::_;
 use ymirc::utils::format;
@@ -193,57 +193,168 @@ pub mod FieldValidation {
             return MockValidation::validateField(alias context, loc, m, right);
         }
 
-        let mut lvalue = ValueCreation::createEnumUnwrap(left);
+        let object = ValueCreation::createEnumUnwrap(left);
+
+        // the impls of an enum or a union win over those of the type of its values, or of its members
+        if (left.type of EnumType || object.type of UnionType) {
+            if let Ok(m) = FieldValidation::validateImplMethod(alias context, loc, op, left, right, strict-> false) {
+                return m;
+            }
+        }
+
+        let mut lvalue = object;
         if op == BinaryOperators::DOT_AND {
+            match object.type {
+                ClassPtrType() => {}
+                UnionType() => {}
+                MapType() => {}
+                YieldType() => {}
+                _ => {
+                    if let Ok(m) = FieldValidation::validateImplMethod(alias context, loc, op, object, right, strict-> true) {
+                        return m;
+                    }
+                }
+            }
+
             lvalue = AliasValidation::validate(alias context, loc, lvalue,
                                                 isClass-> true,
                                                 isField-> true);
         }
 
-        match lvalue.type {
-            t: &TupleType => {
-                return TupleFieldValidation::validate(alias context, loc, lvalue, t, right);
+        {
+            match lvalue.type {
+                t: &TupleType => {
+                    return TupleFieldValidation::validate(alias context, loc, lvalue, t, right);
+                }
+                c: &ClassFieldAccType => {
+                    return ClassFieldAccessValidation::validate(alias context, loc, lvalue, c, right);
+                }
+                c: &ClassPtrType => {
+                    return ClassFieldOrMethodValidation::validateFieldOrMethod(alias context, loc, lvalue, c.inner, right,
+                                                                               inCall-> inCall);
+                }
+                u: &UnionType => {
+                    return UnionMethodValidation::validate(alias context, loc, lvalue, u, right,
+                                                           inCall-> inCall);
+                }
+                r: &RangeType => {
+                    return RangeFieldValidation::validate(alias context, loc, lvalue, r, right, inCall-> inCall);
+                }
+                s: &SliceType => {
+                    return SliceFieldValidation::validate(loc, lvalue, s, right);
+                }
+                a: &ArrayType => {
+                    return ArrayFieldValidation::validate(loc, lvalue, a, right);
+                }
+                o: &OptionType => {
+                    return OptionFieldValidation::validate(alias context, loc, lvalue, o, right);
+                }
+                m: &MapType => {
+                    return MapFieldValidation::validate(alias context, loc, lvalue, m, right, inCall-> inCall);
+                }
+                f: &FutureType => {
+                    return FutureFieldValidation::validate(loc, lvalue, f, right);
+                }
+                _: &YieldType => {
+                    return YieldFieldValidation::validate(loc, lvalue, right, inCall-> inCall);
+                }
+                _: &AsyncType => {
+                    return AsyncFieldValidation::validate(alias context, loc, lvalue, right, inCall-> inCall);
+                }
             }
-            c: &ClassFieldAccType => {
-                return ClassFieldAccessValidation::validate(alias context, loc, lvalue, c, right);
+        } catch {
+            err: &ErrorMsg => {
+                if let Ok(m) = FieldValidation::validateImplMethod(alias context, loc, op, object, right, strict-> true) {
+                    return m;
+                }
+
+                throw err;
             }
-            c: &ClassPtrType => {
-                return ClassFieldOrMethodValidation::validateFieldOrMethod(alias context, loc, lvalue, c.inner, right,
-                                                                           inCall-> inCall);
-            }
-            u: &UnionType => {
-                return UnionMethodValidation::validate(alias context, loc, lvalue, u, right,
-                                                       inCall-> inCall);
-            }
-            r: &RangeType => {
-                return RangeFieldValidation::validate(alias context, loc, lvalue, r, right, inCall-> inCall);
-            }
-            s: &SliceType => {
-                return SliceFieldValidation::validate(loc, lvalue, s, right);
-            }
-            a: &ArrayType => {
-                return ArrayFieldValidation::validate(loc, lvalue, a, right);
-            }
-            o: &OptionType => {
-                return OptionFieldValidation::validate(alias context, loc, lvalue, o, right);
-            }
-            m: &MapType => {
-                return MapFieldValidation::validate(alias context, loc, lvalue, m, right, inCall-> inCall);
-            }
-            f: &FutureType => {
-                return FutureFieldValidation::validate(loc, lvalue, f, right);
-            }
-            _: &YieldType => {
-                return YieldFieldValidation::validate(loc, lvalue, right, inCall-> inCall);
-            }
-            _: &AsyncType => {
-                return AsyncFieldValidation::validate(alias context, loc, lvalue, right, inCall-> inCall);
-            }
+        }
+
+        if let Ok(m) = FieldValidation::validateImplMethod(alias context, loc, op, object, right, strict-> true) {
+            return m;
         }
 
         if let Ok(placeholder) = ValueCreation::createErrorPropagation(loc, left) { return placeholder; }
         throw copy ErrorMsg::fatal(loc,
                                     format(ValidateErrorMessage::UNDEFINED_BIN_OP, op, left.type, right));
+    }
+
+    /**
+     * Validate a method an impl of a trait gives to the type of a value, whose trait is
+     * in scope, cf. `ExternalImplValidation::findMethods`.
+     *
+     * The value is passed to the method as its `self`, by reference when it is mutable,
+     * the value being then aliased by `:.`.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     operator location
+     *   - op:      field operator(DOT or DOT_AND)
+     *   - object:  the value the method is called on
+     *   - right:   field expression
+     *   - strict:  whether a method of an impl whose trait is not in scope is reported
+     *
+     * @returns:
+     *   The methods, as fake method delegates, none if there is none.
+     *
+     * @throws:
+     *   - EXTERNAL_IMPL_NOT_IN_SCOPE if 'strict' and the only methods are those of traits not in scope
+     *   - MUTABLE_METHOD if the methods take a mutable `self` and the value is not aliased
+     */
+    fn validateImplMethod(dmut context: &ValidationContext,
+                          loc:          &Word,
+                          op:           BinaryOperators,
+                          object:       &Value,
+                          right:        &Expression,
+                          strict:       bool)-> (&Value)?
+        throws ErrorMsg
+    {
+        let name = if let v: &VarExpr = right { v.loc.str } else { return none; };
+        if object.type of ErrorType return none;
+
+        let (methods, hidden) = ExternalImplValidation::findMethods(alias context, loc, object.type, name);
+        if methods.len == 0us {
+            if strict && hidden.len != 0us {
+                if let ip: &ImplPrototypeValue = hidden[0us] {
+                    throw copy ErrorMsg::fatal(right.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_NOT_IN_SCOPE, name, ip.traitRef, object.type),
+                                               notes-> copy [copy ErrorMsg::note(ip.loc, "")]);
+                }
+            }
+
+            return none;
+        }
+
+        let mut values: [&Value] = [];
+        let mut mutables: [&Value] = [];
+        for p in methods {
+            let selfParam = p.params[0us];
+            if selfParam.isMutable {
+                if op != BinaryOperators::DOT_AND {
+                    mutables ~= [p];
+                    continue;
+                }
+
+                MemoryVerification::verifyLeftOperandMove(loc, object, allowSelf-> true);
+                values ~= [copy FakeMethodDelegateValue(loc, p, copy ReferencerValue(loc, object.type, object, isMutable-> true))];
+            } else {
+                let closure = TypeInference::inferValueForType(alias context, loc, object, type-> selfParam.type, byReference-> false);
+                values ~= [copy FakeMethodDelegateValue(loc, p, closure)];
+            }
+        }
+
+        if values.len == 0us {
+            throw copy ErrorMsg::fatal(loc, end-> right.loc, format(ValidateErrorMessage::MUTABLE_METHOD, name),
+                                       notes-> copy [copy ErrorMsg::note(m.loc, "") for m in mutables]);
+        }
+
+        if values.len == 1us {
+            context:.indexValueRef(right.loc, values[0us]);
+            return values[0us]?;
+        }
+
+        return (copy MultSymValue(loc, values, nameLoc-> right.loc))?;
     }
 
 }

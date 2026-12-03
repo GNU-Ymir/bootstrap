@@ -1,0 +1,893 @@
+/*
+ * Implements the semantic validation of the impls of a trait for a type written
+ * outside of the type, at the top level of a module.
+ *
+ * This module handles:
+ *   - the validation of the trait and of the type of an impl,
+ *   - the rules of who may declare an impl: the module of the trait or the one of
+ *     the type, never for a class,
+ *   - the coherence of the impls: a type implements a trait through one impl, the
+ *     most specific of those matching it,
+ *   - the methods of an impl, those of the trait it does not override included,
+ *     validated for the type, and their frames,
+ *   - the lookup of the impls of a type, the generic ones being specialized for it,
+ *     for the template constraints and the method syntax.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::symbol::impl_
+ * @File: ymirc/semantic/validator/symbol/impl_.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-03
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in impl_;
+
+use ymirc::errors;
+use ymirc::lexing::{keys, word};
+use ymirc::semantic::{declarator, symbol, template_};
+use ymirc::semantic::generator::{_, global::_, type::_, value::_};
+use ymirc::semantic::validator::symbol::function::_;
+use ymirc::syntax::{declaration::_, declaration::function, expression::_};
+use ymirc::utils::format;
+
+/**
+ * An impl found for a type: the impl, the template mapper specializing it when it
+ * is generic, and the trait it implements for the type.
+ */
+pub record ImplMatch {
+    pub let sym: &Symbol;
+    pub let mapper: (TemplateMapper)?;
+    pub let traitRef: &TraitRefType;
+
+    pub self (sym: &Symbol, mapper: (TemplateMapper)?, traitRef: &TraitRefType)
+        with sym = sym, mapper = mapper, traitRef = traitRef
+    {}
+}
+
+/**
+ * ExternalImplValidation module
+ *
+ * Validates the impls of a trait for a type written at the top level of a module
+ * (`impl Trait for Type`), and finds the impls of a type.
+ */
+pub mod ExternalImplValidation {
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          VALIDATION          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Validate an impl of a trait for a type, as a member of the module declaring it,
+     * or as the specialization of a generic impl.
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the impl
+     *
+     * @throws:
+     *   - ErrorMsg if the trait or the type are invalid, if the module may not declare
+     *     the impl, if the type implements the trait elsewhere, or if a method is invalid
+     */
+    pub fn validate(dmut context: &ValidationContext, dmut sym: &ImplSymbol)
+        throws ErrorMsg
+    {
+        if !sym.templateSource.hasValue {
+            ExternalImplValidation::verifyOutsideTemplate(sym);
+        }
+
+        let (tr, type) = ExternalImplValidation::validateHeader(alias context, sym);
+        if !sym.templateSource.hasValue {
+            ExternalImplValidation::verifyOwner(sym, ExternalImplValidation::forTypeOf(sym.decl).loc, tr, type);
+            ExternalImplValidation::verifyCoherence(alias context, sym, tr, type);
+        }
+
+        let methods = ExternalImplValidation::validateMethods(alias context, sym);
+        let selfNote = copy ErrorMsg::note(ExternalImplValidation::forTypeOf(sym.decl).loc,
+                                           format(ValidateErrorMessage::EXTERNAL_IMPL_SELF, type));
+
+        let mut errors: [&ErrorMsg] = [];
+        for p in methods {
+            if let dmut f: &FunctionSymbol = alias context:.getSymbolFromRef(p.sym) {
+                {
+                    ExternalImplValidation::validateMethod(alias context, alias sym, alias f, tr, type, withBody-> true);
+                } catch {
+                    err => { errors ~= [ExternalImplValidation::noteFailures(err, selfNote)]; }
+                }
+            }
+        }
+
+        if (errors.len != 0us) {
+            throw copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::VALIDATING_SYMBOL, format("impl % for %", tr, type)),
+                                       notes-> errors);
+        }
+    }
+
+    /**
+     * @returns: 'err', 'note' appended to each failure it reports, under the contexts
+     * and the lists reaching them
+     */
+    fn noteFailures(err: &ErrorMsg, note: &ErrorMsg)-> &ErrorMsg {
+        if (err.isList || err.isRelay || err.isContext) && err.notes.len != 0us {
+            return err.withNote(copy [ExternalImplValidation::noteFailures(n, note) for n in err.notes], alone-> true);
+        }
+
+        err.withNote(copy [note])
+    }
+
+    /**
+     * Validate a generic impl, as a member of the module declaring it: its trait and
+     * the type it is written for are named by their heads, `Trait` in `Trait!{T}`.
+     *
+     * @params:
+     *   - context: validation context
+     *   - sym:     the template of the impl
+     *
+     * @throws:
+     *   - ErrorMsg if the module may not declare the impl, or if it is written for classes
+     */
+    pub fn validateGeneric(dmut context: &ValidationContext, dmut sym: &TemplateSymbol)
+        throws ErrorMsg
+    {
+        ExternalImplValidation::verifyOutsideTemplate(sym);
+        if let im: &ImplDecl = sym.decl.decl {
+            let forType = ExternalImplValidation::forTypeOf(im);
+            context:.pushReferent(alias sym);
+            context:.enterForeign(isFnBody-> false);
+            {
+                let trSym = ExternalImplValidation::headSymbol(alias context, im.who);
+                let typeSym = ExternalImplValidation::headSymbol(alias context, forType);
+
+                if let Ok(t: &Symbol) = typeSym {
+                    if let c: &ClassSymbol = t && !c.isStruct {
+                        throw copy ErrorMsg::fatal(forType.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_CLASS, im.who, forType));
+                    }
+
+                    if let tm: &TemplateSymbol = t && tm.decl.decl of TypeDecl {
+                        if let td: &TypeDecl = tm.decl.decl && td.kind == TypeDeclKind::CLASS {
+                            throw copy ErrorMsg::fatal(forType.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_CLASS, im.who, forType));
+                        }
+                    }
+                }
+
+                let implModule = ExternalImplValidation::moduleOf(sym);
+                let mut owned = false;
+                if let Ok(t) = trSym && ExternalImplValidation::moduleOf(t).path == implModule.path {
+                    owned = true;
+                }
+
+                if let Ok(t) = typeSym && ExternalImplValidation::moduleOf(t).path == implModule.path {
+                    owned = true;
+                }
+
+                if !owned {
+                    throw copy ErrorMsg::fatal(forType.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_ORPHAN, im.who, forType));
+                }
+            } exit {
+                context:.exitForeign();
+                context:.popReferent();
+            }
+        }
+    }
+
+    /**
+     * Verify that an impl is not declared inside a template, whose specializations
+     * would each declare it.
+     *
+     * @throws:
+     *   - EXTERNAL_IMPL_IN_TEMPLATE otherwise
+     */
+    fn verifyOutsideTemplate(sym: &Symbol)
+        throws ErrorMsg
+    {
+        let mut scope = sym.referent;
+        while scope !of EmptySymbol {
+            if scope.isTemplate {
+                throw copy ErrorMsg::fatal(sym.loc, DeclareErrorMessage::EXTERNAL_IMPL_IN_TEMPLATE);
+            }
+
+            scope = scope.referent;
+        }
+    }
+
+    /**
+     * Validate the trait and the type of an impl, once.
+     *
+     * @returns: the trait and the type, immutable
+     *
+     * @throws:
+     *   - IMPL_NO_TRAIT if the impl does not name a trait
+     *   - EXTERNAL_IMPL_CLASS if the type is a class
+     */
+    pub fn validateHeader(dmut context: &ValidationContext, sym: &ImplSymbol)-> (&TraitRefType, &Type)
+        throws ErrorMsg
+    {
+        if let Ok(err) = sym.headerError throw err;
+        if let Ok((tr: &TraitRefType, type)) = sym.header {
+            return (tr, type);
+        }
+
+        let dmut mSym = alias context:.getSymbolFromRef(sym);
+        let mut result: (&TraitRefType, &Type)? = none;
+        let mut error: (&ErrorMsg)? = none;
+
+        context:.pushReferent(alias mSym);
+        context:.enterForeign(isFnBody-> false);
+        {
+            let forType = ExternalImplValidation::forTypeOf(sym.decl);
+            let tr = TypeValidation::validate(alias context, sym.decl.who);
+            let type = TypeValidation::validate(alias context, forType).clone(0u32);
+
+            if let c: &ClassPtrType = type && !c.isStruct {
+                throw copy ErrorMsg::fatal(forType.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_CLASS, tr, type));
+            }
+
+            if let trRef: &TraitRefType = tr {
+                result = (trRef, type)?;
+            } else {
+                throw copy ErrorMsg::fatal(tr.loc, format(ValidateErrorMessage::IMPL_NO_TRAIT, tr));
+            }
+        } catch {
+            err: &ErrorMsg => { error = err?; }
+        } exit {
+            context:.exitForeign();
+            context:.popReferent();
+        }
+
+        if let im: &ImplSymbol = mSym {
+            let dmut mImpl = alias context:.getSymbolFromRef(im);
+            if let dmut m: &ImplSymbol = alias mImpl {
+                let header: (&Type, &Type)? = if let Ok((t, ty)) = result { (t, ty)? } else { none };
+                m:.setHeader(header, error);
+            }
+        }
+
+        if let Ok(err) = error throw err;
+        if let Ok(r) = result return r;
+        panic;
+    }
+
+    /**
+     * Verify that the module declaring an impl owns its trait or its type.
+     *
+     * @throws:
+     *   - EXTERNAL_IMPL_ORPHAN otherwise
+     */
+    fn verifyOwner(sym: &ImplSymbol, loc: &Word, tr: &TraitRefType, type: &Type)
+        throws ErrorMsg
+    {
+        if !ExternalImplValidation::isOwner(sym, tr, type) {
+            let mut notes = copy [copy ErrorMsg::note(tr.sym.loc, format(ValidateErrorMessage::DECLARED_HERE))];
+            if let Ok(t) = ExternalImplValidation::typeSymbol(type) {
+                notes ~= [copy ErrorMsg::note(t.loc, format(ValidateErrorMessage::DECLARED_HERE))];
+            }
+
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::EXTERNAL_IMPL_ORPHAN, tr, type),
+                                       notes-> notes);
+        }
+    }
+
+    /**
+     * @returns: true iff the module declaring 'sym' declares the trait or the type
+     */
+    fn isOwner(sym: &Symbol, tr: &TraitRefType, type: &Type)-> bool {
+        let implModule = ExternalImplValidation::moduleOf(sym).path;
+        if ExternalImplValidation::moduleOf(tr.sym).path == implModule return true;
+        if let Ok(t) = ExternalImplValidation::typeSymbol(type) {
+            return ExternalImplValidation::moduleOf(t).path == implModule;
+        }
+
+        false
+    }
+
+    /**
+     * Verify that a type implements a trait only through the given impl: no other impl
+     * of the trait that is not generic matches the type, and a record does not implement
+     * it in its body.
+     *
+     * @throws:
+     *   - EXTERNAL_IMPL_CONFLICT otherwise, noting the other impls
+     */
+    fn verifyCoherence(dmut context: &ValidationContext, sym: &ImplSymbol, tr: &TraitRefType, type: &Type)
+        throws ErrorMsg
+    {
+        let mut notes: [&ErrorMsg] = [];
+        if let c: &ClassPtrType = type {
+            {
+                for t in c.inner.allImplementedTraits if t == tr {
+                    notes ~= [copy ErrorMsg::note(c.sym.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_IN_BODY, c))];
+                }
+            } catch { _ => {} }
+        }
+
+        for m in ExternalImplValidation::findAll(alias context, type) {
+            if m.traitRef == tr && m.sym !is sym {
+                notes ~= [copy ErrorMsg::note(m.sym.loc, ValidateErrorMessage::EXTERNAL_IMPL_OTHER)];
+            }
+        }
+
+        if notes.len != 0us {
+            throw copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_CONFLICT, type, tr),
+                                       notes-> notes);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          METHODS          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Validate the prototypes of the methods of an impl, once: those of the trait,
+     * each replaced by the method of the impl overriding it.
+     *
+     * @returns: the prototypes, in the order the trait declares them
+     *
+     * @throws:
+     *   - OVERRIDE_NOTHING if a method of the impl overrides no method of the trait
+     *   - EXTERNAL_IMPL_INCOMPLETE if a method of the trait without body is not overridden
+     */
+    pub fn validateMethods(dmut context: &ValidationContext, sym: &ImplSymbol)-> [&PrototypeValue]
+        throws ErrorMsg
+    {
+        if let Ok(err) = sym.methodsError throw err;
+        if let Ok(m) = sym.methods return m;
+
+        let (tr, type) = ExternalImplValidation::validateHeader(alias context, sym);
+        let dmut mSym = alias context:.getSymbolFromRef(sym);
+
+        let mut result: [&PrototypeValue] = [];
+        let mut error: (&ErrorMsg)? = none;
+        {
+            result = ExternalImplValidation::validatePrototypes(alias context, alias mSym, tr, type);
+        } catch {
+            err: &ErrorMsg => { error = err?; }
+        }
+
+        if let dmut m: &ImplSymbol = alias mSym {
+            m:.setMethods(if (error.hasValue) { none } else { result? }, error);
+        }
+
+        if let Ok(err) = error {
+            throw copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::VALIDATING_SYMBOL, format("impl % for %", tr, type)),
+                                       notes-> copy [err]);
+        }
+
+        return result;
+    }
+
+    /**
+     * Validate the prototypes of the methods of an impl, cf. `validateMethods`.
+     */
+    fn validatePrototypes(dmut context: &ValidationContext, dmut sym: &Symbol, tr: &TraitRefType, type: &Type)-> [&PrototypeValue]
+        throws ErrorMsg
+    {
+        // the content of the trait is validated through this implementation(cf. Symbol::contentReached)
+        context:.getSymbolFromRef(tr.sym):.markContentReached();
+
+        let mut result: [mut &PrototypeValue] = [];
+        let mut errors: [&ErrorMsg] = [];
+        for it in tr.sym.getAllLocalSymbols(protection-> Protection::PRIVATE, sorted-> true) {
+            if let dmut f: &FunctionSymbol = alias context:.getSymbolFromRef(it) && ExternalImplValidation::isMethod(f.decl) {
+                {
+                    result ~= [ExternalImplValidation::validateMethod(alias context, alias sym, alias f, tr, type, withBody-> false)];
+                } catch {
+                    err => { errors ~= [err]; }
+                }
+            }
+        }
+
+        for it in sym.getAllLocalSymbols(protection-> Protection::PRIVATE, sorted-> true) {
+            if let dmut f: &FunctionSymbol = alias context:.getSymbolFromRef(it) && ExternalImplValidation::isMethod(f.decl) {
+                {
+                    let meth = ExternalImplValidation::validateMethod(alias context, alias sym, alias f, tr, type, withBody-> false);
+                    let mut found = false;
+                    for i, r in result if ExternalImplValidation::areSimilar(meth, r) {
+                        result[i] = meth;
+                        found = true;
+                        break;
+                    }
+
+                    if !found {
+                        let candidates = copy [copy ErrorMsg::note(r.loc, format(ValidateErrorMessage::CANDIDATE_ARE, r,
+                                                                                 tags-> FormatTags(withParams-> true)),
+                                                   oneLine-> true,
+                                                   withLoc-> true)
+                                               for r in result if r.sym.loc.str == f.loc.str];
+                        throw copy ErrorMsg::fatal(meth.loc, format(ValidateErrorMessage::OVERRIDE_NOTHING, meth),
+                                                   notes-> candidates);
+                    }
+                } catch {
+                    err => { errors ~= [err]; }
+                }
+            }
+        }
+
+        let mut empties: [&ErrorMsg] = [];
+        for r in result {
+            if let f: &FunctionSymbol = r.sym && f.decl.body of EmptyExpr {
+                empties ~= [copy ErrorMsg::note(r.loc, format(ValidateErrorMessage::EMPTY_METHOD_NO_ABSTRACT, r,
+                                                              tags-> FormatTags(withParams-> true)),
+                                                oneLine-> true,
+                                                withLoc-> true)];
+            }
+        }
+
+        if empties.len != 0us {
+            errors ~= [copy ErrorMsg::fatal(sym.loc, format(ValidateErrorMessage::EXTERNAL_IMPL_INCOMPLETE, tr, type),
+                                            notes-> empties)];
+        }
+
+        if (errors.len != 0us) {
+            throw copy ErrorMsg::list(errors);
+        }
+
+        result
+    }
+
+    /**
+     * Validate a method of an impl, declared by the impl or by the trait, for the type
+     * of the impl: its `self` is a value of that type, cf. `validateSelfParamDecl`.
+     *
+     * @params:
+     *   - context:  validation context
+     *   - impl:     the impl
+     *   - func:     the method
+     *   - tr:       the trait of the impl
+     *   - type:     the type of the impl
+     *   - withBody: whether the body is validated, and the frame produced
+     *
+     * @returns: the prototype of the method
+     *
+     * @throws:
+     *   - ErrorMsg if the prototype or the body are invalid
+     */
+    fn validateMethod(dmut context: &ValidationContext,
+                      dmut owner:   &Symbol,
+                      dmut func:    &FunctionSymbol,
+                      tr:           &TraitRefType,
+                      type:         &Type,
+                      withBody:     bool)-> &PrototypeValue
+        throws ErrorMsg
+    {
+        let decl = func.decl;
+        let name = ExternalImplValidation::methodName(owner, tr, decl.name.str);
+        let mut errors: (&ErrorMsg)? = none;
+        let mut params: [&ProtoVarDeclValue] = [];
+        let mut retType: &Type = NONE_TYPE;
+        let mut throwers: [Thrower] = [];
+        let mut body: &Value = UNIT_VALUE;
+
+        context:.pushReferent(alias func);
+        context:.enterForeign(isFnBody-> false);
+        {
+            throwers = FunctionPrototypeValidation::validateThrowers(alias context, decl.throwerLoc, decl.throwers);
+            FunctionVerification::verifyUndefAttributesMethod(decl.attrs);
+
+            context:.enterBlockOf(decl.body);
+            let selfParam = ExternalImplValidation::validateSelfParamDecl(decl.proto.params[0us], type);
+            context:.insertLocal(selfParam.loc, selfParam.name, selfParam, canShadow-> true);
+
+            let (retType_, params_) = FunctionPrototypeValidation::validateParamsAndRetType(alias context, decl.loc, func, decl.proto,
+                                                                                           forMethod-> true,
+                                                                                           withValue-> true);
+            params = copy [selfParam] ~ params_;
+            retType = FunctionValidation::validateGeneratorProto(decl, retType_, params, throwers, isMethod-> true);
+
+            if withBody {
+                let bodyType = if let y: &YieldType = retType && decl.isYield {
+                    context:.setYieldType(y.retType);
+                    VOID_TYPE
+                } else if let a: &AsyncType = retType && decl.isAsync {
+                    context:.enterAsync();
+                    a.retType
+                } else {
+                    retType
+                };
+
+                body = FunctionValidation::validateBody(alias context, name, decl, bodyType, throwers,
+                                                        isUnsafe-> false,
+                                                        params-> params);
+            }
+
+            context:.quitBlock(warnUnused-> withBody);
+        } catch {
+            err => {
+                errors = (err)?;
+            }
+        } exit {
+            context:.exitForeign();
+            context:.popReferent();
+        }
+
+        if let Ok(err) = errors {
+            throw copy ErrorMsg::fatal(decl.name, format(ValidateErrorMessage::VALIDATING_SYMBOL, name.toStr()),
+                                       notes-> copy [err]);
+        }
+
+        if withBody && decl.body !of EmptyExpr {
+            let frame = copy FrameGenerator(decl.loc,
+                                            implLoc-> owner.loc,
+                                            name,
+                                            params,
+                                            retType,
+                                            body,
+                                            FrameKind::FUNC,
+                                            isWeak-> owner.templateSource.hasValue,
+                                            isGenerator-> decl.isYield,
+                                            isAsync-> decl.isAsync,
+                                            isNoGC-> !FunctionPrototypeValidation::getAttributeLoc(decl.attrs, Attributes::NOGC).isEof);
+
+            context:.insertGenerator(alias owner, frame);
+        }
+
+        return copy ImplPrototypeValue(decl.name, owner.loc, func, name, tr, params, retType, throwers, decl.attrs);
+    }
+
+    /**
+     * @returns: the `self` parameter of a method of an impl, a value of the type of the
+     * impl; a mutable one is a deeply mutable reference, the receiver being assignable
+     * through it
+     */
+    fn validateSelfParamDecl(vdecl: &VarDeclExpr, type: &Type)-> &ProtoVarDeclValue {
+        let selfType = if vdecl.isMutable { type.toDeeplyMutable() } else { type };
+        copy ProtoVarDeclValue(vdecl.loc, selfType, UNIT_VALUE,
+                               isMutable-> vdecl.isMutable,
+                               isReference-> vdecl.isMutable,
+                               isLazy-> false,
+                               isSelf-> !vdecl.isMutable,
+                               nbConsume-> 1,
+                               isForcedNamed-> false)
+    }
+
+    /**
+     * @returns: the name of a method of an impl, after the trait when the impl is
+     * declared in its module, and after the module of the impl and the trait otherwise
+     */
+    fn methodName(owner: &Symbol, tr: &TraitRefType, name: [c8])-> &SymbolPath {
+        let implModule = ExternalImplValidation::moduleOf(owner).path;
+        if ExternalImplValidation::moduleOf(tr.sym).path == implModule {
+            return tr.sym.path.push(name);
+        }
+
+        implModule.push(tr.sym.path).push(name)
+    }
+
+    /**
+     * @returns: true iff 'decl' declares a method, taking `self` first
+     */
+    fn isMethod(decl: &FunctionDecl)-> bool {
+        decl.proto.params.len != 0us && decl.proto.params[0us].name.str == Keys::SELF
+    }
+
+    /**
+     * @returns: true iff two methods have the same name and take the same parameters
+     */
+    fn areSimilar(left: &PrototypeValue, right: &PrototypeValue)-> bool {
+        if left.sym.loc.str != right.sym.loc.str return false;
+        if left.params.len != right.params.len return false;
+        for i in 1us .. left.params.len {
+            if left.params[i].type != right.params[i].type return false;
+            if left.params[i].isReference != right.params[i].isReference return false;
+        }
+
+        left.params[0us].isMutable == right.params[0us].isMutable
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          LOOKUP          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the traits a type implements through the impls declared in the module
+     * of their trait or in the module of the type
+     */
+    pub fn implementedTraits(dmut context: &ValidationContext, type: &Type)-> [&TraitRefType] {
+        copy [m.traitRef for m in ExternalImplValidation::findAll(alias context, type)]
+    }
+
+    /**
+     * Find the methods named 'name' the impls of a type give it, through the traits in
+     * scope.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     the location of the access
+     *   - type:    the type of the value the methods are called on
+     *   - name:    the name of the methods
+     *
+     * @returns: the methods found, and the traits implemented for the type that are
+     * not in scope but declare such a method
+     *
+     * @throws:
+     *   - EXTERNAL_IMPL_CONFLICT if several impls of a trait match the type, none more
+     *     specific than the others
+     *   - ErrorMsg if the specialization of a generic impl fails
+     */
+    pub fn findMethods(dmut context: &ValidationContext, loc: &Word, type: &Type, name: [c8])-> ([&PrototypeValue], [&PrototypeValue])
+        throws ErrorMsg
+    {
+        let all = ExternalImplValidation::findAll(alias context, type);
+        let mut methods: [&PrototypeValue] = [];
+        let mut hidden: [&PrototypeValue] = [];
+
+        for i, m in all {
+            for j in 0us .. i if all[j].traitRef == m.traitRef {
+                throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::EXTERNAL_IMPL_CONFLICT, type.clone(0u32), m.traitRef),
+                                           notes-> copy [copy ErrorMsg::note(all[j].sym.loc, ValidateErrorMessage::EXTERNAL_IMPL_OTHER),
+                                                         copy ErrorMsg::note(m.sym.loc, ValidateErrorMessage::EXTERNAL_IMPL_OTHER)]);
+            }
+
+            let inScope = ExternalImplValidation::isInScope(alias context, m.traitRef.sym);
+            if !inScope && !ExternalImplValidation::declaresMethod(m.traitRef.sym, name) continue;
+
+            let inst = ExternalImplValidation::specialize(alias context, loc, m);
+            for p in ExternalImplValidation::validateMethods(alias context, inst) {
+                if let ip: &ImplPrototypeValue = p && ip.name.file == name {
+                    if inScope {
+                        methods ~= [p];
+                    } else {
+                        hidden ~= [p];
+                    }
+                }
+            }
+        }
+
+        if methods.len != 0us {
+            for m in all if ExternalImplValidation::isInScope(alias context, m.traitRef.sym) {
+                context:.markSelectedSymbol(m.traitRef.sym);
+            }
+        }
+
+        (methods, hidden)
+    }
+
+    /**
+     * @returns: the impls matching a type, declared in the module of their trait or in
+     * the module of the type, in declaration order, the most specific ones of each
+     * trait only, cf. `isMoreSpecific`
+     */
+    fn findAll(dmut context: &ValidationContext, type: &Type)-> [ImplMatch] {
+        let target = type.clone(0u32);
+        let mut result: [ImplMatch] = [];
+        for s in context.declarator.externalImpls {
+            match s {
+                im: &ImplSymbol => {
+                    if im.templateSource.hasValue || im.isValidating continue;
+                    {
+                        let (tr, implType) = ExternalImplValidation::validateHeader(alias context, im);
+                        if implType == target && ExternalImplValidation::isOwner(im, tr, implType) {
+                            result ~= [ImplMatch(im, none, tr)];
+                        }
+                    } catch { _ => {} }
+                }
+                tm: &TemplateSymbol => {
+                    if let Ok(m) = ExternalImplValidation::matchGeneric(alias context, tm, target) {
+                        if ExternalImplValidation::isOwner(tm, m.traitRef, target) {
+                            result ~= [m];
+                        }
+                    }
+                }
+            }
+        }
+
+        copy [m for m in result if !ExternalImplValidation::isShadowed(m, result)]
+    }
+
+    /**
+     * @returns: true iff another impl of the trait of 'm' among 'all' is more specific
+     */
+    fn isShadowed(m: ImplMatch, all: [ImplMatch])-> bool {
+        for o in all if o.traitRef == m.traitRef && ExternalImplValidation::isMoreSpecific(o, m) {
+            return true;
+        }
+
+        false
+    }
+
+    /**
+     * @returns: true iff 'left' is more specific than 'right', as the overloads of a
+     * function: an impl that is not generic wins over a generic one, and among generic
+     * ones the highest score of the template specialization wins
+     */
+    fn isMoreSpecific(left: ImplMatch, right: ImplMatch)-> bool {
+        match (left.mapper, right.mapper) {
+            (Ok(l: _), Ok(r: _)) => { return l.score > r.score; }
+            (Err(), Ok(_)) => { return true; }
+        }
+
+        false
+    }
+
+    /**
+     * Match the type a generic impl is written for against a type.
+     *
+     * @returns: the impl, with the template mapper specializing it for the type and the
+     * trait it then implements, none if the type does not match
+     */
+    fn matchGeneric(dmut context: &ValidationContext, tm: &TemplateSymbol, type: &Type)-> (ImplMatch)? {
+        if let im: &ImplDecl = tm.decl.decl {
+            let forType = ExternalImplValidation::forTypeOf(im);
+            let dmut mSym = alias context:.getSymbolFromRef(tm);
+            context:.pushReferent(alias mSym);
+            context:.enterForeign(isFnBody-> false);
+            {
+                let mapper = TemplateSolving::solveType(alias context, tm.decl.params, forType, type);
+                if TemplateRewriting::rewriteTemplateParams(mapper, tm.decl.params).len != 0us return none;
+
+                let matched = TypeValidation::validate(alias context, TemplateRewriting::rewrite(mapper, forType)).clone(0u32);
+                if matched != type return none;
+
+                if let tr: &TraitRefType = TypeValidation::validate(alias context, TemplateRewriting::rewrite(mapper, im.who)) {
+                    return ImplMatch(tm, mapper?, tr)?;
+                }
+            } catch {
+                _ => {}
+            } exit {
+                context:.exitForeign();
+                context:.popReferent();
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the impl of a match, the specialization of a generic impl for the type
+     *
+     * @throws:
+     *   - ErrorMsg if the specialization fails
+     */
+    fn specialize(dmut context: &ValidationContext, loc: &Word, m: ImplMatch)-> &ImplSymbol
+        throws ErrorMsg
+    {
+        match (m.sym, m.mapper) {
+            (im: &ImplSymbol, _) => { return im; }
+            (tm: &TemplateSymbol, Ok(mapper: _)) => {
+                let inst = TemplateDeclaration::declare(alias context, loc, mapper, copy TemplateRefValue(loc, tm));
+                if let im: &ImplSymbol = inst {
+                    return im;
+                }
+            }
+        }
+
+        panic;
+    }
+
+    /**
+     * @returns: true iff the trait is reachable by its name from the current scope, the
+     * module declaring it being in scope
+     */
+    fn isInScope(dmut context: &ValidationContext, tr: &Symbol)-> bool {
+        let mut current = tr?;
+        while let Ok(c) = current {
+            for s in context:.getGlobal(c.loc.str) if s is c {
+                return true;
+            }
+            current = c.templateSource;
+        }
+
+        false
+    }
+
+    /**
+     * @returns: true iff the trait declares a method named 'name'
+     */
+    fn declaresMethod(tr: &Symbol, name: [c8])-> bool {
+        for it in tr.getAllLocalSymbols(protection-> Protection::PRIVATE) if it.loc.str == name {
+            return true;
+        }
+
+        false
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          OWNERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the type an impl is written for
+     */
+    fn forTypeOf(im: &ImplDecl)-> &Expression {
+        if let Ok(t) = im.forType return t;
+        EMPTY_EXPR
+    }
+
+    /**
+     * @returns: the module declaring a symbol
+     */
+    fn moduleOf(sym: &Symbol)-> &Symbol {
+        let mut current = sym;
+        while current !of EmptySymbol {
+            if current of ModuleSymbol return current;
+            current = current.referent;
+        }
+
+        current
+    }
+
+    /**
+     * @returns: the symbol declaring a record, an enum or a union, none for the other types
+     */
+    fn typeSymbol(type: &Type)-> (&Symbol)? {
+        match type {
+            c: &ClassPtrType => { if c.isStruct return (c.sym)?; }
+            e: &EnumType => { return (e.sym)?; }
+            u: &UnionType => { return (u.sym)?; }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the symbol named by the head of a type expression of a generic impl,
+     * `Trait` in `Trait!{T}` and `Box` in `&Box!{T}`, none for a type that is not named
+     */
+    fn headSymbol(dmut context: &ValidationContext, expr: &Expression)-> (&Symbol)?
+        throws ErrorMsg
+    {
+        match expr {
+            u: &UnaryExpr => {
+                if u.op == UnaryOperators::AND return ExternalImplValidation::headSymbol(alias context, u.value);
+            }
+            t: &TemplateCallExpr => {
+                if let r: &TemplateRefValue = ValueValidation::validate(alias context, t.left) {
+                    return (r.sym)?;
+                }
+            }
+            VarExpr() => {
+                return ExternalImplValidation::typeSymbolOf(TypeValidation::validate(alias context, expr));
+            }
+            BinaryExpr() => {
+                return ExternalImplValidation::typeSymbolOf(TypeValidation::validate(alias context, expr));
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the symbol declaring a trait, a record, an enum or a union
+     */
+    fn typeSymbolOf(type: &Type)-> (&Symbol)? {
+        if let tr: &TraitRefType = type return (tr.sym)?;
+        if let c: &ClassPtrType = type return (c.sym)?;
+        ExternalImplValidation::typeSymbol(type)
+    }
+}
