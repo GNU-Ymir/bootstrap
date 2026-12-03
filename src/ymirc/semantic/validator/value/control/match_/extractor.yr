@@ -1,0 +1,328 @@
+/*
+ * Implements validation for extractor patterns in Ymir.
+ *
+ * An extractor pattern has the form:
+ *
+ *     Name(pattern1, pattern2, ...)
+ *
+ * where `Name` is a module declaring a function `opMatch`. The pattern calls
+ * `Name::opMatch` on the matched value, which returns an option: it matches
+ * when the option holds a value, its content being matched by the positional
+ * sub-patterns.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::value::control::match_::extractor
+ * @File: ymirc/semantic/validator/value/control/match_/extractor.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-03
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in extractor;
+
+use ymirc::errors;
+use ymirc::global::core_;
+use ymirc::lexing::{keys, word};
+use ymirc::semantic::generator::value::_;
+use ymirc::semantic::generator::type::native;
+use ymirc::semantic::validator::value::control::match_::info;
+use ymirc::syntax::expression::_;
+use ymirc::utils::format;
+
+
+/**
+ * MatchExtractorValidation module
+ *
+ * Validates the call patterns whose sub-patterns are positional. The function
+ * `opMatch` of the module the pattern names is called once on the matched
+ * value, and its result is stored in a variable the sub-patterns read:
+ *
+ *   - `E ()` only tests that the option holds a value
+ *   - `E (p)` matches `p` against the whole content of the option
+ *   - `E (p1, ..., pn)` matches each `pi` against the field `i` of the
+ *     content, which must be a tuple of `n` fields
+ *
+ * The function must return an option and cannot throw. The bindings are
+ * copies of what it returned, so no sub-pattern binds a reference. An
+ * extractor is opaque: it never makes a match complete.
+ */
+pub mod MatchExtractorValidation {
+
+    /**
+     * Determine whether a call pattern calls an extractor: it names a module, and its
+     * sub-patterns are positional, or it has none and the name is not also a type, `E ()`
+     * testing a type when `E` is one.
+     *
+     * @params:
+     *    - context: validation context
+     *    - cl:      a call pattern
+     *
+     * @returns: true iff the pattern calls an extractor instead of matching fields
+     *
+     * @throws:
+     *    - ErrorMsg if the pattern mixes named and positional sub-patterns
+     */
+    pub fn isExtractor(dmut context: &ValidationContext, cl: &MultOperatorExpr)-> bool
+        throws ErrorMsg
+    {
+        let mut nbNamed = 0us;
+        for p in cl.rights if p of NamedExpr {
+            nbNamed += 1us;
+        }
+
+        if (nbNamed != 0us && nbNamed != cl.rights.len) {
+            throw copy ErrorMsg::fatal(cl.loc, format(ValidateErrorMessage::CALL_PATTERN_MIXED));
+        }
+
+        if (nbNamed != 0us) return false;
+        if let v: &VarExpr = cl.left && v.loc.str == Keys::UNDER return false;
+        if !MatchExtractorValidation::namesModule(alias context, cl.left) return false;
+        if (cl.rights.len != 0us) return true;
+
+        {
+            TypeValidation::validate(alias context, cl.left);
+            return false;
+        } catch {
+            _ => { return true; }
+        }
+    }
+
+    /**
+     * @params:
+     *    - context: validation context
+     *    - left:    the name a call pattern starts with
+     *
+     * @returns: true iff the name resolves to a module, among other symbols or not
+     */
+    fn namesModule(dmut context: &ValidationContext, left: &Expression)-> bool {
+        {
+            match ValueValidation::validate(alias context, left) {
+                ModuleRefValue() => { return true; }
+                m: &MultSymValue => {
+                    for s in m.values if s of ModuleRefValue {
+                        return true;
+                    }
+                }
+            }
+        } catch {
+            _ => {}
+        }
+
+        return false;
+    }
+
+    /**
+     * Validate an extractor pattern applied to a value.
+     *
+     * @params:
+     *    - context: validation context
+     *    - value:   the value being matched
+     *    - cl:      the extractor pattern
+     *    - vars:    filled with the variables the sub-patterns declare
+     *
+     * @returns:
+     *   - the test `{ let #_extracted = E::opMatch (value); #_extracted.hasValue } && tests`, the
+     *     tests being those of the sub-patterns on the content of `#_extracted`
+     *   - an empty memory information, the sub-patterns borrowing nothing from the matched value
+     *
+     * @throws:
+     *    - ErrorMsg if `E::opMatch` cannot be called on the value, does not return an option or
+     *      throws, or if the sub-patterns do not fit its result
+     */
+    pub fn validate(dmut context: &ValidationContext,
+                     value:        &Value,
+                     cl:           &MultOperatorExpr,
+                     ref mut vars: [&VarDeclValue])-> (&Value, MemoryInfo)
+        throws ErrorMsg
+    {
+        for p in cl.rights {
+            MatchExtractorValidation::verifyNoRef(cl.left, p);
+        }
+
+        let (call, optType) = MatchExtractorValidation::validateCall(alias context, value, cl);
+
+        let decl = copy VarDeclValue(cl.left.loc.locate("#_extracted"), call.type, call, isMutable-> false);
+        let extracted = VariableCreation::createVarFromDecl(decl, canCte-> false);
+
+        let isSet = copy StructFieldAccessValue(cl.loc, BOOL_TYPE, extracted, OptionKeys::SET);
+        let mut test: &Value = copy BlockValue(cl.loc, BOOL_TYPE, copy [decl, isSet], isSet-> true);
+        if (cl.rights.len == 0us) {
+            return (test, MemoryInfo());
+        }
+
+        let content = copy OptionFieldAccessValue(cl.loc, optType.wrapped, extracted, OptionKeys::VALUE);
+        let elements = MatchExtractorValidation::expandContent(cl, content);
+        let memInfo = MemoryInfo(byMove-> !MemoryVerification::needsExplicitMove(call));
+
+        let mut errors: [&ErrorMsg] = [];
+        for i, p in cl.rights {
+            {
+                let (innerTest, _) = MatchValidation::validatePattern(alias context, elements[i], p, memInfo, ref vars);
+                test = copy LogicalBoolOperatorValue(p.loc, BinaryOperators::DAND, test, innerTest);
+            } catch {
+                err: &ErrorMsg => { errors ~= [err]; }
+            }
+        }
+
+        if (errors.len != 0us) {
+            throw copy ErrorMsg::list(errors);
+        }
+
+        return (test, MemoryInfo());
+    }
+
+    /**
+     * Call the function `opMatch` of the module a pattern names on the matched value.
+     *
+     * @params:
+     *    - context: validation context
+     *    - value:   the value being matched
+     *    - cl:      the extractor pattern
+     *
+     * @returns: the call, and the option type it returns
+     *
+     * @throws:
+     *    - ErrorMsg if no `opMatch` of the module accepts the value, or if the one called does
+     *      not return an option, or throws
+     */
+    fn validateCall(dmut context: &ValidationContext,
+                     value:        &Value,
+                     cl:           &MultOperatorExpr)-> (&Value, &OptionType)
+        throws ErrorMsg
+    {
+        let name = copy VarExpr(cl.left.loc.locate(OpOverrideNames::MATCH), isQuoted-> false);
+        let func = ValueValidation::validate(alias context, copy PathExpr(cl.left.loc, cl.left, name));
+        let call = CallValidation::validate(alias context, cl.loc, func, copy [value]);
+
+        let (protoLoc, retLoc, protoMsg, throwers) = if let c: &PrototypeCallValue = call {
+            context:.indexValueRef(MatchExtractorValidation::nameToken(cl.left), c.proto);
+            (c.proto.loc, c.proto.retType.loc, format("%", c.proto, tags-> FormatTags(withParams-> true)), c.proto.throwers)
+        } else {
+            (cl.loc, cl.loc, format("%", call), call.throwers)
+        };
+
+        {
+            if let o: &OptionType = call.type {
+                if (throwers.len != 0us) {
+                    let list = copy [copy ErrorMsg::note(it.loc, format("%", it.type)) for it in throwers];
+                    throw copy ErrorMsg::fatal(protoLoc, format(ValidateErrorMessage::EXTRACTOR_THROWS), notes-> list);
+                }
+
+                return (call, o);
+            }
+
+            throw copy ErrorMsg::fatal(retLoc, format(ValidateErrorMessage::EXTRACTOR_NOT_OPTION, call.type));
+        } catch {
+            err: &ErrorMsg => {
+                throw err.withNote(copy [copy ErrorMsg::note(protoLoc, format(ValidateErrorMessage::CALL_PROTO, protoMsg))]);
+            }
+        }
+    } catch {
+        err: &ErrorMsg => {
+            throw copy ErrorMsg::fatal(cl.left.loc, format(ValidateErrorMessage::EXTRACTOR, value.type, cl.left),
+                                       notes-> copy [err]);
+        }
+    }
+
+    /**
+     * Split the content of the option an extractor returned among its sub-patterns.
+     *
+     * @params:
+     *    - cl:      the extractor pattern, with at least one sub-pattern
+     *    - content: the content of the option
+     *
+     * @returns: the content itself for a single sub-pattern, the fields of the tuple otherwise
+     *
+     * @throws:
+     *    - ErrorMsg if there are several sub-patterns, and the content is not a tuple of as many fields
+     */
+    fn expandContent(cl: &MultOperatorExpr, content: &Value)-> [&Value]
+        throws ErrorMsg
+    {
+        if (cl.rights.len == 1us) {
+            return copy [content];
+        }
+
+        if let ty: &TupleType = content.type && ty.inners.len == cl.rights.len {
+            return copy [TupleFieldValidation::validate(cl.loc, content, ty, i, reduce-> false)
+                         for i in 0us .. ty.inners.len];
+        }
+
+        throw copy ErrorMsg::fatal(cl.loc, format(ValidateErrorMessage::EXTRACTOR_ARITY, cl.left, content.type, cl.rights.len));
+    }
+
+    /**
+     * Verify that a sub-pattern of an extractor binds no reference, at any depth.
+     *
+     * @params:
+     *    - extractor: the name of the extractor
+     *    - pattern:   the sub-pattern
+     *
+     * @throws:
+     *    - ErrorMsg if a variable of the sub-pattern is declared `ref`
+     */
+    fn verifyNoRef(extractor: &Expression, pattern: &Expression)
+        throws ErrorMsg
+    {
+        match pattern {
+            v: &VarDeclExpr => {
+                if (v.isRef) {
+                    throw copy ErrorMsg::fatal(v.refLoc, format(ValidateErrorMessage::EXTRACTOR_REF, extractor));
+                }
+
+                MatchExtractorValidation::verifyNoRef(extractor, v.value);
+            }
+            o: &MatchOptionFilterExpr => {
+                MatchExtractorValidation::verifyNoRef(extractor, o.inner);
+            }
+            m: &MultOperatorExpr => {
+                for r in m.rights match r {
+                    n: &NamedExpr => { MatchExtractorValidation::verifyNoRef(extractor, n.value); }
+                    _ => { MatchExtractorValidation::verifyNoRef(extractor, r); }
+                }
+            }
+            l: &MatchListFilterExpr => {
+                for p in l.params {
+                    MatchExtractorValidation::verifyNoRef(extractor, p);
+                }
+            }
+        }
+    }
+
+    /**
+     * @params:
+     *    - left: the name of an extractor, `E` or `a::E`
+     *
+     * @returns: the token of the module it names, the last of the path
+     */
+    fn nameToken(left: &Expression)-> &Word {
+        match left {
+            p: &PathExpr => { return MatchExtractorValidation::nameToken(p.right); }
+            v: &VarExpr => { return v.loc; }
+        }
+
+        return left.loc;
+    }
+
+}
