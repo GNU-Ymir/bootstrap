@@ -471,6 +471,12 @@ deliberately carry no code, and have no page here.
 | [E4347](E4347.md) | `AWAIT_POLL` | cannot await a value of type <> through its method poll |
 | [E4348](E4348.md) | `AWAIT_POLL_NOT_OPTION` | the method poll of an awaited class must return an option, not a value of type <> |
 | [E4349](E4349.md) | `AWAIT_POLL_THROWS` | the method poll of an awaited class cannot throw, an async never throws |
+| [E4390](E4390.md) | `EXTRACTOR` | cannot match a value of type <> with the extractor <> |
+| [E4391](E4391.md) | `EXTRACTOR_NOT_OPTION` | the function opMatch of an extractor must return an option, not a value of type <> |
+| [E4392](E4392.md) | `EXTRACTOR_THROWS` | the function opMatch of an extractor cannot throw, it returns an empty option for a value it does not match |
+| [E4393](E4393.md) | `EXTRACTOR_ARITY` | the extractor <> produces a value of type <>, it cannot be matched by <> patterns |
+| [E4394](E4394.md) | `EXTRACTOR_REF` | the extractor <> binds copies of the value it produces, its patterns cannot bind references |
+| [E4395](E4395.md) | `CALL_PATTERN_MIXED` | a call pattern names either all of its patterns, matching fields, or none of them, calling an extractor |
 
 ## E5xxx -- lowering (YIL)
 
