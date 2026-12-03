@@ -59,12 +59,16 @@ void* _yrt_i_future_main (void * data) {
 
     _yrt_thread_mutex_lock (&content-> mutex);
     content-> finished = 1;
-    _yrt_delegate_t waker = content-> waker;
+    _yrt_delegate_t * wakers = content-> wakers;
+    uint32_t nbWakers = content-> nbWakers;
+    _yrt_i_gc_store_ptr ((void**) &(content-> wakers), NULL);
+    content-> nbWakers = 0;
+    content-> capWakers = 0;
     _yrt_thread_mutex_unlock (&content-> mutex);
 
     _yrt_thread_sem_post (&content-> wait);
-    if (waker.func != NULL) {
-        ((void (*) (void*)) waker.func) (waker.closure);
+    for (uint32_t i = 0 ; i < nbWakers ; i++) {
+        ((void (*) (void*)) wakers [i].func) (wakers [i].closure);
     }
 
     return NULL;
@@ -83,9 +87,28 @@ uint8_t _yrt_future_await (_yrt_future_t f, _yrt_delegate_t waker) {
     _yrt_thread_mutex_lock (&f.content-> mutex);
     uint8_t finished = f.content-> finished;
     if (!finished) {
-        _yrt_i_gc_store (&(f.content-> waker), &waker, sizeof (_yrt_delegate_t));
+        _yrt_i_future_add_waker (f.content, waker);
     }
     _yrt_thread_mutex_unlock (&f.content-> mutex);
 
     return finished;
+}
+
+void _yrt_i_future_add_waker (_yrt_future_content_t * content, _yrt_delegate_t waker) {
+    for (uint32_t i = 0 ; i < content-> nbWakers ; i++) {
+        if (content-> wakers [i].closure == waker.closure && content-> wakers [i].func == waker.func) return;
+    }
+
+    if (content-> nbWakers == content-> capWakers) {
+        uint32_t cap = content-> capWakers == 0 ? 2 : content-> capWakers * 2;
+        _yrt_delegate_t * wakers = _yrt_i_gc_alloc (cap * sizeof (_yrt_delegate_t));
+        if (content-> nbWakers != 0) {
+            _yrt_i_gc_copy_new (wakers, content-> wakers, content-> nbWakers * sizeof (_yrt_delegate_t));
+        }
+        _yrt_i_gc_store_ptr ((void**) &(content-> wakers), wakers);
+        content-> capWakers = cap;
+    }
+
+    _yrt_i_gc_store (&(content-> wakers [content-> nbWakers]), &waker, sizeof (_yrt_delegate_t));
+    content-> nbWakers += 1;
 }

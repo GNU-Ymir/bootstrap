@@ -12,7 +12,9 @@ typedef struct _yrt_future_content_t {
     uint8_t finished;
     uint32_t valueSize;
     void * value;
-    _yrt_delegate_t waker;
+    _yrt_delegate_t * wakers;
+    uint32_t nbWakers;
+    uint32_t capWakers;
 } _yrt_future_content_t;
 
 
@@ -43,10 +45,10 @@ void* _yrt_wait_future (_yrt_future_t f);
 uint8_t _yrt_check_finished_future (_yrt_future_t f);
 
 /**
- * Register the waker of an await on a future, called once the future is finished
+ * Register the waker of an await on a future, added to the set of wakers called once the future is finished
  * @params:
  *   - f: the awaited future
- *   - waker: the waker to call, replacing the one registered by a previous await
+ *   - waker: the waker to call, registered once however many times it is passed (same closure and func)
  * @returns: 1 if the future is already finished (the waker is not registered), 0 otherwise
  */
 uint8_t _yrt_future_await (_yrt_future_t f, _yrt_delegate_t waker);
@@ -63,5 +65,10 @@ uint8_t _yrt_future_await (_yrt_future_t f, _yrt_delegate_t waker);
  * The main fonction spawned in a thread computing the value of the future
  */
 void* _yrt_i_future_main (void * f);
+
+/**
+ * Add 'waker' to the wakers of 'content', unless an equal one is already there; its mutex is held
+ */
+void _yrt_i_future_add_waker (_yrt_future_content_t * content, _yrt_delegate_t waker);
 
 #endif // FUTURE_H_
