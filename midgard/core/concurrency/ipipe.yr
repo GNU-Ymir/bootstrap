@@ -4,6 +4,10 @@ use etc::c::{files, socket};
 use etc::runtime::errno;
 use core::exception::io;
 use std::concurrency;
+use std::option;
+
+// the size of the chunks readAll reads
+def CHUNK_SIZE = 65536us;
 
 /**
  * A reading pipe
@@ -86,77 +90,54 @@ pub class IPipe {
     /*!
      * ====================================================================================================
      * ====================================================================================================
-     * =====================================          ARRAYS          =====================================
+     * ====================================          BLOCKING          ====================================
      * ====================================================================================================
      * ====================================================================================================
      */
 
     /**
-     * Read a slice from the pipe
+     * Read a slice from the pipe, blocking the thread until it is complete, the pipe being in non-blocking mode or not
      * @params:
      *    - len: the len of the slice to read
+     * @throws:
+     *    - IOError: if the pipe is closed, reaches its end of file before `len` elements, or fails
      * */
-    pub fn if (std::traits::isScalar!{C}) read {T of [C], C} (mut self, len: usize)-> [C]
+    pub fn if (std::traits::isScalar!{C}) readBlocking {T of [C], C} (mut self, len: usize)-> [C]
         throws IOError
     {
         if (!self.isOpen()) throw copy IOError();
 
         let dmut res = core::types::array::allocArray!{C} (len);
-        let bufSize = 1024us;
-        let dmut chr = [cast!{C} ('\u{0}') ; bufSize];
-        let mut lenToRecv = len;
-        let mut currIndex = 0us;
-
-        while (lenToRecv > 0) {
-            let currentRecv = if (lenToRecv > bufSize) { bufSize } else { lenToRecv };
-            let valread = socket::read(self._pipe, cast!{dmut *void} (alias chr.ptr), currentRecv * C::size);
-            if (valread < 0 && errno() == ErrnoValue::EINTR) { continue; }
-            if (valread <= 0) {
-                self._error = true;
-                throw copy IOError();
-            }
-
-            for i in 0 .. valread {
-                res[currIndex] = chr[i];
-                currIndex += 1us;
-            }
-
-            lenToRecv -= cast!usize(valread);
-        }
+        let dmut pv = cast!{dmut *void} (alias res.ptr);
+        self:.inner_ReadRaw(alias cast!{dmut *u8} (alias pv), len * C::size);
 
         res
     }
 
-    /*!
-     * ====================================================================================================
-     * ====================================================================================================
-     * =====================================          SCALAR          =====================================
-     * ====================================================================================================
-     * ====================================================================================================
-     */
-
     /**
-     * Read data from the pipe
-     * @returns: the char read
+     * Read a scalar from the pipe, blocking the thread until it is complete
+     * @returns: the scalar read
      * @throws:
-     *    - IOError, if the read fails
+     *    - IOError: if the pipe is closed, reaches its end of file, or fails
      * */
-    pub fn if (std::traits::isScalar!{C}) read {C} (mut self)-> C
+    pub fn if (std::traits::isScalar!{C}) readBlocking {C} (mut self)-> C
         throws IOError
     {
         let mut res: C = C::init;
         let dmut pv = cast!{dmut *void} (&res);
         let dmut pu = cast!{dmut *u8} (alias pv);
 
-        self:.readRaw(alias pu, C::size);
+        self:.readRawBlocking(alias pu, C::size);
 
         res
     }
 
     /**
-     * Read raw value from the pipe
+     * Read `len` bytes from the pipe into `buffer`, blocking the thread until they are all read
+     * @throws:
+     *    - IOError: if the pipe is closed, reaches its end of file before `len` bytes, or fails
      * */
-    pub fn readRaw(mut self, dmut buffer: *u8, len: usize)
+    pub fn readRawBlocking(mut self, dmut buffer: *u8, len: usize)
         throws IOError
     {
         if (!self.isOpen()) throw copy IOError();
@@ -164,26 +145,174 @@ pub class IPipe {
     }
 
     /**
-     * Inner read raw
+     * Inner read raw, waiting with poll whenever the pipe is empty
      * @warning: does not check wether the pipe is open or not
      * */
     prv fn inner_ReadRaw(mut self, dmut buffer: *u8, len: usize)
         throws IOError
     {
-        let dmut curr = alias buffer;
-        let mut lenToRecv = len;
-
-        while (lenToRecv > 0) {
-            let valread = socket::read(self._pipe, cast!{*void} (curr), cast!usize(lenToRecv));
-            if (valread < 0 && errno() == ErrnoValue::EINTR) { continue; }
-            if (valread <= 0) {
+        let mut done = 0us;
+        while (done < len) {
+            let n = self.readSome(alias (buffer + done), len - done);
+            if (n == -1) {
+                self.waitReadable();
+            } else if (n <= 0) {
                 self._error = true;
                 throw copy IOError();
+            } else {
+                done += cast!usize(n);
             }
-
-            curr = alias(curr + cast!usize(valread));
-            lenToRecv = lenToRecv - cast!usize(valread);
         }
+    }
+
+    /**
+     * Block until the pipe has something to read, an end of file, an error or a hang-up
+     * */
+    prv fn waitReadable(self) {
+        let fds = pollfd_t(self._pipe, PollEvent::POLLIN);
+        while (socket::poll(&fds, 1us, u32::max) < 0 && errno() == ErrnoValue::EINTR) {}
+    }
+
+    /**
+     * Read at most `len` bytes into `buffer`, again when a signal interrupts it
+     * @returns: the number of bytes read, 0 at the end of file, -1 if the pipe is empty in non-blocking mode, -2 on
+     *    an error
+     * */
+    prv fn readSome(self, dmut buffer: *u8, len: usize)-> i32 {
+        loop {
+            let n = socket::read(self._pipe, cast!{*void} (buffer), len);
+            if (n >= 0) break n;
+
+            let err = errno();
+            if (err == ErrnoValue::EAGAIN) break -1;
+            if (err != ErrnoValue::EINTR) break -2;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          ASYNC          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read a slice from the pipe, awaiting the reactor whenever it is empty. The pipe is put in non-blocking mode.
+     * @params:
+     *    - len: the len of the slice to read
+     * @returns: the slice, or an IOError if the pipe is closed, reaches its end of file before `len` elements, or fails
+     * @example:
+     * ```
+     * use std::io;
+     * use core::concurrency;
+     *
+     * async greet (dmut p: &IOPipe)-> [c8]? {
+     *     await p.opipe:.write ("hello");
+     *     await p.ipipe:.read![c8] (5us)
+     * }
+     *
+     * let dmut p = copy IOPipe::new ();
+     * println (greet (alias p).run ()); // Ok(hello)
+     * p:.dispose ();
+     * ```
+     * */
+    pub async if (std::traits::isScalar!{C}) read {T of [C], C} (mut self, len: usize)-> [C]? {
+        let dmut res = core::types::array::allocArray!{C} (len);
+        let dmut pv = cast!{dmut *void} (alias res.ptr);
+        let ok = await self:.fill(alias cast!{dmut *u8} (alias pv), len * C::size);
+        if (!ok) return failure!{[C]} (copy IOError());
+
+        res?
+    }
+
+    /**
+     * Read a scalar from the pipe, awaiting the reactor whenever it is empty. The pipe is put in non-blocking mode.
+     * @returns: the scalar, or an IOError if the pipe is closed, reaches its end of file, or fails
+     * */
+    pub async if (std::traits::isScalar!{C}) read {C} (mut self)-> C? {
+        let r = await self:.read![C] (1us);
+        match r {
+            Ok (v) => return v[0]?;
+            Err (e: &Exception) => return failure!{C} (e);
+        }
+
+        failure!{C} (copy IOError())
+    }
+
+    /**
+     * Read `len` bytes from the pipe into `buffer`, awaiting the reactor whenever it is empty. The pipe is put in
+     * non-blocking mode.
+     * @returns: an IOError if the pipe is closed, reaches its end of file before `len` bytes, or fails
+     * */
+    pub async readRaw(mut self, dmut buffer: *u8, len: usize)-> void? {
+        let ok = await self:.fill(alias buffer, len);
+        if (ok) return {}?;
+
+        { throw copy IOError(); }?
+    }
+
+    /**
+     * Read everything up to the end of file, awaiting the reactor whenever the pipe is empty. The pipe is put in
+     * non-blocking mode.
+     * @returns: the bytes read, or an IOError if the pipe is closed or fails
+     * @example:
+     * ```
+     * use std::io;
+     * use std::concurrency;
+     *
+     * let dmut proc = copy SubProcess ("echo"s8, copy ["hello"s8]);
+     * proc:.start ()?;
+     * println (proc.stdout:.readAll ().run ()); // Ok([68, 65, 6c, 6c, 6f, a]), the bytes of "hello\n"
+     * println (proc:.wait ().run ()); // Ok(0)
+     * ```
+     * */
+    pub async readAll(mut self)-> [u8]? {
+        if (!self.isOpen()) return failure!{[u8]} (copy IOError());
+        self:.setNonBlocking();
+
+        let dmut chunk = core::types::array::allocArray!{u8} (CHUNK_SIZE);
+        let mut res: [u8] = [];
+        loop {
+            let n = self.readSome(alias chunk.ptr, CHUNK_SIZE);
+            if (n == 0) break;
+            if (n == -1) {
+                await readable(self._pipe);
+                if (!self.isOpen()) return failure!{[u8]} (copy IOError());
+            } else if (n < 0) {
+                self._error = true;
+                return failure!{[u8]} (copy IOError());
+            } else {
+                res ~= chunk[0us .. cast!usize(n)];
+            }
+        }
+
+        res?
+    }
+
+    /**
+     * Read `len` bytes into `buffer`, awaiting the reactor whenever the pipe is empty
+     * @returns: false if the pipe is closed, reaches its end of file before `len` bytes, or fails
+     * */
+    prv async fill(mut self, dmut buffer: *u8, len: usize)-> bool {
+        if (!self.isOpen()) return false;
+        self:.setNonBlocking();
+
+        let mut done = 0us;
+        while (done < len) {
+            let n = self.readSome(alias (buffer + done), len - done);
+            if (n == -1) {
+                await readable(self._pipe);
+                if (!self.isOpen()) return false;
+            } else if (n <= 0) {
+                self._error = true;
+                return false;
+            } else {
+                done += cast!usize(n);
+            }
+        }
+
+        true
     }
 
     /**
