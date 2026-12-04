@@ -26,7 +26,7 @@ check lives:
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 334 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 335 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -138,7 +138,7 @@ deliberately carry no code, and have no page here.
 | [E3044](E3044.md) | `NOT_SUPPORTED_IN` | <> is not supported in version ymir <> |
 | [E3045](E3045.md) | `UNEXPECTED_IN_TAG` | a declaration of a tag is a global, an apply or a self overload, not <> |
 | [E3046](E3046.md) | `EXTERNAL_IMPL_IN_TEMPLATE` | a trait cannot be implemented for a type inside a template |
-| [E3047](E3047.md) | `BLANKET_IMPL` | the type of an impl cannot be its template parameter <>, blanket impls are not supported |
+| [E3047](E3047.md) | `BLANKET_IMPL` | a blanket impl cannot be written for the variadic template parameter <> |
 
 ## E4xxx -- validation
 
@@ -488,6 +488,7 @@ deliberately carry no code, and have no page here.
 | [E4400](E4400.md) | `TYPE_NOT_IMPL` | <> does not implement trait <> |
 | [E4401](E4401.md) | `EXTERNAL_IMPL_INCOMPLETE` | the impl of trait <> for <> gives no body to some methods of the trait |
 | [E4402](E4402.md) | `EXTERNAL_IMPL_NOT_IN_SCOPE` | the method <> of trait <>, implemented for <>, is callable by method syntax only where the module of the trait is in scope |
+| [E4403](E4403.md) | `BLANKET_IMPL_ORPHAN` | a blanket impl of trait <> belongs in the module of the trait |
 
 ## E5xxx -- lowering (YIL)
 
