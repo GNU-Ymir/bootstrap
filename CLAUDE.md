@@ -259,7 +259,13 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   `collection`, `concurrency`, `config`, `conv`, `env`, `format`, `fs`, `io`, `log`, `math`, `net`, `pack`,
   `rand`, `stream`, `syntax`, `time`, `traits`, `unit`, `uuid`. `std::log` is the logging
   facility: library code reports through a named `Logger` rather than `println`, so the
-  application picks the level and sinks. `std::collection` adds no slice or map type: its `slice`
+  application picks the level and sinks. `std::concurrency::reactor` is the leaf side of async IO:
+  one epoll thread per process calls the waker of an async once its fd is ready (`register`, one-shot,
+  and the leaves `Readable`/`Writable`); an fd is deregistered before it is closed, which the `dispose`
+  of the pipes and sockets does. gyc does not pack a `@packed` record (`::size` says 12, the layout is
+  16, YMI-334), so `etc::c::poll::epoll_data_t` holds no 8-aligned member, keeping glibc's packed
+  `epoll_event` at 12 bytes: its 64 bits are `words`, two `u32`.
+  `std::collection` adds no slice or map type: its `slice`
   and `map` modules are functions over the builtin ones (a set is `[K => ()]`), next to `Ring`,
   `PriorityQueue` and the AVL-backed `OrderedMap`/`OrderedSet`. Shortening a slice
   (`_yrt_truncate_slice`) gives the room back to its block, so it takes `[mut T]` only. `std::pack` packs values into bytes and rebuilds them
