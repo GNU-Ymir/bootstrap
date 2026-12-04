@@ -262,7 +262,9 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   application picks the level and sinks. `std::concurrency::reactor` is the leaf side of async IO:
   one epoll thread per process calls the waker of an async once its fd is ready (`register`, one-shot,
   and the leaves `Readable`/`Writable`); an fd is deregistered before it is closed, which the `dispose`
-  of the pipes and sockets does. gyc does not pack a `@packed` record (`::size` says 12, the layout is
+  of the pipes and sockets does. The pipes (`IPipe`/`OPipe`) and `SubProcess` read, write and wait as asyncs
+  over it (`wait` awaits a pidfd, `_yrt_pidfd_open`); their blocking forms carry a `Blocking` suffix and wait with
+  `poll` on `EAGAIN`, so they block on a non-blocking pipe too. gyc does not pack a `@packed` record (`::size` says 12, the layout is
   16, YMI-334), so `etc::c::poll::epoll_data_t` holds no 8-aligned member, keeping glibc's packed
   `epoll_event` at 12 bytes: its 64 bits are `words`, two `u32`.
   `std::collection` adds no slice or map type: its `slice`

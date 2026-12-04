@@ -13,6 +13,7 @@
 
 #ifdef __linux__
 #include <sys/sysinfo.h>
+#include <sys/syscall.h>
 #endif
 #include <rt/utils/gc.h>
 #include <rt/memory/capture.h>
@@ -314,6 +315,15 @@ uint32_t _yrt_fork () {
     }
 
     return (uint32_t) pid;
+}
+
+int32_t _yrt_pidfd_open (uint32_t pid) {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    return (int32_t) syscall (SYS_pidfd_open, (pid_t) pid, 0);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 

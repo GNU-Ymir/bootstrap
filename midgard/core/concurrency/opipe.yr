@@ -94,83 +94,182 @@ pub class OPipe {
     /*!
      * ====================================================================================================
      * ====================================================================================================
-     * =====================================          ARRAYS          =====================================
+     * ====================================          BLOCKING          ====================================
      * ====================================================================================================
      * ====================================================================================================
      */
 
     /**
-     * Write a slice on the pipe
+     * Write a slice on the pipe, blocking the thread until it is complete, the pipe being in non-blocking mode or not
      * @params:
      *    - sl: the slice to write
+     * @throws:
+     *    - IOError: if the pipe is closed or fails
      * */
-    pub fn if (std::traits::isScalar!{C}) write {T of [C], C} (mut self, sl: T)
+    pub fn if (std::traits::isScalar!{C}) writeBlocking {T of [C], C} (mut self, sl: T)
         throws IOError
     {
         if (!self.isOpen()) throw copy IOError();
 
-        {
-            let pv = cast!{*void} (sl.ptr);
-            let pu = cast!{*u8} (pv);
-            self:.inner_WriteRaw(pu, sl.len * C::size);
-        }
+        let pv = cast!{*void} (sl.ptr);
+        self:.inner_WriteRaw(cast!{*u8} (pv), sl.len * C::size);
     }
 
-    /*!
-     * ====================================================================================================
-     * ====================================================================================================
-     * =====================================          SCALAR          =====================================
-     * ====================================================================================================
-     * ====================================================================================================
-     */
-
     /**
-     * Write a char on the pipe
+     * Write a scalar on the pipe, blocking the thread until it is complete
      * @throws:
-     *    - IOError, if the write fails
+     *    - IOError: if the pipe is closed or fails
      * */
-    pub fn if (std::traits::isScalar!{C}) write {C} (mut self, c: C)
+    pub fn if (std::traits::isScalar!{C}) writeBlocking {C} (mut self, c: C)
         throws IOError
     {
         if (!self.isOpen()) throw copy IOError();
         let pv = cast!{*void} (&c);
-        let pu = cast!{*u8} (pv);
 
-        self:.inner_WriteRaw(pu, C::size);
+        self:.inner_WriteRaw(cast!{*u8} (pv), C::size);
     }
 
     /**
-     * Write raw value on the pipe
+     * Write `len` bytes of `buffer` on the pipe, blocking the thread until they are all written
+     * @throws:
+     *    - IOError: if the pipe is closed or fails
      * */
-    pub fn writeRaw(mut self, buffer: *u8, len: usize)
+    pub fn writeRawBlocking(mut self, buffer: *u8, len: usize)
         throws IOError
     {
         if (!self.isOpen()) throw copy IOError();
         self:.inner_WriteRaw(buffer, len)
     }
 
-
     /**
-     * Write raw value on the pipe
+     * Inner write raw, waiting with poll whenever the pipe is full
      * @warning: does not check wether the pipe is open or not
      * */
     prv fn inner_WriteRaw(mut self, buffer: *u8, len: usize)
         throws IOError
     {
-        let mut curr = buffer;
-        let mut lenToSend = len;
-
-        while (lenToSend > 0) {
-            let valsent = socket::write(self._pipe, cast!{*void} (curr), cast!usize(lenToSend));
-            if (valsent < 0 && errno() == ErrnoValue::EINTR) { continue; }
-            if (valsent <= 0) {
+        let mut done = 0us;
+        while (done < len) {
+            let n = self.writeSome(buffer + done, len - done);
+            if (n == -1) {
+                self.waitWritable();
+            } else if (n <= 0) {
                 self._error = true;
-                throw copy core::exception::io::IOError();
+                throw copy IOError();
+            } else {
+                done += cast!usize(n);
             }
-
-            curr = (curr + cast!usize(valsent));
-            lenToSend = lenToSend - cast!usize(valsent);
         }
+    }
+
+    /**
+     * Block until the pipe can be written to, or has an error or a hang-up
+     * */
+    prv fn waitWritable(self) {
+        let fds = pollfd_t(self._pipe, PollEvent::POLLOUT);
+        while (socket::poll(&fds, 1us, u32::max) < 0 && errno() == ErrnoValue::EINTR) {}
+    }
+
+    /**
+     * Write at most `len` bytes of `buffer`, again when a signal interrupts it
+     * @returns: the number of bytes written, -1 if the pipe is full in non-blocking mode, -2 on an error
+     * */
+    prv fn writeSome(self, buffer: *u8, len: usize)-> i32 {
+        loop {
+            let n = socket::write(self._pipe, cast!{*void} (buffer), len);
+            if (n >= 0) break n;
+
+            let err = errno();
+            if (err == ErrnoValue::EAGAIN) break -1;
+            if (err != ErrnoValue::EINTR) break -2;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          ASYNC          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write a slice on the pipe, awaiting the reactor whenever it is full. The pipe is put in non-blocking mode.
+     * @params:
+     *    - sl: the slice to write
+     * @returns: an IOError if the pipe is closed or fails
+     * @example:
+     * ```
+     * use std::io;
+     * use std::concurrency;
+     *
+     * async feed (dmut proc: &SubProcess, data: [c8])-> void? {
+     *     let r = await proc.stdin:.write (data);
+     *     proc.stdin:.dispose (); // the end of file of cat
+     *     r
+     * }
+     *
+     * let dmut proc = copy SubProcess ("cat"s8, []);
+     * proc:.start ()?;
+     * feed (alias proc, "hello").run ()?;
+     * println (proc.stdout:.readAll ().run ()); // Ok([68, 65, 6c, 6c, 6f]), the bytes of "hello"
+     * proc:.wait ().run ()?;
+     * ```
+     * */
+    pub async if (std::traits::isScalar!{C}) write {T of [C], C} (mut self, sl: T)-> void? {
+        let ok = await self:.drain(cast!{*u8} (cast!{*void} (sl.ptr)), sl.len * C::size);
+        if (ok) return {}?;
+
+        { throw copy IOError(); }?
+    }
+
+    /**
+     * Write a scalar on the pipe, awaiting the reactor whenever it is full. The pipe is put in non-blocking mode.
+     * @returns: an IOError if the pipe is closed or fails
+     * */
+    pub async if (std::traits::isScalar!{C}) write {C} (mut self, c: C)-> void? {
+        let sl = copy [c];
+        let ok = await self:.drain(cast!{*u8} (cast!{*void} (sl.ptr)), C::size);
+        if (ok) return {}?;
+
+        { throw copy IOError(); }?
+    }
+
+    /**
+     * Write `len` bytes of `buffer` on the pipe, awaiting the reactor whenever it is full. The pipe is put in
+     * non-blocking mode.
+     * @returns: an IOError if the pipe is closed or fails
+     * */
+    pub async writeRaw(mut self, buffer: *u8, len: usize)-> void? {
+        let ok = await self:.drain(buffer, len);
+        if (ok) return {}?;
+
+        { throw copy IOError(); }?
+    }
+
+    /**
+     * Write `len` bytes of `buffer`, awaiting the reactor whenever the pipe is full
+     * @returns: false if the pipe is closed or fails
+     * */
+    prv async drain(mut self, buffer: *u8, len: usize)-> bool {
+        if (!self.isOpen()) return false;
+        self:.setNonBlocking();
+
+        let mut done = 0us;
+        while (done < len) {
+            let n = self.writeSome(buffer + done, len - done);
+            if (n == -1) {
+                await writable(self._pipe);
+                if (!self.isOpen()) return false;
+            } else if (n <= 0) {
+                self._error = true;
+                return false;
+            } else {
+                done += cast!usize(n);
+            }
+        }
+
+        true
     }
 
     /**

@@ -1,29 +1,31 @@
 /**
  * This module implements the `SubProcess` class, that is used to spawn sub processes.
+ * Waiting for a subprocess and reading or writing its pipes are asyncs, driven by the reactor; their blocking forms
+ * carry a `Blocking` suffix. A subprocess filling its stdout pipe stops until it is read, so read it before, or
+ * while, waiting for it.
  * @Authors: Emile Cadorel
  * @License: GPLv3
  * <hr>
  * @example:
  * ```
+ * use std::io;
  * use std::concurrency;
  * use std::fs;
  *
- * // Spawn a sub process that run the ls command in the directory /path/to/print
- * let dmut proc = copy SubProcess("ls"s8, copy ["-la"s8], cwd-> Path("/path/to/print"));
- *
- * // Start the subprocess
- * proc:.start()?; // might throw FsError
- *
- * // Wait the end of the proc
- * proc:.wait();
- *
- * // Retreive the stdout of the subprocess
- * let mut result: [c8] = [];
- * while let Ok(c) = proc.stdout:.read!c8()? {
- *     result ~= [c];
+ * async run (dmut proc: &SubProcess)-> [u8]? {
+ *     let out = await proc.stdout:.readAll (); // up to the end of file, when the subprocess closes it
+ *     let code = await proc:.wait ();
+ *     println ("exit code ", code);
+ *     out
  * }
  *
- * println(result);
+ * // Spawn a sub process that run the ls command in the directory /path/to/print
+ * let dmut proc = copy SubProcess ("ls"s8, copy ["-la"s8], cwd-> Path ("/path/to/print"));
+ *
+ * // Start the subprocess
+ * proc:.start ()?; // might throw FsError
+ *
+ * println (run (alias proc).run ());
  * ```
  */
 
@@ -31,11 +33,17 @@ in process;
 
 use core::concurrency;
 
-use etc::c::process;
+use core::exception::io;
+
+use etc::c::{process, socket};
 use etc::runtime::{gc, threads};
 
-use std::concurrency::utils;
+use std::concurrency::{reactor, utils};
 use std::fs;
+use std::option;
+
+// the option of waitpid returning at once if the process is still running
+def WNOHANG = 1;
 
 @final
 pub class SubProcess {
@@ -129,11 +137,11 @@ pub class SubProcess {
      */
 
     /**
-     * Wait for the subprocess to be finished
+     * Wait for the subprocess to be finished, blocking the thread. Its stdin is closed first.
      * @returns: the exit code of the subprocess, `128 + n` if the signal `n` killed it (the way a
      *    shell reports it), -1 if it could not be waited for
      * */
-    pub fn wait(mut self)-> i32 {
+    pub fn waitBlocking(mut self)-> i32 {
         if let Ok(dmut stdin) = alias self._stdin {
             stdin:.dispose();
         }
@@ -143,10 +151,47 @@ pub class SubProcess {
     }
 
     /**
+     * Wait for the subprocess to be finished, awaiting the reactor on a pidfd of the subprocess. Its stdin is closed
+     * first.
+     * @returns: the exit code of the subprocess (see `waitBlocking`), or an IOError if it cannot be watched (Linux
+     *    before 5.3)
+     * @example:
+     * ```
+     * use std::io;
+     * use std::concurrency;
+     *
+     * let dmut proc = copy SubProcess ("sh"s8, copy ["-c"s8, "exit 3"s8]);
+     * proc:.start (redirect-> false)?;
+     * println (proc:.wait ().run ()); // Ok(3)
+     * ```
+     * */
+    pub async wait(mut self)-> i32? {
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin:.dispose();
+        }
+
+        if (self:.reap(WNOHANG)) return self._code?;
+
+        let fd = _yrt_pidfd_open(self._pid);
+        if (fd < 0) {
+            if (self:.reap(WNOHANG)) return self._code?;
+            return failure!{i32} (copy IOError());
+        }
+
+        while (!self:.reap(WNOHANG)) {
+            await readable(fd);
+        }
+
+        deregister(fd);
+        socket::close(fd);
+        self._code?
+    }
+
+    /**
      * @returns: true if the subprocess is finished, its exit code being kept for wait
      * */
     pub fn isFinished(mut self)-> bool {
-        self:.reap(1) // WNOHANG
+        self:.reap(WNOHANG)
     }
 
     /**
@@ -276,25 +321,32 @@ pub class SubProcess {
     }
 
     /**
-     * Configure the pipes redirection of the child process
+     * Configure the pipes redirection of the child process, closing the pipes without the reactor, whose lock a thread
+     * of the parent may have held at the fork
      * */
     prv fn configurePipeRedirections(mut self) {
         if let Ok(dmut stderr) = alias self._stderr {
-            stderr.opipe:.setNonBlocking();
             stderr.opipe:.setAsStderr();
-            stderr:.dispose();
+            closeInChild(alias stderr);
         }
 
         if let Ok(dmut stdout) = alias self._stdout {
-            stdout.opipe:.setNonBlocking();
             stdout.opipe:.setAsStdout();
-            stdout:.dispose();
+            closeInChild(alias stdout);
         }
 
         if let Ok(dmut stdin) = alias self._stdin {
             stdin.ipipe:.setAsStdin();
-            stdin:.dispose();
+            closeInChild(alias stdin);
         }
     }
 
+}
+
+/**
+ * Close both ends of `p` in the child process
+ * */
+fn closeInChild(dmut p: &IOPipe) {
+    socket::close(p.ipipe.getHandle());
+    socket::close(p.opipe.getHandle());
 }
