@@ -45,6 +45,7 @@ typedef struct test_frame_t {
   _yrt_thread_t thread;
   uint8_t hasFuture;
   _yrt_future_t future;
+  void * shared;
 } test_frame_t;
 
 static _yrt_delegate_t test_handle (resume_t resume) {
@@ -176,9 +177,9 @@ uint32_t _yrt_test_future_await_wakes () {
   return 0;
 }
 
-// Awaits a future twice before it finishes, only the second waker is called
+// Awaits a future twice before it finishes, with two different wakers, both called once it finishes
 // @returns: 0 on success, the number of the first failing check otherwise
-uint32_t _yrt_test_future_await_replaces () {
+uint32_t _yrt_test_future_await_all () {
   counting_waker_t first, second;
   _yrt_future_t f;
   for (uint32_t attempt = 0 ;; attempt++) {
@@ -189,8 +190,104 @@ uint32_t _yrt_test_future_await_replaces () {
   }
 
   _yrt_i_thread_join (f.id, NULL);
-  if (atomic_load (&first.calls) != 0) return 3;
-  if (atomic_load (&second.calls) != 1) return 4;
+  if (atomic_load (&first.calls) != 1) return 2;
+  if (atomic_load (&second.calls) != 1) return 3;
+
+  return 0;
+}
+
+// Awaits a future three times before it finishes, with the same waker, called once it finishes
+// @returns: 0 on success, the number of the first failing check otherwise
+uint32_t _yrt_test_future_await_unique () {
+  counting_waker_t w;
+  _yrt_delegate_t waker;
+  _yrt_future_t f;
+  for (uint32_t attempt = 0 ;; attempt++) {
+    if (attempt == AWAIT_ATTEMPTS) return 1;
+    f = spawn_sleeping (20000);
+    waker = counting_waker (&w);
+    if (_yrt_future_await (f, waker) == 0 && _yrt_future_await (f, waker) == 0 && _yrt_future_await (f, waker) == 0) break;
+    _yrt_i_thread_join (f.id, NULL);
+  }
+
+  _yrt_i_thread_join (f.id, NULL);
+  if (atomic_load (&w.calls) != 1) return 2;
+
+  return 0;
+}
+
+// The future awaited by two asyncs, finishing only once both of them registered their waker
+typedef struct shared_future_t {
+  _yrt_future_t future;
+  atomic_uint registered;
+} shared_future_t;
+
+static void gated_value (void * closure, void * ret) {
+  shared_future_t * shared = closure;
+  for (uint32_t i = 0 ; i < 5000 && atomic_load (&shared-> registered) < 2 ; i++) {
+    usleep (1000);
+  }
+
+  *((int32_t*) ret) = 7;
+}
+
+// Pending until the shared future finished, then completed with its value
+static uint8_t shared_resume (void * frame, void * out, _yrt_delegate_t waker) {
+  test_frame_t * f = frame;
+  shared_future_t * shared = f-> shared;
+  f-> resumes += 1;
+  if (!_yrt_future_await (shared-> future, waker)) {
+    if (f-> resumes == 1) atomic_fetch_add (&shared-> registered, 1);
+    return 1;
+  }
+
+  *((int32_t*) out) = *((int32_t*) _yrt_wait_future (shared-> future));
+  return 0;
+}
+
+typedef struct async_driver_t {
+  _yrt_delegate_t handle;
+  int32_t out;
+  sem_t done;
+} async_driver_t;
+
+static void * drive_async (void * data) {
+  async_driver_t * d = data;
+  _yrt_async_run (d-> handle, &d-> out);
+  sem_post (&d-> done);
+
+  return NULL;
+}
+
+// Runs two asyncs awaiting the same future from two threads, both registering before it finishes
+// @returns: 0 on success, the number of the first failing check otherwise
+uint32_t _yrt_test_future_await_shared () {
+  shared_future_t * shared = _yrt_i_gc_alloc (sizeof (shared_future_t));
+  atomic_init (&shared-> registered, 0);
+  _yrt_lazy_closure_t closure = { shared, &gated_value };
+  _yrt_future_t future = _yrt_spawn_future (closure, sizeof (int32_t));
+  _yrt_i_gc_store (&shared-> future, &future, sizeof (future));
+
+  async_driver_t * drivers [2];
+  _yrt_thread_t threads [2];
+  for (uint32_t i = 0 ; i < 2 ; i++) {
+    _yrt_delegate_t handle = test_handle (&shared_resume);
+    _yrt_i_gc_store_ptr (&((test_frame_t*) handle.closure)-> shared, shared);
+
+    drivers [i] = _yrt_i_gc_alloc (sizeof (async_driver_t));
+    sem_init (&drivers [i]-> done, 0, 0);
+    _yrt_i_gc_store (&drivers [i]-> handle, &handle, sizeof (handle));
+    _yrt_i_thread_create (&threads [i], NULL, &drive_async, drivers [i]);
+  }
+
+  _yrt_i_thread_join (future.id, NULL);
+  for (uint32_t i = 0 ; i < 2 ; i++) {
+    if (!_yrt_thread_sem_wait_timeout (&drivers [i]-> done, 5, 0)) return 1 + i;
+    _yrt_i_thread_join (threads [i], NULL);
+    if (drivers [i]-> out != 7) return 3 + i;
+  }
+
+  if (atomic_load (&shared-> registered) != 2) return 5;
 
   return 0;
 }
