@@ -262,7 +262,9 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   application picks the level and sinks. `std::concurrency::reactor` is the leaf side of async IO:
   one epoll thread per process calls the waker of an async once its fd is ready (`register`, one-shot,
   and the leaves `Readable`/`Writable`); an fd is deregistered before it is closed, which the `dispose`
-  of the pipes and sockets does. The pipes (`IPipe`/`OPipe`) and `SubProcess` read, write and wait as asyncs
+  of the pipes and sockets does. A pipe holds its fd in a `Descriptor`, which its leaves register under its
+  lock and `take` empties under the same lock before deregistering, so that an async woken by a `dispose` on
+  another thread cannot register the fd again before it is closed (MID-196). The pipes (`IPipe`/`OPipe`) and `SubProcess` read, write and wait as asyncs
   over it (`wait` awaits a pidfd, `_yrt_pidfd_open`); their blocking forms carry a `Blocking` suffix and wait with
   `poll` on `EAGAIN`, so they block on a non-blocking pipe too. `TcpStream` sends and receives the same way
   (`MSG_DONTWAIT` on a socket left blocking, the timeouts applying to the blocking forms only), and `TcpListener`
