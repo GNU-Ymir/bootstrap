@@ -271,6 +271,9 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   down before its deregistration, so that an async registering it in between is woken at once. gyc does not pack a `@packed` record (`::size` says 12, the layout is
   16, YMI-334), so `etc::c::poll::epoll_data_t` holds no 8-aligned member, keeping glibc's packed
   `epoll_event` at 12 bytes: its 64 bits are `words`, two `u32`.
+  `std::fs::File` owns a `FileHandle`, the class async code holds: its async reads and writes run their
+  `Blocking` form on a thread of their own (epoll refuses regular files), and `close` marks it closed at once,
+  the stream being closed by the last operation in flight.
   `std::collection` adds no slice or map type: its `slice`
   and `map` modules are functions over the builtin ones (a set is `[K => ()]`), next to `Ring`,
   `PriorityQueue` and the AVL-backed `OrderedMap`/`OrderedSet`. Shortening a slice

@@ -1,0 +1,719 @@
+/**
+ * This module defines the class FileHandle, the stream of an open file, that a `File` owns and that async code
+ * holds. Each read and write comes in two forms: a blocking one, with a `Blocking` suffix, and an async one, that
+ * runs the blocking form on a thread of its own and completes with an option holding the `FsError`, since an async
+ * never throws. A regular file is never waited for by the reactor (epoll refuses it), hence the thread.
+ *
+ * Closing a handle marks it closed at once, so that every later operation fails with `FILE_CLOSED`, but the stream
+ * itself is closed by the last operation in flight, so that a thread still reading never sees it closed.
+ * A handle is closed by `close`, by the `File` owning it leaving its scope, or by its destructor, as a finalizer.
+ *
+ * Two async forms on the same handle run on two threads and interleave at the granularity of a stdio call, so an
+ * async form is to be awaited before the next one starts.
+ *
+ * @Authors: Emile Cadorel
+ * @License: GPLv3
+ *
+ * <hr>
+ *
+ * @example:
+ * Read a file from an async:
+ * ```
+ * use std::{fs, io, option};
+ *
+ * async load (path: Path)-> [c8]? {
+ *     let dmut h = {
+ *         copy FileHandle::open (path)
+ *     } catch {
+ *         err: &FsError => return failure!{[c8]} (err);
+ *     };
+ *
+ *     let content = await h:.readAll ();
+ *     h:.close ();
+ *     content
+ * }
+ *
+ * writeFile (Path ("foo.txt"), "Hello World!");
+ * println (load (Path ("foo.txt")).run ()); // Ok(Hello World!)
+ * ```
+ *
+ * <br>
+ * Give the handle of a File to an async:
+ * ```
+ * use std::{fs, io};
+ *
+ * {
+ *     let dmut file = File::create (Path ("foo.txt"), write-> true);
+ *     let dmut h = file:.handle ();
+ *     println (h:.write ("Hello").run ()); // Ok(())
+ *
+ *     file:.seek (0u64);
+ *     println (h:.readAll ().run ()); // Ok(Hello)
+ * } catch {
+ *     err: &FsError => println (err);
+ * }
+ * ```
+ */
+
+in file_handle;
+
+use etc;
+use etc::c::files;
+use etc::runtime::errno;
+
+use std::conv;
+use std::option;
+use std::fs::{fs_error, fs_error_code, path, sys, utils};
+
+/**
+ * The stream of an open file, closed once by `close` and the end of the operations in flight.
+ */
+@final
+pub class FileHandle {
+
+    // the FILE* of the stream, null once it is closed
+    let dmut _handle: *(void) = null;
+
+    let _filename: Path;
+
+    let _read: bool;
+
+    let _write: bool;
+
+    let _append: bool;
+
+    // set by close, no operation starts afterwards
+    let mut _closed: bool = false;
+
+    // the operations started and not finished, the last one closing the stream once it is closed
+    let mut _inflight: u32 = 0u32;
+
+    /**
+     * Create a file in the filesystem, and open it.
+     * @params:
+     *    - path: the path of the file to create
+     *    - read: if true open the file in read mode (can be composed with write or append)
+     *    - write: if true open the file in write mode (can be composed with read)
+     *    - append: if true open the file in append mode (can be composed with read)
+     * @throws:
+     *     - FsError, if the file failed to be created or opened.
+     * @info: if the file already existed, it is erased.
+     */
+    pub self create (path: Path, read: bool = true, write: bool = false, append: bool = false)
+        with _filename = path,
+             _read = read,
+             _write = write && !append,
+             _append = append
+        throws FsError
+    {
+        sys::createFile (path);
+        self:.open ();
+    }
+
+    /**
+     * Open an existing file of the filesystem.
+     * @params:
+     *    - path: the path of the file to open
+     *    - read: if true open the file in read mode (can be composed with write or append)
+     *    - write: if true open the file in write mode (can be composed with read)
+     *    - append: if true open the file in append mode (can be composed with read)
+     * @throws:
+     *    - FsError, if the file does not exist, or the current user does not have the proper permissions
+     * @info: if append and write are both set, append is prioritized
+     */
+    pub self open (path: Path, read: bool = true, write: bool = false, append: bool = false)
+        with _filename = path,
+             _read = read,
+             _write = write && !append,
+             _append = append
+        throws FsError
+    {
+        if sys::isDir (path) {
+            throw copy FsError (FsErrorCode::NOT_A_FILE, self._filename.toStr ());
+        }
+
+        self:.open ();
+    }
+
+    prv fn open (mut self)
+        throws FsError
+    {
+        let mode = self.createMode ();
+        self._handle = c::files::fopen (self._filename.toStr ().toStringZ (), mode.ptr);
+
+        if self._handle == null {
+            throw copy FsError (utils::to!(FsErrorCode) (errno ()), self._filename.toStr ());
+        }
+    }
+
+    prv fn createMode (self)-> [c8] {
+        if self._write return "r+";
+        if self._read && self._append return "a+";
+        if self._append return "a";
+
+        return "r";
+    }
+
+    /**
+     * @returns: the path of the file
+     */
+    pub fn path (self)-> Path {
+        self._filename
+    }
+
+    /**
+     * @returns: false once the handle is closed, even if the stream is still open for an operation in flight
+     */
+    pub fn isOpen (self)-> bool {
+        atomic self {
+            return !self._closed;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          IN FLIGHT          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Start an operation, the stream staying open until the matching `leave`
+     * @throws:
+     *    - FsError: if the handle is closed, or not readable (resp. writable) when `read` (resp. `write`) is set
+     */
+    prv fn enter (mut self, read: bool = false, write: bool = false)
+        throws FsError
+    {
+        let mut closed = false;
+        atomic self {
+            closed = self._closed;
+            if !closed {
+                self._inflight += 1u32;
+            }
+        }
+
+        if closed {
+            throw copy FsError (FsErrorCode::FILE_CLOSED, self._filename.toStr ());
+        }
+
+        if (read && !self._read) || (write && !self._write && !self._append) {
+            self:.leave ();
+            let code = if read { FsErrorCode::NOT_READABLE } else { FsErrorCode::NOT_WRITABLE };
+            throw copy FsError (code, self._filename.toStr ());
+        }
+    }
+
+    /**
+     * Finish an operation, closing the stream if the handle is closed and it was the last one in flight
+     */
+    prv fn leave (mut self) {
+        atomic self {
+            self._inflight -= 1u32;
+            if self._closed && self._inflight == 0u32 {
+                self:.closeStream ();
+            }
+        }
+    }
+
+    prv fn closeStream (mut self) {
+        if self._handle != null {
+            c::files::fclose (alias self._handle);
+            self._handle = null;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          LOCKING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Lock the file on the system to avoid concurrent access on it
+     * @throws:
+     *    - FsError: if the handle is closed
+     */
+    pub fn lock (mut self)
+        throws FsError
+    {
+        self:.lockf (FileFlags::F_LOCK);
+    }
+
+    /**
+     * Unlock the file on the system
+     * @throws:
+     *    - FsError: if the handle is closed
+     */
+    pub fn unlock (mut self)
+        throws FsError
+    {
+        self:.lockf (FileFlags::F_ULOCK);
+    }
+
+    prv fn lockf (mut self, flag: u32)
+        throws FsError
+    {
+        self:.enter ();
+        let fd = {
+            fileno (self._handle)
+        } exit {
+            self:.leave ();
+        };
+
+        if fd == 0 {
+            throw copy FsError (FsErrorCode::FILE_CLOSED, self._filename.toStr ());
+        }
+
+        lockf (fd, flag, 0);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          CURSOR          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Move the position of the cursor of the file
+     * @info: the cursor position is relative to the beginning of the file in number of bytes.
+     * @throws:
+     *   - FsError: if the handle is closed
+     */
+    pub fn seek (mut self, cursor: u64)
+        throws FsError
+    {
+        self:.enter ();
+        {
+            c::files::fseeko (self._handle, cast!i64 (cursor), c::files::SeekWhence::SEEK_SET);
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /**
+     * Tell the position of the cursor in the file relative to the beginning of the file in number of bytes.
+     * @throws:
+     *   - FsError: if the handle is closed
+     */
+    pub fn tell (self)-> u64
+        throws FsError
+    {
+        let mut res: u64? = none;
+        atomic self {
+            if !self._closed {
+                res = (cast!u64 (c::files::ftello (self._handle)))?;
+            }
+        }
+
+        match res {
+            Ok (r) => return r;
+            _ => throw copy FsError (FsErrorCode::FILE_CLOSED, self._filename.toStr ());
+        }
+    }
+
+    /**
+     * @returns: the len of the file (from the beginning to the end, whatever the cursor) in number of bytes.
+     * @throws:
+     *   - FsError: if the handle is closed
+     */
+    pub fn len (self)-> u64
+        throws FsError
+    {
+        let mut res: u64? = none;
+        atomic self {
+            if !self._closed {
+                let cursor = c::files::ftello (self._handle);
+                c::files::fseeko (self._handle, 0i64, c::files::SeekWhence::SEEK_END);
+                res = (cast!u64 (c::files::ftello (self._handle)))?;
+                c::files::fseeko (self._handle, cursor, c::files::SeekWhence::SEEK_SET);
+            }
+        }
+
+        match res {
+            Ok (r) => return r;
+            _ => throw copy FsError (FsErrorCode::FILE_CLOSED, self._filename.toStr ());
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ================================          BLOCKING READ/WRITE          =============================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read all the content of the file from the current cursor position, blocking the calling thread.
+     * @throws:
+     *   - FsError: if the handle is closed, or not readable.
+     */
+    pub fn readAllBlocking (mut self)-> dmut [c8]
+        throws FsError
+    {
+        self:.enter (read-> true);
+        {
+            return alias self:.readAllIn!{c8} ();
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /**
+     * Read the content of the file until the delimiter text is found or EOF, blocking the calling thread.
+     * @params:
+     *    - delim: the delimiter to find in the file content to stop the reading, kept at the end of the result.
+     * @throws:
+     *   - FsError: if the handle is closed, or not readable
+     */
+    pub fn readUntilBlocking (mut self, delim: [c8])-> dmut [c8]
+        throws FsError
+    {
+        self:.enter (read-> true);
+        {
+            return alias self:.readUntilIn!{c8} (delim);
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /**
+     * Read all the content of the file from the current cursor position in byte mode, blocking the calling thread.
+     * @throws:
+     *   - FsError: if the handle is closed, or not readable
+     */
+    pub fn readBytesAllBlocking (mut self)-> dmut [u8]
+        throws FsError
+    {
+        self:.enter (read-> true);
+        {
+            return alias self:.readAllIn!{u8} ();
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /**
+     * Read the content of the file until the delimiter bytes are found or EOF, blocking the calling thread.
+     * @params:
+     *    - delim: the delimiter to find in the file content to stop the reading, kept at the end of the result.
+     * @throws:
+     *   - FsError: if the handle is closed, or not readable
+     */
+    pub fn readBytesUntilBlocking (mut self, delim: [u8])-> dmut [u8]
+        throws FsError
+    {
+        self:.enter (read-> true);
+        {
+            return alias self:.readUntilIn!{u8} (delim);
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /**
+     * Read a pre allocated slice of data in the file, blocking the calling thread.
+     * @params:
+     *    - result: the slice to fill
+     * @returns: the slice that was successfuly read (slice of `result`)
+     * @throws:
+     *   - FsError: if the handle is closed, or not readable
+     */
+    pub fn if std::traits::isScalar!{U} readRawBlocking {T of [U], U} (mut self, dmut result: T)-> dmut T
+        throws FsError
+    {
+        self:.enter (read-> true);
+        {
+            return alias self:.readRawIn (alias result);
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /**
+     * Write text in the file, blocking the calling thread.
+     * @params:
+     *    - text: the text to write in the file.
+     * @throws:
+     *   - FsError: if the handle is closed, or not writable
+     */
+    pub fn writeBlocking (mut self, text: [c8])
+        throws FsError
+    {
+        self:.writeRawBlocking (text);
+    }
+
+    /**
+     * Write bytes in the file, blocking the calling thread.
+     * @params:
+     *    - text: the bytes to write in the file
+     * @throws:
+     *   - FsError: if the handle is closed, or not writable
+     */
+    pub fn writeBytesBlocking (mut self, text: [u8])
+        throws FsError
+    {
+        self:.writeRawBlocking (text);
+    }
+
+    /**
+     * Write elements of an arbitrary scalar type in the file, blocking the calling thread.
+     * @params:
+     *    - text: the content to write in the file
+     * @throws:
+     *   - FsError: if the handle is closed, or not writable
+     */
+    pub fn if std::traits::isScalar!{U} writeRawBlocking {T of [U], U} (mut self, text: T)
+        throws FsError
+    {
+        self:.enter (write-> true);
+        {
+            self:.writeRawIn (text);
+        } exit {
+            self:.leave ();
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          ASYNC READ/WRITE          ==============================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read all the content of the file from the current cursor position, on a thread of its own.
+     * @returns: the content, or an FsError if the handle is closed, or not readable
+     * @example:
+     * ```
+     * use std::{fs, io};
+     *
+     * async size (dmut h: &FileHandle)-> usize {
+     *     let content = await h:.readAll ();
+     *     match content {
+     *         Ok (c) => c.len
+     *         _ => 0us
+     *     }
+     * }
+     *
+     * writeFile (Path ("foo.txt"), "Hello World!");
+     * let dmut h = copy FileHandle::open (Path ("foo.txt"));
+     * println (size (alias h).run ()); // 12
+     * h:.close ();
+     * ```
+     */
+    pub async readAll (mut self)-> [c8]? {
+        if let Err (e) = (self:.enter (read-> true))? return failure!{[c8]} (e);
+        let f = spawn {
+            let res = (self:.readAllIn!{c8} ())?;
+            self:.leave ();
+            res
+        };
+
+        await f
+    }
+
+    /**
+     * Read the content of the file until the delimiter text is found or EOF, on a thread of its own.
+     * @params:
+     *    - delim: the delimiter to find in the file content to stop the reading, kept at the end of the result.
+     * @returns: the content read, or an FsError if the handle is closed, or not readable
+     */
+    pub async readUntil (mut self, delim: [c8])-> [c8]? {
+        if let Err (e) = (self:.enter (read-> true))? return failure!{[c8]} (e);
+        let f = spawn {
+            let res = (self:.readUntilIn!{c8} (delim))?;
+            self:.leave ();
+            res
+        };
+
+        await f
+    }
+
+    /**
+     * Read all the content of the file from the current cursor position in byte mode, on a thread of its own.
+     * @returns: the content, or an FsError if the handle is closed, or not readable
+     */
+    pub async readBytesAll (mut self)-> [u8]? {
+        if let Err (e) = (self:.enter (read-> true))? return failure!{[u8]} (e);
+        let f = spawn {
+            let res = (self:.readAllIn!{u8} ())?;
+            self:.leave ();
+            res
+        };
+
+        await f
+    }
+
+    /**
+     * Read the content of the file until the delimiter bytes are found or EOF, on a thread of its own.
+     * @params:
+     *    - delim: the delimiter to find in the file content to stop the reading, kept at the end of the result.
+     * @returns: the content read, or an FsError if the handle is closed, or not readable
+     */
+    pub async readBytesUntil (mut self, delim: [u8])-> [u8]? {
+        if let Err (e) = (self:.enter (read-> true))? return failure!{[u8]} (e);
+        let f = spawn {
+            let res = (self:.readUntilIn!{u8} (delim))?;
+            self:.leave ();
+            res
+        };
+
+        await f
+    }
+
+    /**
+     * Read a pre allocated slice of data in the file, on a thread of its own.
+     * @params:
+     *    - result: the slice to fill
+     * @returns: the slice that was successfuly read (slice of `result`), or an FsError if the handle is closed, or
+     *    not readable
+     */
+    pub async if std::traits::isScalar!{U} readRaw {T of [U], U} (mut self, dmut result: T)-> T? {
+        if let Err (e) = (self:.enter (read-> true))? return failure!{T} (e);
+        let f = spawn {
+            let res = (self:.readRawIn (alias result))?;
+            self:.leave ();
+            res
+        };
+
+        await f
+    }
+
+    /**
+     * Write text in the file, on a thread of its own.
+     * @params:
+     *    - text: the text to write in the file.
+     * @returns: an FsError if the handle is closed, or not writable
+     */
+    pub async write (mut self, text: [c8])-> void? {
+        await self:.writeRaw (text)
+    }
+
+    /**
+     * Write bytes in the file, on a thread of its own.
+     * @params:
+     *    - text: the bytes to write in the file
+     * @returns: an FsError if the handle is closed, or not writable
+     */
+    pub async writeBytes (mut self, text: [u8])-> void? {
+        await self:.writeRaw (text)
+    }
+
+    /**
+     * Write elements of an arbitrary scalar type in the file, on a thread of its own.
+     * @params:
+     *    - text: the content to write in the file
+     * @returns: an FsError if the handle is closed, or not writable
+     */
+    pub async if std::traits::isScalar!{U} writeRaw {T of [U], U} (mut self, text: T)-> void? {
+        let entered = (self:.enter (write-> true))?;
+        if let Err (_) = entered return entered;
+
+        let f = spawn {
+            self:.writeRawIn (text);
+            self:.leave ();
+        };
+
+        await f;
+        {}?
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CLOSE          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Close the handle, every later operation failing with `FILE_CLOSED`. The stream is closed at once if no
+     * operation is in flight, by the last one to finish otherwise.
+     * @info: closing a closed handle does nothing
+     */
+    pub fn close (mut self) {
+        atomic self {
+            self._closed = true;
+            if self._inflight == 0u32 {
+                self:.closeStream ();
+            }
+        }
+    }
+
+    __dtor (mut self) {
+        self:.close ();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          IMPLEMENTATION          ===============================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    prv fn readAllIn {C} (mut self)-> dmut [C] {
+        if !c::files::feof (self._handle) {
+            let cursor = c::files::ftello (self._handle);
+            c::files::fseeko (self._handle, 0i64, c::files::SeekWhence::SEEK_END);
+            let len = c::files::ftello (self._handle) - cursor;
+            c::files::fseeko (self._handle, cursor, c::files::SeekWhence::SEEK_SET);
+
+            if len != 0i64 {
+                let dmut res = core::types::array::allocArray!{C} (cast!usize (len));
+                c::files::fread (alias cast!{dmut *void} (res.ptr), cast!usize (C::size), cast!usize (len), alias self._handle);
+
+                return alias res;
+            }
+        }
+
+        []
+    }
+
+    prv fn readUntilIn {C} (mut self, delim: [C])-> dmut [C] {
+        let dmut res: [C] = [];
+        let mut current = 0u64;
+
+        while !c::files::feof (self._handle) && current < delim.len {
+            let u: u32 = c::files::fgetc (alias self._handle);
+            if u >= u8::max break; // feof is not set before a read fails, so u can be EOF
+
+            let c = cast!C (cast!u8 (u));
+            res ~= [c];
+            if delim [current] == c { current += 1u64; }
+            else { current = 0u64; }
+        }
+
+        return alias res;
+    }
+
+    prv fn readRawIn {T of [U], U} (mut self, dmut result: T)-> dmut T {
+        if !c::files::feof (self._handle) {
+            let cursor = c::files::ftello (self._handle);
+            c::files::fseeko (self._handle, 0i64, c::files::SeekWhence::SEEK_END);
+            let len = c::files::ftello (self._handle) - cursor;
+            c::files::fseeko (self._handle, cursor, c::files::SeekWhence::SEEK_SET);
+
+            let canRead = cast!usize (len) / cast!usize (U::size);
+            let toRead = if canRead >= result.len { result.len } else { canRead };
+            if toRead == 0 return [];
+
+            c::files::fread (alias cast!{dmut *void} (result.ptr), cast!usize (U::size), cast!usize (toRead), alias self._handle);
+            return alias result [0 .. toRead];
+        }
+
+        []
+    }
+
+    prv fn writeRawIn {T of [U], U} (mut self, text: T) {
+        c::files::fwrite (cast!{*void} (text.ptr), cast!usize (U::size), text.len, alias self._handle);
+    }
+}
