@@ -7,7 +7,7 @@
  *   - the rules of who may declare an impl: the module of the trait or the one of
  *     the type, never for a class,
  *   - the coherence of the impls: a type implements a trait through one impl, the
- *     most specific of those matching it,
+ *     most specific of those matching it, a blanket impl being the least specific,
  *   - the methods of an impl, those of the trait it does not override included,
  *     validated for the type, and their frames,
  *   - the lookup of the impls of a type, the generic ones being specialized for it,
@@ -142,7 +142,8 @@ pub mod ExternalImplValidation {
 
     /**
      * Validate a generic impl, as a member of the module declaring it: its trait and
-     * the type it is written for are named by their heads, `Trait` in `Trait!{T}`.
+     * the type it is written for are named by their heads, `Trait` in `Trait!{T}`. A
+     * blanket impl, written for one of its template parameters, names no type.
      *
      * @params:
      *   - context: validation context
@@ -150,6 +151,7 @@ pub mod ExternalImplValidation {
      *
      * @throws:
      *   - ErrorMsg if the module may not declare the impl, or if it is written for classes
+     *   - BLANKET_IMPL_ORPHAN if a blanket impl is not declared in the module of its trait
      */
     pub fn validateGeneric(dmut context: &ValidationContext, dmut sym: &TemplateSymbol)
         throws ErrorMsg
@@ -160,8 +162,9 @@ pub mod ExternalImplValidation {
             context:.pushReferent(alias sym);
             context:.enterForeign(isFnBody-> false);
             {
+                let blanket = ExternalImplValidation::isBlanket(sym);
                 let trSym = ExternalImplValidation::headSymbol(alias context, im.who);
-                let typeSym = ExternalImplValidation::headSymbol(alias context, forType);
+                let typeSym: (&Symbol)? = if blanket { none } else { ExternalImplValidation::headSymbol(alias context, forType) };
 
                 if let Ok(t: &Symbol) = typeSym {
                     if let c: &ClassSymbol = t && !c.isStruct {
@@ -183,6 +186,15 @@ pub mod ExternalImplValidation {
 
                 if let Ok(t) = typeSym && ExternalImplValidation::moduleOf(t).path == implModule.path {
                     owned = true;
+                }
+
+                if !owned && blanket {
+                    let notes = if let Ok(t) = trSym {
+                        copy [copy ErrorMsg::note(t.loc, format(ValidateErrorMessage::DECLARED_HERE))]
+                    } else { [] };
+
+                    throw copy ErrorMsg::fatal(im.who.loc, format(ValidateErrorMessage::BLANKET_IMPL_ORPHAN, im.who),
+                                               notes-> notes);
                 }
 
                 if !owned {
@@ -677,10 +689,13 @@ pub mod ExternalImplValidation {
     /**
      * @returns: the impls matching a type, declared in the module of their trait or in
      * the module of the type, in declaration order, the most specific ones of each
-     * trait only, cf. `isMoreSpecific`
+     * trait only, cf. `isMoreSpecific`; none for a class, and no generic one for a
+     * trait a record implements in its body
      */
     fn findAll(dmut context: &ValidationContext, type: &Type)-> [ImplMatch] {
         let target = type.clone(0u32);
+        if let c: &ClassPtrType = target && !c.isStruct return [];
+
         let mut result: [ImplMatch] = [];
         for s in context.declarator.externalImpls {
             match s {
@@ -695,7 +710,7 @@ pub mod ExternalImplValidation {
                 }
                 tm: &TemplateSymbol => {
                     if let Ok(m) = ExternalImplValidation::matchGeneric(alias context, tm, target) {
-                        if ExternalImplValidation::isOwner(tm, m.traitRef, target) {
+                        if ExternalImplValidation::isOwner(tm, m.traitRef, target) && !ExternalImplValidation::implementsInBody(target, m.traitRef) {
                             result ~= [m];
                         }
                     }
@@ -719,12 +734,18 @@ pub mod ExternalImplValidation {
 
     /**
      * @returns: true iff 'left' is more specific than 'right', as the overloads of a
-     * function: an impl that is not generic wins over a generic one, and among generic
-     * ones the highest score of the template specialization wins
+     * function: an impl that is not generic wins over a generic one, which wins over a
+     * blanket one, and among generic ones the highest score of the template
+     * specialization wins; no blanket impl is more specific than another
      */
     fn isMoreSpecific(left: ImplMatch, right: ImplMatch)-> bool {
         match (left.mapper, right.mapper) {
-            (Ok(l: _), Ok(r: _)) => { return l.score > r.score; }
+            (Ok(l: _), Ok(r: _)) => {
+                let lb = ExternalImplValidation::isBlanket(left.sym);
+                let rb = ExternalImplValidation::isBlanket(right.sym);
+                if lb || rb return !lb && rb;
+                return l.score > r.score;
+            }
             (Err(), Ok(_)) => { return true; }
         }
 
@@ -732,12 +753,24 @@ pub mod ExternalImplValidation {
     }
 
     /**
-     * Match the type a generic impl is written for against a type.
+     * Match the type a generic impl is written for against a type. A match depending on
+     * itself, through the constraints of the impl, does not match.
      *
      * @returns: the impl, with the template mapper specializing it for the type and the
      * trait it then implements, none if the type does not match
      */
     fn matchGeneric(dmut context: &ValidationContext, tm: &TemplateSymbol, type: &Type)-> (ImplMatch)? {
+        if !context:.enterImplMatch(tm, type) return none;
+        let result = ExternalImplValidation::matchPattern(alias context, tm, type);
+        context:.exitImplMatch();
+
+        result
+    }
+
+    /**
+     * Match the type a generic impl is written for against a type, cf. `matchGeneric`.
+     */
+    fn matchPattern(dmut context: &ValidationContext, tm: &TemplateSymbol, type: &Type)-> (ImplMatch)? {
         if let im: &ImplDecl = tm.decl.decl {
             let forType = ExternalImplValidation::forTypeOf(im);
             let dmut mSym = alias context:.getSymbolFromRef(tm);
@@ -762,6 +795,40 @@ pub mod ExternalImplValidation {
         }
 
         none
+    }
+
+    /**
+     * @returns: true iff 'type' is a record implementing 'tr' in its body
+     */
+    fn implementsInBody(type: &Type, tr: &TraitRefType)-> bool {
+        let mut found = false;
+        if let c: &ClassPtrType = type && c.isStruct {
+            {
+                for t in c.inner.allImplementedTraits if t == tr {
+                    found = true;
+                }
+            } catch { _ => {} }
+        }
+
+        found
+    }
+
+    /**
+     * @returns: true iff 'sym' is a blanket impl, written for one of its template
+     * parameters: `impl {T impl A} B for T`
+     */
+    fn isBlanket(sym: &Symbol)-> bool {
+        if let tm: &TemplateSymbol = sym {
+            if let im: &ImplDecl = tm.decl.decl {
+                if let Ok(v: &VarExpr) = im.forType {
+                    for p in tm.decl.params if p.loc.str == v.loc.str {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
     }
 
     /**
