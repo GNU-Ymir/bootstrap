@@ -415,13 +415,112 @@ pub fn deregister (fd: i32) {
 }
 
 /**
+ * A file descriptor that asyncs await through the reactor while another thread may close it.
+ * Its leaves register it under its lock, and `take` removes it under the same lock before deregistering it, so that
+ * an async awaiting it is woken whichever comes first, and never registers it once it is taken, nor the descriptor
+ * reusing its number.
+ * @example:
+ * ```
+ * use std::concurrency;
+ * use etc::c::{files, socket};
+ *
+ * let dmut fds: [i32 ; 2] = [0, 0];
+ * files::pipe (fds.ptr);
+ * let dmut fd = copy Descriptor (fds [0]);
+ *
+ * let dmut pool = copy TaskPool (nbThreads-> 1u32);
+ * let dmut h = pool:.submit (fd.readable ()); // parked: nothing is written to the pipe
+ * socket::close (fd:.take ()); // wakes it, or it finds the descriptor taken
+ * h:.wait ();
+ *
+ * socket::close (fds [1]);
+ * pool:.dispose ();
+ * ```
+ */
+@final
+pub class Descriptor {
+
+    let mut _fd: i32 = -1;
+
+    /**
+     * @params:
+     *    - fd: the file descriptor, -1 for none
+     */
+    pub self (fd: i32)
+        with _fd = fd
+    {}
+
+    /**
+     * @returns: the file descriptor, -1 once it is taken
+     */
+    @field
+    pub fn fd (self)-> i32 {
+        atomic self {
+            return self._fd;
+        }
+    }
+
+    /**
+     * Remove the file descriptor and deregister it, waking the asyncs awaiting it, for the caller to close it
+     * @returns: the file descriptor, -1 if it was already taken
+     */
+    pub fn take (mut self)-> i32 {
+        let mut fd = -1;
+        atomic self {
+            fd = self._fd;
+            self._fd = -1;
+        }
+
+        if fd >= 0 {
+            deregister (fd);
+        }
+
+        fd
+    }
+
+    /**
+     * Register `waker` for `interest` in the reactor, under the lock `take` takes, unless the descriptor is taken.
+     * See `register`.
+     * @returns: false if it is taken, `waker` not being registered
+     */
+    pub fn watch (self, interest: Interest, waker: dg ()-> void)-> bool {
+        atomic self {
+            if self._fd < 0 return false;
+            register (self._fd, interest, waker);
+        }
+
+        true
+    }
+
+    /**
+     * Completes once the descriptor has something to read, an end of file, an error or a hang-up, or once it is taken
+     */
+    pub async readable (self) {
+        let dmut r = copy Readable (self);
+        await alias r;
+    }
+
+    /**
+     * Completes once the descriptor can be written to, or has an error or a hang-up, or once it is taken
+     */
+    pub async writable (self) {
+        let dmut w = copy Writable (self);
+        await alias w;
+    }
+
+}
+
+/**
  * A leaf pending until its file descriptor is ready, or was deregistered.
  * Its first poll registers it, and it is ready from the time it is woken on: to wait again, create another.
  * A leaf over a non-blocking descriptor rather tries its operation first, and only awaits one when it would block.
+ * A leaf over a `Descriptor` is ready at once if it is taken.
  */
 pub class Readiness {
 
-    let _fd: i32;
+    let _fd: i32 = -1;
+
+    let _desc: (&Descriptor)? = none;
 
     let _interest: Interest;
 
@@ -435,6 +534,10 @@ pub class Readiness {
         with _fd = fd, _interest = interest
     {}
 
+    prot self (fd: &Descriptor, interest: Interest)
+        with _desc = fd?, _interest = interest
+    {}
+
     /**
      * @returns: a value once the descriptor was ready, none otherwise, `waker` being called once it is
      */
@@ -446,7 +549,14 @@ pub class Readiness {
             self._armed = true;
         }
 
-        register (self._fd, self._interest, &self:.fire);
+        if let Ok (d) = self._desc {
+            if !d.watch (self._interest, &self:.fire) {
+                self:.fire ();
+            }
+        } else {
+            register (self._fd, self._interest, &self:.fire);
+        }
+
         none
     }
 
@@ -477,6 +587,12 @@ pub class Readable over Readiness {
      */
     pub self (fd: i32) with super (fd, Interest::READ) {}
 
+    /**
+     * @params:
+     *    - fd: the descriptor to wait on, ready at once if it is taken
+     */
+    pub self (fd: &Descriptor) with super (fd, Interest::READ) {}
+
 }
 
 /**
@@ -491,6 +607,12 @@ pub class Writable over Readiness {
      *    - fd: the descriptor to wait on, deregistered before it is closed
      */
     pub self (fd: i32) with super (fd, Interest::WRITE) {}
+
+    /**
+     * @params:
+     *    - fd: the descriptor to wait on, ready at once if it is taken
+     */
+    pub self (fd: &Descriptor) with super (fd, Interest::WRITE) {}
 
 }
 
