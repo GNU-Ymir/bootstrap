@@ -264,7 +264,11 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   and the leaves `Readable`/`Writable`); an fd is deregistered before it is closed, which the `dispose`
   of the pipes and sockets does. The pipes (`IPipe`/`OPipe`) and `SubProcess` read, write and wait as asyncs
   over it (`wait` awaits a pidfd, `_yrt_pidfd_open`); their blocking forms carry a `Blocking` suffix and wait with
-  `poll` on `EAGAIN`, so they block on a non-blocking pipe too. gyc does not pack a `@packed` record (`::size` says 12, the layout is
+  `poll` on `EAGAIN`, so they block on a non-blocking pipe too. `TcpStream` sends and receives the same way
+  (`MSG_DONTWAIT` on a socket left blocking, the timeouts applying to the blocking forms only), and `TcpListener`
+  accepts on a non-blocking socket. The reactor keeps one waker per fd and direction, so one async at a time
+  awaits a given socket for reading (a single async `accept` per listener). A socket is marked closed and shut
+  down before its deregistration, so that an async registering it in between is woken at once. gyc does not pack a `@packed` record (`::size` says 12, the layout is
   16, YMI-334), so `etc::c::poll::epoll_data_t` holds no 8-aligned member, keeping glibc's packed
   `epoll_event` at 12 bytes: its 64 bits are `words`, two `u32`.
   `std::collection` adds no slice or map type: its `slice`

@@ -8,11 +8,18 @@
 
 in listener;
 
-use etc::c::socket;
+use etc::c::{files, socket};
 use etc::runtime::errno;
 
+use std::concurrency;
+use std::option;
 use std::net::tcp::tcp_error;
 
+/**
+ * A listener accepting the tcp connections made to the address it binds.
+ * Its listening socket never blocks: `accept` is an async awaiting the reactor while no connection is pending, and
+ * `acceptBlocking` waits with poll, so that several threads can accept on the same listener.
+ * */
 @final
 pub class TcpListener {
 
@@ -41,8 +48,8 @@ pub class TcpListener {
      * {
      *    let dmut server = copy TcpListener(SockAddr(("0.0.0.0"s8).to!{&IpAddr} (), 8080u16));
      *    loop {
-     *       let dmut client = server:.accept();
-     *       client:.sendRaw("Hello !\n"s8);
+     *       let dmut client = server:.acceptBlocking();
+     *       client:.sendRawBlocking("Hello !\n"s8);
      *       client:.dispose();
      *    }
      * }
@@ -65,6 +72,9 @@ pub class TcpListener {
         else {
             throw copy TcpError(TcpErrorCode::ADDR_TYPE, "unknown address type " ~ (addr.ip.__typeinfo__.name));
         }
+
+        // a pending connection can be taken by another thread between a readiness and the accept
+        setNonBlocking(self._sockFd, true);
     }
 
     /*!
@@ -91,6 +101,13 @@ pub class TcpListener {
         self._sockFd
     }
 
+    /**
+     * @returns: true until the listener is disposed
+     * */
+    pub fn isOpen(self)-> bool {
+        self._sockFd > 0
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -100,8 +117,10 @@ pub class TcpListener {
      */
 
     /**
-     * When for a new client connection
-     * @returns: the TcpStream used to communicate with the client
+     * Wait for a new client connection, blocking the thread
+     * @returns: the TcpStream used to communicate with the client, in blocking mode
+     * @throws:
+     *    - TcpError: if the listener is closed (SOCKET_CLOSED), or the accept fails (ACCEPT)
      * @example:
      * ```
      * use std::net::tcp;
@@ -112,7 +131,7 @@ pub class TcpListener {
      *    throws TcpError
      * {
      *    // Communicate with the client
-     *    client:.sendRaw("Hello !!\n"s8);
+     *    client:.sendRawBlocking("Hello !!\n"s8);
      * }
      *
      * fn serve ()
@@ -120,7 +139,7 @@ pub class TcpListener {
      * {
      *    let dmut server = copy TcpListener(SockAddr(("127.0.0.1"s8).to!{&IpAddr} (), 4000u16));
      *    loop {
-     *       let dmut client = server:.accept(); // accept blocks until a client is connected
+     *       let dmut client = server:.acceptBlocking(); // blocks until a client is connected
      *       println("New client connected: ", client);
      *       greets_client(alias client);
      *
@@ -129,68 +148,138 @@ pub class TcpListener {
      * }
      * ```
      * */
-    pub fn accept(mut self)-> dmut &stream::TcpStream
+    pub fn acceptBlocking(mut self)-> dmut &stream::TcpStream
+        throws TcpError
+    {
+        while self.isOpen() {
+            let dmut client = self:.tryAccept();
+            if let Ok(dmut c) = alias client {
+                return alias c;
+            }
+
+            let fds = pollfd_t(self._sockFd, PollEvent::POLLIN);
+            while socket::poll(&fds, 1us, u32::max) < 0 && errno() == ErrnoValue::EINTR {}
+        }
+
+        throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "the listener is closed");
+    }
+
+    /**
+     * Wait for a new client connection, awaiting the reactor while none is pending.
+     * Disposing the listener completes a pending accept with a SOCKET_CLOSED TcpError.
+     * One async accept at a time awaits a listener, the reactor keeping a single waker per descriptor: serve the
+     * clients concurrently from one accepting loop rather than from concurrent accepts.
+     * @returns: the TcpStream used to communicate with the client, in blocking mode, or a TcpError if the listener is
+     *    closed (SOCKET_CLOSED), or the accept fails (ACCEPT)
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * async serve (dmut server: &TcpListener)-> void? {
+     *    loop {
+     *       let dmut client = alias (await server:.accept()); // parked until a client is connected
+     *       if let Ok(dmut c) = alias client {
+     *          await c:.sendRaw("Hello !\n"s8);
+     *          c:.dispose();
+     *       } else {
+     *          break;
+     *       }
+     *    }
+     *
+     *    {}?
+     * }
+     * ```
+     * */
+    pub async accept(mut self)-> dmut (&stream::TcpStream)? {
+        while self.isOpen() {
+            {
+                let dmut client = self:.tryAccept();
+                if client.hasValue {
+                    return alias client;
+                }
+            } catch {
+                err: &TcpError => {
+                    return failure!{&stream::TcpStream} (err);
+                }
+            }
+
+            await readable(self._sockFd);
+        }
+
+        failure!{&stream::TcpStream} (copy TcpError(TcpErrorCode::SOCKET_CLOSED, "the listener is closed"))
+    }
+
+    /**
+     * Accept a pending connection without waiting, again when a signal interrupts it
+     * @returns: the connected client, in blocking mode, none if no connection is pending
+     * */
+    prv fn tryAccept(mut self)-> dmut (&stream::TcpStream)?
         throws TcpError
     {
         if self._isV4 {
-            return self:.acceptV4();
+            return self:.tryAccept!{sockaddr_in} ();
         }
 
-        else {
-            return self:.acceptV6();
-        }
+        self:.tryAccept!{sockaddr_in6} ()
     }
 
     /**
-     * Accept a new connection inside an ipv4 listener
-     * @returns: the connected client
+     * Accept a pending connection whose address is an `A`, without waiting
+     * @returns: the connected client, in blocking mode, none if no connection is pending
      * */
-    prv fn acceptV4(mut self)-> dmut &stream::TcpStream
+    prv fn tryAccept {A} (mut self)-> dmut (&stream::TcpStream)?
         throws TcpError
     {
-        let mut client = sockaddr_in();
-        let mut len = sockaddr_in::size;
+        let mut client = A();
+        let mut len = A::size;
 
-        errno(ErrnoValue::NONE);
-        let mut sock = socket::accept(self._sockFd, alias &client, alias &len);
-        while sock < 0 && errno() == ErrnoValue::EINTR {
+        let mut sock = 0;
+        let mut err = ErrnoValue::EINTR;
+        while sock <= 0 && err == ErrnoValue::EINTR {
+            errno(ErrnoValue::NONE);
             sock = socket::accept(self._sockFd, alias &client, alias &len);
+            err = errno();
         }
 
-        if sock <= 0 {
-            let err = errno();
-            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8], i32} (err) ~ ")";
-
-            throw copy TcpError(TcpErrorCode::ACCEPT, "failed to accept client: (errno = " ~ errStr ~ ")");
+        if sock > 0 {
+            setNonBlocking(sock, false);
+            return (copy stream::TcpStream(sock, self.readClientAddr(client)))?;
         }
 
-        copy stream::TcpStream(sock, self.readClientAddr(client))
+        if err == ErrnoValue::EAGAIN {
+            return none;
+        }
+
+        if !self.isOpen() {
+            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "the listener is closed");
+        }
+
+        let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8], i32} (err) ~ ")";
+        throw copy TcpError(TcpErrorCode::ACCEPT, "failed to accept client: (errno = " ~ errStr ~ ")");
     }
 
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CLOSING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
     /**
-     * Accept a new connection inside an ipv6 listener
-     * @returns: the connected client
+     * Close the listening socket, deregistering it from the reactor first, so that an accept waiting on it, async or
+     * blocking, from any thread, completes with a SOCKET_CLOSED TcpError. The streams it accepted stay open.
      * */
-    prv fn acceptV6(mut self)-> dmut &stream::TcpStream
-        throws TcpError
-    {
-        let mut client = sockaddr_in6();
-        let mut len = sockaddr_in6::size;
+    pub fn dispose(mut self) {
+        let fd = self._sockFd;
+        if fd > 0 {
+            self._sockFd = 0;
 
-        errno(ErrnoValue::NONE);
-        let mut sock = socket::accept(self._sockFd, alias &client, alias &len);
-        while sock < 0 && errno() == ErrnoValue::EINTR {
-            sock = socket::accept(self._sockFd, alias &client, alias &len);
+            // the shutdown wakes the accepts waiting on the socket, an async registering it before the close included
+            socket::shutdown(fd, ShutdownCodes::SHUT_RDWR);
+            deregister(fd);
+            socket::close(fd);
         }
-
-        if sock <= 0 {
-            let err = errno();
-            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8], i32} (err) ~ ")";
-
-            throw copy TcpError(TcpErrorCode::ACCEPT, "failed to accept client: (errno = " ~ errStr ~ ")");
-        }
-
-        copy stream::TcpStream(sock, self.readClientAddr(client))
     }
 
     /*!
@@ -337,4 +426,14 @@ pub class TcpListener {
         }
     }
 
+}
+
+/**
+ * Set or clear the O_NONBLOCK flag of `fd`
+ * */
+fn setNonBlocking(fd: i32, on: bool) {
+    let old = fcntl(fd, FileFlags::F_GETFL, 0u32);
+    if old != u32::max {
+        fcntl(fd, FileFlags::F_SETFL, if on { old | SocketFlag::O_NONBLOCK } else { old & !SocketFlag::O_NONBLOCK });
+    }
 }
