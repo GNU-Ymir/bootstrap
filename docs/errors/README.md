@@ -489,6 +489,7 @@ deliberately carry no code, and have no page here.
 | [E4401](E4401.md) | `EXTERNAL_IMPL_INCOMPLETE` | the impl of trait <> for <> gives no body to some methods of the trait |
 | [E4402](E4402.md) | `EXTERNAL_IMPL_NOT_IN_SCOPE` | the method <> of trait <>, implemented for <>, is callable by method syntax only where the module of the trait is in scope |
 | [E4403](E4403.md) | `BLANKET_IMPL_ORPHAN` | a blanket impl of trait <> belongs in the module of the trait |
+| [E4404](E4404.md) | `UNION_OPERATOR_MEMBER` | operator <> is undefined for the member <> |
 
 ## E5xxx -- lowering (YIL)
 
