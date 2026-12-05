@@ -64,8 +64,9 @@ use ymirc::utils::format;
  *     content, which must be a tuple of `n` fields
  *
  * The function must return an option and cannot throw. The bindings are
- * copies of what it returned, so no sub-pattern binds a reference. An
- * extractor is opaque: it never makes a match complete.
+ * copies of what it returned, so no sub-pattern binds a reference, but they
+ * alias the mutable data it returned. A value matched by alias is passed to
+ * the function by alias. An extractor is opaque: it never makes a match complete.
  */
 pub mod MatchExtractorValidation {
 
@@ -139,12 +140,14 @@ pub mod MatchExtractorValidation {
      *    - context: validation context
      *    - value:   the value being matched
      *    - cl:      the extractor pattern
+     *    - memInfo: memory information of the matched value
      *    - vars:    filled with the variables the sub-patterns declare
      *
      * @returns:
      *   - the test `{ let #_extracted = E::opMatch (value); #_extracted.hasValue } && tests`, the
      *     tests being those of the sub-patterns on the content of `#_extracted`
-     *   - an empty memory information, the sub-patterns borrowing nothing from the matched value
+     *   - the memory information of an alias iff the value was passed to `E::opMatch` by alias,
+     *     the sub-patterns borrowing nothing else from the matched value
      *
      * @throws:
      *    - ErrorMsg if `E::opMatch` cannot be called on the value, does not return an option or
@@ -153,6 +156,7 @@ pub mod MatchExtractorValidation {
     pub fn validate(dmut context: &ValidationContext,
                      value:        &Value,
                      cl:           &MultOperatorExpr,
+                     memInfo:      MemoryInfo,
                      ref mut vars: [&VarDeclValue])-> (&Value, MemoryInfo)
         throws ErrorMsg
     {
@@ -160,7 +164,8 @@ pub mod MatchExtractorValidation {
             MatchExtractorValidation::verifyNoRef(cl.left, p);
         }
 
-        let (call, optType) = MatchExtractorValidation::validateCall(alias context, value, cl);
+        let (call, optType, byAlias) = MatchExtractorValidation::validateCall(alias context, value, cl, memInfo);
+        let retInfo = MemoryInfo(byAlias-> byAlias);
 
         let decl = copy VarDeclValue(cl.left.loc.locate("#_extracted"), call.type, call, isMutable-> false);
         let extracted = VariableCreation::createVarFromDecl(decl, canCte-> false);
@@ -168,17 +173,18 @@ pub mod MatchExtractorValidation {
         let isSet = copy StructFieldAccessValue(cl.loc, BOOL_TYPE, extracted, OptionKeys::SET);
         let mut test: &Value = copy BlockValue(cl.loc, BOOL_TYPE, copy [decl, isSet], isSet-> true);
         if (cl.rights.len == 0us) {
-            return (test, MemoryInfo());
+            return (test, retInfo);
         }
 
         let content = copy OptionFieldAccessValue(cl.loc, optType.wrapped, extracted, OptionKeys::VALUE);
         let elements = MatchExtractorValidation::expandContent(cl, content);
-        let memInfo = MemoryInfo(byMove-> !MemoryVerification::needsExplicitMove(call));
+        let innerInfo = MemoryInfo(byAlias-> optType.wrapped.isMutable,
+                                   byMove-> !MemoryVerification::needsExplicitMove(call));
 
         let mut errors: [&ErrorMsg] = [];
         for i, p in cl.rights {
             {
-                let (innerTest, _) = MatchValidation::validatePattern(alias context, elements[i], p, memInfo, ref vars);
+                let (innerTest, _) = MatchValidation::validatePattern(alias context, elements[i], p, innerInfo, ref vars);
                 test = copy LogicalBoolOperatorValue(p.loc, BinaryOperators::DAND, test, innerTest);
             } catch {
                 err: &ErrorMsg => { errors ~= [err]; }
@@ -189,18 +195,21 @@ pub mod MatchExtractorValidation {
             throw copy ErrorMsg::list(errors);
         }
 
-        return (test, MemoryInfo());
+        return (test, retInfo);
     }
 
     /**
-     * Call the function `opMatch` of the module a pattern names on the matched value.
+     * Call the function `opMatch` of the module a pattern names on the matched value, by alias
+     * if the value is matched by alias.
      *
      * @params:
      *    - context: validation context
      *    - value:   the value being matched
      *    - cl:      the extractor pattern
+     *    - memInfo: memory information of the matched value
      *
-     * @returns: the call, and the option type it returns
+     * @returns: the call, the option type it returns, and whether the function borrows the
+     *           value mutably, using its alias
      *
      * @throws:
      *    - ErrorMsg if no `opMatch` of the module accepts the value, or if the one called does
@@ -208,18 +217,26 @@ pub mod MatchExtractorValidation {
      */
     fn validateCall(dmut context: &ValidationContext,
                      value:        &Value,
-                     cl:           &MultOperatorExpr)-> (&Value, &OptionType)
+                     cl:           &MultOperatorExpr,
+                     memInfo:      MemoryInfo)-> (&Value, &OptionType, bool)
         throws ErrorMsg
     {
+        let canAlias = memInfo.isByAlias && value.type.isMutable && value.type.needsExplicitAlias;
+        let arg = if canAlias {
+            copy AliaserValue(value.loc, value.type, value, isFromExpansion-> true)
+        } else { value };
+
         let name = copy VarExpr(cl.left.loc.locate(OpOverrideNames::MATCH), isQuoted-> false);
         let func = ValueValidation::validate(alias context, copy PathExpr(cl.left.loc, cl.left, name));
-        let call = CallValidation::validate(alias context, cl.loc, func, copy [value]);
+        let call = CallValidation::validate(alias context, cl.loc, func, copy [arg]);
 
-        let (protoLoc, retLoc, protoMsg, throwers) = if let c: &PrototypeCallValue = call {
+        let (protoLoc, retLoc, protoMsg, throwers, byAlias) = if let c: &PrototypeCallValue = call {
             context:.indexValueRef(MatchExtractorValidation::nameToken(cl.left), c.proto);
-            (c.proto.loc, c.proto.retType.loc, format("%", c.proto, tags-> FormatTags(withParams-> true)), c.proto.throwers)
+            let borrows = c.proto.params.len != 0us && c.proto.params[0us].type.isMutable && c.proto.params[0us].type.needsExplicitAlias;
+            (c.proto.loc, c.proto.retType.loc, format("%", c.proto, tags-> FormatTags(withParams-> true)), c.proto.throwers,
+             canAlias && borrows)
         } else {
-            (cl.loc, cl.loc, format("%", call), call.throwers)
+            (cl.loc, cl.loc, format("%", call), call.throwers, canAlias)
         };
 
         {
@@ -229,7 +246,7 @@ pub mod MatchExtractorValidation {
                     throw copy ErrorMsg::fatal(protoLoc, format(ValidateErrorMessage::EXTRACTOR_THROWS), notes-> list);
                 }
 
-                return (call, o);
+                return (call, o, byAlias);
             }
 
             throw copy ErrorMsg::fatal(retLoc, format(ValidateErrorMessage::EXTRACTOR_NOT_OPTION, call.type));
