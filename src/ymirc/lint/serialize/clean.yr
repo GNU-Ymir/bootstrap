@@ -1,0 +1,283 @@
+/*
+ * YILCleaner — rewrites YIL bytecode files without the definitions the
+ * YILImporter would drop.
+ *
+ * Several YIL files can define the same symbol: a weak one (an instance of a
+ * template, a vtable) is written by every module using it, and a stale file
+ * can still hold a definition a newer one replaced. Imported together, the
+ * importer keeps one definition per symbol(`replacesDefinition`). Compiled in
+ * separate processes, they would each keep their own, and the linker would
+ * choose instead.
+ *
+ * The cleaner reads the files once, keeps the definition the importer would
+ * keep, and writes a copy of each file holding only the definitions it kept,
+ * so that each symbol is defined in exactly one file. It reads the headers of
+ * the definitions only, their bodies being length prefixed, and copies the
+ * type, location and string tables of a file as they are.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::serialize::clean
+ * @File: ymirc/lint/serialize/clean.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-07
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in clean;
+
+use ymirc::errors;
+use ymirc::global::state;
+use ymirc::lexing::word;
+use ymirc::lint::serialize::{_, import};
+use ymirc::utils::{format, log};
+
+use std::{fs, io, time};
+
+/**
+ * The tables of a YIL file
+ * @params:
+ *    - content: the bytes of the file, not empty
+ * @returns: its type, location, symbol and string tables
+ * @throws: if the file is not a YIL file of the current target
+ * */
+fn tablesOf(content: [u8])-> ([u8], [u8], [u8], [u8])
+    throws ErrorMsg
+{
+    let mut reader = ByteReader(content);
+    let head = reader:.read!{[c8 ; 3]} ();
+    let sizeByteSize = reader:.read!{u32} ();
+    let sizes = reader:.read!{[u64 ; 4]} ();
+
+    if head != "YIL" {
+        throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::MALFORMED_BYTECODE));
+    }
+
+    if sizes[2] != 0 && sizeByteSize != state::pointerArchSize() {
+        throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::MISMATCH_ARCH_POINTER_SIZE,
+                                                    sizeByteSize,
+                                                    state::pointerArchSize()));
+    }
+
+    let buffer = reader[];
+    let locOff = cast!usize(sizes[0]);
+    let symOff = locOff + cast!usize(sizes[1]);
+    let stringOff = symOff + cast!usize(sizes[2]);
+    let stringEnd = stringOff + cast!usize(sizes[3]);
+    if stringEnd != buffer.len {
+        throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::MALFORMED_BYTECODE));
+    }
+
+    (buffer[0us .. locOff], buffer[locOff .. symOff], buffer[symOff .. stringOff], buffer[stringOff .. stringEnd])
+}
+
+/**
+ * @params:
+ *    - strings: the string table of a YIL file
+ *    - offset: the offset of a string in it
+ * @returns: the string at that offset
+ * */
+fn stringAt(strings: [u8], offset: u64)-> [c8]
+    throws ErrorMsg
+{
+    if offset >= strings.len {
+        throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::MALFORMED_BYTECODE_STRING_TABLE));
+    }
+
+    let mut reader = ByteReader(strings[cast!usize(offset) .. $]);
+    let len = reader:.read!{u64} ();
+    reader:.read!{[c8]} (cast!usize(len))
+}
+
+/**
+ * Reads YIL files, and writes them again without the definitions the importer
+ * would drop.
+ */
+@final
+pub class YILCleaner {
+
+    // The files read, in the order they were read
+    let mut _files: [Path] = [];
+
+    // The content of each file read
+    let mut _contents: [[u8]] = [];
+
+    // The definitions of each file: the symbol defined, and the bytes of the definition in its symbol table
+    let mut _definitions: [[([c8], usize, usize)]] = [];
+
+    // The definition kept for each symbol: the index of its file and its index in that file, whether
+    // it is weak, and the date of its file
+    let mut _kept: [[c8] => mut(usize, usize, bool, Instant)] = copy [];
+
+    pub self () {}
+
+    /**
+     * Read the definitions of a YIL file, and keep each one the importer would keep
+     * over those read before it.
+     * @params:
+     *    - file: the YIL file, read after every file read before
+     * @throws: if the file cannot be read, or is malformed
+     * */
+    pub fn read(mut self, file: Path)
+        throws ErrorMsg
+    {
+        let content = {
+            let dmut f = File::open(file, read-> true);
+            let c = f:.readBytesAll();
+            f:.close();
+            c
+        };
+
+        let index = self._files.len;
+        let mut definitions: [([c8], usize, usize)] = [];
+        if content.len != 0 {
+            let (_, _, symbols, strings) = tablesOf(content);
+            let instant = fs::fileDate(file);
+
+            let mut reader = ByteReader(symbols);
+            while reader.len != 0 {
+                let start = symbols.len - reader.len;
+                let kind = reader:.read!{u8} ();
+                reader:.ignore(8us); // location
+                let isWeak = reader:.read!{bool} ();
+                let name = stringAt(strings, reader:.read!{u64} ());
+                let prefix = match kind {
+                    SymbolID::FRAME => {
+                        reader:.ignore(2us); // global ctor, no gc
+                        "f:"
+                    }
+                    SymbolID::CONSTANT => {
+                        reader:.ignore(1us); // local
+                        "c:"
+                    }
+                    SymbolID::GLOBAL => {
+                        reader:.ignore(1us); // thread local
+                        "g:"
+                    }
+                    _ => {
+                        throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::MALFORMED_BYTECODE_SYMBOL_TABLE));
+                    }
+                };
+
+                let len = reader:.read!{u64} ();
+                reader:.ignore(cast!usize(len));
+
+                let key = prefix ~ name;
+                let at = definitions.len;
+                definitions ~= [(key, start, symbols.len - reader.len)];
+
+                let replace = if let Ok(kept) = self._kept[key] {
+                    replacesDefinition(kept._2, kept._3, isWeak, instant)
+                } else {
+                    true
+                };
+
+                if replace {
+                    self._kept[key] = (index, at, isWeak, instant);
+                } else if !isWeak {
+                    logging::warn("Ignoring strong symbol %", name);
+                }
+            }
+        }
+
+        self._files ~= [file];
+        self._contents ~= [content];
+        self._definitions ~= [definitions];
+    } catch {
+        FsError() => {
+            throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::FAILED_TO_READ_BYTE_FILE, file.toStr()));
+        }
+        err: &ErrorMsg => {
+            throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::FAILED_TO_PARSE_BYTE_FILE, file.toStr()),
+                                       notes-> copy [err]);
+        }
+    }
+
+    /**
+     * Write a copy of every file read into a directory, under the same name, holding only the
+     * definitions kept.
+     * @params:
+     *    - dir: the directory to write to, created if missing
+     * @throws: if a file cannot be written
+     * */
+    pub fn write(self, dir: Path)
+        throws ErrorMsg
+    {
+        {
+            if !fs::isDir(dir) {
+                fs::createDir(dir, recursive-> true);
+            }
+        } catch {
+            _ => {
+                throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::FAILED_TO_WRITE_BYTE_FILE, dir.toStr()));
+            }
+        };
+
+        for i, file in self._files {
+            let out = dir.push(file.file());
+            {
+                let dmut f = File::create(out, write-> true);
+                f:.writeBytes(self.cleaned(i));
+                f:.close();
+            } catch {
+                _ => {
+                    throw copy ErrorMsg::fatal(EOF_WORD, format(SerializeYILErrorMessage::FAILED_TO_WRITE_BYTE_FILE, out.toStr()));
+                }
+            };
+        }
+    }
+
+    /**
+     * @params:
+     *    - index: the index of a file read
+     * @returns: the content of that file, its symbol table holding only the definitions kept
+     * */
+    fn cleaned(self, index: usize)-> [u8]
+        throws ErrorMsg
+    {
+        let content = self._contents[index];
+        if (self._definitions[index].len == 0us) return content;
+
+        let (types, locations, symbols, strings) = tablesOf(content);
+        let dmut kept = copy ByteStream();
+        for j, d in self._definitions[index] {
+            if let Ok(k) = self._kept[d._0] && (k._0 == index && k._1 == j) {
+                kept:.write!{[u8]} (symbols[d._1 .. d._2]);
+            }
+        }
+
+        let dmut res = copy ByteStream();
+        res:.write!{[c8]} ("YIL")
+            :.write!{u32} (state::pointerArchSize())
+            :.write!{u64} (types.len)
+            :.write!{u64} (locations.len)
+            :.write!{u64} (kept[].len)
+            :.write!{u64} (strings.len)
+            :.write!{[u8]} (types)
+            :.write!{[u8]} (locations)
+            :.write!{[u8]} (kept[])
+            :.write!{[u8]} (strings);
+
+        res[]
+    }
+}
