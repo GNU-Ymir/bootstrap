@@ -176,6 +176,7 @@ deliberately carry no code, and have no page here.
 | [E4364](E4364.md) | `CTE_EXEC_EXCEPTION` | the compile-time execution throws an exception of type <> |
 | [E4365](E4365.md) | `CTE_EXEC_LIMIT` | the compile-time execution exceeds its limit of <> |
 | [E4366](E4366.md) | `CTE_EXEC_PANIC` | the compile-time execution panics |
+| [E4405](E4405.md) | `CTOR_CLASS_STACK` | creating an instance of class <> on the stack is prohibited |
 | [E4035](E4035.md) | `CTOR_INFINITE_REDIRECTION` | infinite constructor redirection calls when calling <> |
 | [E4036](E4036.md) | `CTOR_MAP_DCOPY` | using a deep copy instead of a one level copy is prohibited when constructing a map <> |
 | [E4037](E4037.md) | `CTOR_MAP_STACK` | creating an instance of map <> on the stack is prohibited |
