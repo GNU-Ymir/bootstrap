@@ -28,9 +28,8 @@ char _yrt_file_date (char * path, int64_t * sec, uint64_t * nsec) {
     struct stat st;
     if (lstat (path, &st) != 0) return 0;
 
-    sec [0] = st.st_mtime;
-    nsec [0] = 0;
-    // nsec [0] = st.st_mtime_nsec;
+    sec [0] = st.st_mtim.tv_sec;
+    nsec [0] = st.st_mtim.tv_nsec;
     return 1;
 }
 
