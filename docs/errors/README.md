@@ -26,7 +26,7 @@ check lives:
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 335 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 334 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -256,8 +256,7 @@ deliberately carry no code, and have no page here.
 | [E4119](E4119.md) | `MALFORMED_PRAGMA` | malformed __pragma <> |
 | [E4121](E4121.md) | `MAP_KEY_NOT_COMPARABLE` | the type <> cannot be used as a key, it is not comparable |
 | [E4122](E4122.md) | `MAP_KEY_NOT_HASHABLE` | the type <> cannot be used as a key, it is not hashable |
-| [E4123](E4123.md) | `MATCH_NOT_COMPLETE` | the pattern matching has no default case, so each branch must produce a void value not a <> |
-| [E4318](E4318.md) | `MATCH_SEALED_NOT_COMPLETE` | the pattern matching over <> has no default case, so it must cover each of its members |
+| [E4406](E4406.md) | `MATCH_INCOMPLETE` | the pattern matching over <> is not complete |
 | [E4124](E4124.md) | `MAX_LOOP_ITERATIONS` | reached the maximum number of cte iterations <> > <> |
 | [E4125](E4125.md) | `MISMATCH_ALIAS_EXPAND` | cannot alias an expand value, maybe alias and expand keywords are inverted? |
 | [E4126](E4126.md) | `MISMATCH_ALIAS_LAZY` | cannot alias a lazy value, maybe alias and lazy keywords are inverted? |
@@ -549,6 +548,7 @@ ever reused.
 | [E4086](E4086.md) | `IMPLICIT_CONST_REFERENCE` | ref of type <> must be const, but is mutable |
 | [E4098](E4098.md) | `INCOMPLETE_TYPE_CLASS` | the type <> is not complete due to previous errors |
 | [E4120](E4120.md) | `MAP_KEY_MUTABLE` | the type <> that is used as a map key must always be immutable |
+| [E4123](E4123.md) | `MATCH_NOT_COMPLETE` | the pattern matching has no default case, so each branch must produce a void value not a <> |
 | [E4132](E4132.md) | `MULTIPLE_DECORATORS` | decorator <> is specified multiple times |
 | [E4139](E4139.md) | `MUTABLE_LAMBDA_VAR` | a lambda variable cannot be mutable |
 | [E4148](E4148.md) | `NOT_AN_ARRAY` | <> is not an array type |
@@ -558,6 +558,7 @@ ever reused.
 | [E4160](E4160.md) | `NOT_A_SLICE` | <> is not a slice type |
 | [E4161](E4161.md) | `NOT_AN_ENTITY` | <> is not an entity type |
 | [E4316](E4316.md) | `NOT_AN_ENUM` | <> is not an enum type |
+| [E4318](E4318.md) | `MATCH_SEALED_NOT_COMPLETE` | the pattern matching over <> has no default case, so it must cover each of its members |
 | [E4164](E4164.md) | `NOT_AN_UNION` | <> is not a union type |
 | [E4170](E4170.md) | `NO_DEFAULT_CTOR_MOVE_STRUCT` | type <> is an entity, but has no default ctor self() |
 | [E4174](E4174.md) | `ONE_ITER_LOOP` | do while loop test is always false, the loop is always entered exactly once, so the branching construct is useless |
