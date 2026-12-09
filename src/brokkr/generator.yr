@@ -1,0 +1,232 @@
+in generator;
+
+use brokkr::{error, llvm, target};
+
+use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
+
+use std::{conv, io};
+
+/**
+ * Lowers the YIL nodes of a translation unit into an LLVM module
+ */
+pub class Generator {
+
+    pub {
+        let llvmContext: LLVMContextRef;
+
+        let mut llvmModule: LLVMModuleRef;
+
+        // What the generator met and does not lower yet, one entry per node
+        let mut unsupported: [[c8]] = [];
+    }
+
+    prv {
+        let dmut _target: &Target;
+
+        // The lowered types, by YIL uid
+        let mut _types: [usize => mut LLVMTypeRef] = copy [];
+    }
+
+    /**
+     * @params:
+     *    - tgt: the target the module is generated for
+     *    - name: the name of the module, its first source file
+     */
+    pub self (dmut tgt: &Target, name: [c8])
+        with llvmContext = LLVMContextCreate()
+        , llvmModule = null
+        , _target = alias tgt
+    {
+        self.llvmModule = LLVMModuleCreateWithNameInContext(name.toStringZ(), self.llvmContext);
+        LLVMSetSourceFileName(self.llvmModule, name.ptr, name.len);
+        LLVMSetTarget(self.llvmModule, self._target.triple.toStringZ());
+        LLVMSetModuleDataLayout(self.llvmModule, self._target.dataLayout);
+    }
+
+    /**
+     * Lower every node of a translation unit
+     */
+    pub fn generateAll(mut self, nodes: [&YILNode]) {
+        for n in nodes {
+            self:.generate(n);
+        }
+    }
+
+    /**
+     * Lower a frame, a constant or a global variable
+     */
+    pub fn generate(mut self, node: &YILNode) {
+        match node {
+            f: &YILFrame => { self:.generateFrame(f); }
+            c: &YILConstant => { self:.unsupport(std::format::format("constant {}", c.name)); }
+            g: &YILGlobalVar => { self:.unsupport(std::format::format("global variable {}", g.name)); }
+            _ => { self:.unsupport(node.__typeinfo__.name); }
+        }
+    }
+
+    /**
+     * Write the textual IR of the module
+     * @throws:
+     *    - BackendError: if the file cannot be written
+     */
+    pub fn printTo(self, output: [c8])
+        throws BackendError
+    {
+        let dmut err: *c8 = null;
+        if LLVMPrintModuleToFile(self.llvmModule, output.toStringZ(), alias &err) != 0i32 {
+            throw copy BackendError(takeMessage(err));
+        }
+    }
+
+    /**
+     * @throws:
+     *    - BackendError: if the module is not well formed
+     */
+    pub fn verify(self)
+        throws BackendError
+    {
+        let dmut err: *c8 = null;
+        let failed = LLVMVerifyModule(self.llvmModule, VerifierAction::RETURN_STATUS, alias &err) != 0i32;
+        let msg = takeMessage(err);
+        if failed {
+            throw copy BackendError(msg);
+        }
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================         FRAMES         =========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Declare the function of a frame, and lower its body
+     */
+    fn generateFrame(mut self, frame: &YILFrame) {
+        let fnDecl = self:.declareFunction(frame);
+        if frame.isWeak {
+            LLVMSetLinkage(fnDecl, Linkage::WEAK_ANY);
+        }
+
+        if frame.isGlobalCtor {
+            self:.unsupport(std::format::format("package constructor {}", frame.name));
+        }
+
+        self:.unsupport(std::format::format("body of {}", frame.name));
+    }
+
+    /**
+     * @returns: the function of a frame, declared with the names of its parameters
+     */
+    fn declareFunction(mut self, frame: &YILFrame)-> LLVMValueRef {
+        let fnType = self:.functionType(frame.retType, copy [p.type for p in frame.params]);
+        let name = frame.name.toStringZ();
+
+        let mut fnDecl = LLVMGetNamedFunction(self.llvmModule, name);
+        if fnDecl == null {
+            fnDecl = LLVMAddFunction(self.llvmModule, name, fnType);
+        }
+
+        for i, p in frame.params {
+            LLVMSetValueName2(LLVMGetParam(fnDecl, cast!u32(i)), p.name.ptr, p.name.len);
+        }
+
+        fnDecl
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================         TYPES          =========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the LLVM type of a YIL type
+     */
+    pub fn lowerType(mut self, type: &YILType)-> LLVMTypeRef {
+        match type {
+            a: &YILArray => {
+                return LLVMArrayType2(self:.lowerType(a.inner), cast!u64(a.len));
+            }
+            t: &YILTuple => { return self:.lowerTuple(t); }
+            YILPointer() => { return LLVMPointerTypeInContext(self.llvmContext, 0u32); }
+            f: &YILFloat => { return self.floatType(f.size); }
+            i: &YILInt => { return LLVMIntTypeInContext(self.llvmContext, i.size * 8u32); }
+            YILVoid() => { return LLVMVoidTypeInContext(self.llvmContext); }
+            _ => {
+                self:.unsupport(std::format::format("type {}", type.__typeinfo__.name));
+                return LLVMVoidTypeInContext(self.llvmContext);
+            }
+        }
+    }
+
+    /**
+     * @returns: the type of a function returning `ret`, taking `params`
+     */
+    pub fn functionType(mut self, ret: &YILType, params: [&YILType])-> LLVMTypeRef {
+        let args = copy [self:.lowerType(p) for p in params];
+        LLVMFunctionType(self:.lowerType(ret), args.ptr, cast!u32(args.len), 0i32)
+    }
+
+    /**
+     * @returns: the floating point type of `size` bytes
+     */
+    fn floatType(self, size: u32)-> LLVMTypeRef {
+        match size {
+            4u32 => { LLVMFloatTypeInContext(self.llvmContext) }
+            8u32 => { LLVMDoubleTypeInContext(self.llvmContext) }
+            _ => { LLVMX86FP80TypeInContext(self.llvmContext) }
+        }
+    }
+
+    /**
+     * @returns: the named struct of a tuple, declared before its fields so a tuple can point to itself
+     */
+    fn lowerTuple(mut self, type: &YILTuple)-> LLVMTypeRef {
+        if let Ok(t) = self._types[type.uid] {
+            return t;
+        }
+
+        let s = LLVMStructCreateNamed(self.llvmContext, std::format::format("tuple_{}", type.uid).toStringZ());
+        self._types[type.uid] = s;
+
+        let fields = copy [self:.lowerType(i) for i in type.inners];
+        let body = if type.isUnion { self.unionBody(fields, cast!u64(type.size)) } else { fields };
+        LLVMStructSetBody(s, body.ptr, cast!u32(body.len), if type.isPacked { 1i32 } else { 0i32 });
+        s
+    }
+
+    /**
+     * @returns: the fields of the struct standing for a union of `fields` of `size` bytes: the
+     *     most aligned of them, padded with bytes
+     */
+    fn unionBody(self, fields: [LLVMTypeRef], size: u64)-> [LLVMTypeRef] {
+        if fields.len == 0us {
+            return [];
+        }
+
+        let mut best = fields[0];
+        for f in fields {
+            let fa = self._target.alignOf(f);
+            let ba = self._target.alignOf(best);
+            if fa > ba || (fa == ba && self._target.sizeOf(f) > self._target.sizeOf(best)) {
+                best = f;
+            }
+        }
+
+        let used = self._target.sizeOf(best);
+        if used >= size {
+            return copy [best];
+        }
+
+        copy [best, LLVMArrayType2(LLVMIntTypeInContext(self.llvmContext, 8u32), size - used)]
+    }
+
+    fn unsupport(mut self, what: [c8]) {
+        self.unsupported ~= [what];
+    }
+}
