@@ -95,6 +95,8 @@ deliberately carry no code, and have no page here.
 | [E2023](E2023.md) | `PUBLIC_USE_GROUP` | a public use binds its name to a single path, neither a brace group nor a wildcard |
 | [E2024](E2024.md) | `LET_ELSE_BLOCK_VALUE` | the value of a let cannot end with a block before its else |
 | [E2025](E2025.md) | `IMPL_FOR_IN_TYPE` | an impl inside a type cannot name a type with for |
+| [E2026](E2026.md) | `POSTFIX_KEYWORD_DOT_AND` | a postfix <> follows a ., not a :. |
+| [E2027](E2027.md) | `POSTFIX_KEYWORD_CALL` | a postfix <> is a keyword, not a member, it cannot be called |
 
 ## E3xxx -- declaration
 
