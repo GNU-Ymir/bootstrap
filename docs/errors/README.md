@@ -372,6 +372,7 @@ deliberately carry no code, and have no page here.
 | [E4202](E4202.md) | `TEMPLATE_SPECIALIZATION_FAILS` | template specialization for <> fails with <> |
 | [E4203](E4203.md) | `TEMPLATE_SPECIALIZATION_FAILS_SIMPLE` | template specialization fails with <> |
 | [E4354](E4354.md) | `TEMPLATE_VALUE_NOT_MANGLEABLE` | the value <> of type <> cannot be the value of a template parameter |
+| [E4411](E4411.md) | `THROWS_ALREADY_HELD` | the exception <> is already covered by the throws list |
 | [E4206](E4206.md) | `THROWS_NOT_DECLARED` | the function <> might throw an exception of type <>, but that is not declared in its prototype |
 | [E4207](E4207.md) | `THROWS_NOT_DECLARED_OVER` | the method might throw an exception of type <>, but that is not covered by the method of the ancestor class |
 | [E4208](E4208.md) | `THROWS_NOT_USED` | the prototype of the function <> declares a possible throw of an exception of type <>, but the function never throws it |
