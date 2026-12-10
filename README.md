@@ -50,8 +50,9 @@ accesses and literals, and the constants and global variables (weak, thread loca
 `try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
 the exceptions cross the frames of brokkr and of gyc alike.
 
-Package constructors are not lowered yet:
-brokkr lists them as not supported and exits with 1, writing the `--emit-llvm` IR of what it lowered
-first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
+Package constructors are registered in `llvm.global_ctors` with the priority gyc gives them (65535), in the order of
+their frames, and the `clz` / `ctz` builtins (and their `l`, `ll` and `__builtin_` forms) are the `llvm.ctlz` and
+`llvm.cttz` intrinsics. What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
+what it lowered first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
 supported. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf`.
