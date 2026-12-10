@@ -52,7 +52,10 @@ the exceptions cross the frames of brokkr and of gyc alike.
 
 Package constructors are registered in `llvm.global_ctors` with the priority gyc gives them (65535), in the order of
 their frames, and the `clz` / `ctz` builtins (and their `l`, `ll` and `__builtin_` forms) are the `llvm.ctlz` and
-`llvm.cttz` intrinsics. What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
+`llvm.cttz` intrinsics. The module goes through the `default<O0..O3>` pipeline of the LLVM pass manager (`-O`, which also sets the
+code generation level of the target machine) before it is emitted, `--emit-llvm` included.
+
+What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
 what it lowered first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
 supported. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf`.
