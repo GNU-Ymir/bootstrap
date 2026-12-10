@@ -26,6 +26,9 @@ pub class Generator {
         // The lowered types, by YIL uid
         let mut _types: [usize => mut LLVMTypeRef] = copy [];
 
+        // The named structs by the layout of their body, tuples of the same layout being the same type
+        let mut _shapes: [[c8] => mut LLVMTypeRef] = copy [];
+
         // The package constructors, in the order of their frames
         let mut _ctors: [LLVMValueRef] = copy [];
     }
@@ -159,18 +162,38 @@ pub class Generator {
     }
 
     /**
+     * @returns: the function `name`, declared when the module has none, taking the place of a global declared for its address
+     */
+    pub fn function(mut self, name: [c8], fnType: LLVMTypeRef)-> LLVMValueRef {
+        let nameZ = name.toStringZ();
+        let f = LLVMGetNamedFunction(self.llvmModule, nameZ);
+        if f != null { return f; }
+
+        let g = LLVMGetNamedGlobal(self.llvmModule, nameZ);
+        if g == null || LLVMIsDeclaration(g) == 0i32 {
+            return LLVMAddFunction(self.llvmModule, nameZ, fnType);
+        }
+
+        LLVMSetValueName2(g, "".toStringZ(), 0us);
+        let res = LLVMAddFunction(self.llvmModule, nameZ, fnType);
+        LLVMReplaceAllUsesWith(g, res);
+        LLVMDeleteGlobal(g);
+        res
+    }
+
+    /**
      * @returns: the function of a frame, declared with the names of its parameters
      */
     fn declareFunction(mut self, frame: &YILFrame)-> LLVMValueRef {
-        let name = frame.name.toStringZ();
-        let mut fnDecl = LLVMGetNamedFunction(self.llvmModule, name);
-        if fnDecl == null {
-            let dmut abi = copy Abi(alias self, self._target);
-            let sig = abi:.signature(frame.retType, copy [p.type for p in frame.params]);
-            fnDecl = LLVMAddFunction(self.llvmModule, name, sig.fnType);
-            abi.annotate(fnDecl, sig);
+        let existing = LLVMGetNamedFunction(self.llvmModule, frame.name.toStringZ());
+        if existing != null {
+            return existing;
         }
 
+        let dmut abi = copy Abi(alias self, self._target);
+        let sig = abi:.signature(frame.retType, copy [p.type for p in frame.params]);
+        let fnDecl = self:.function(frame.name, sig.fnType);
+        abi.annotate(fnDecl, sig);
         fnDecl
     }
 
@@ -348,34 +371,35 @@ pub class Generator {
 
         let fields = copy [self:.lowerType(i) for i in type.inners];
         let body = if type.isUnion { self.unionBody(fields, cast!u64(type.size)) } else { fields };
+        let mut shape = if type.isPacked { "p" } else { "s" };
+        for f in body {
+            shape = shape ~ "," ~ std::conv::to!{[c8]} (unsafe { cast!usize(f) });
+        }
+
+        if let Ok(known) = self._shapes[shape] {
+            self._types[type.uid] = known;
+            return known;
+        }
+
         LLVMStructSetBody(s, body.ptr, cast!u32(body.len), if type.isPacked { 1i32 } else { 0i32 });
+        self._shapes[shape] = s;
         s
     }
 
     /**
-     * @returns: the fields of the struct standing for a union of `fields` of `size` bytes: the
-     *     most aligned of them, padded with bytes
+     * @returns: the fields of the struct standing for a union of `fields` of `size` bytes: an array of
+     *     integers as aligned as its most aligned field, having no padding bytes a copy of the union could drop
      */
     fn unionBody(self, fields: [LLVMTypeRef], size: u64)-> [LLVMTypeRef] {
-        if fields.len == 0us {
-            return [];
-        }
-
-        let mut best = fields[0];
+        let mut align = 1u64;
         for f in fields {
-            let fa = self._target.alignOf(f);
-            let ba = self._target.alignOf(best);
-            if fa > ba || (fa == ba && self._target.sizeOf(f) > self._target.sizeOf(best)) {
-                best = f;
-            }
+            let a = cast!u64(self._target.alignOf(f));
+            if a > align { align = a; }
         }
 
-        let used = self._target.sizeOf(best);
-        if used >= size {
-            return copy [best];
-        }
-
-        copy [best, LLVMArrayType2(LLVMIntTypeInContext(self.llvmContext, 8u32), size - used)]
+        if align > 8u64 { align = 8u64; }
+        let unit = LLVMIntTypeInContext(self.llvmContext, cast!u32(align * 8u64));
+        copy [LLVMArrayType2(unit, (size + align - 1u64) / align)]
     }
 
     pub fn unsupport(mut self, what: [c8]) {
