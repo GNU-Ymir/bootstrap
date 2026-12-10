@@ -1,0 +1,264 @@
+in constant;
+
+use brokkr::{generator, llvm, target};
+
+use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
+
+use std::conv;
+
+/**
+ * Lowers a YIL value into an LLVM constant, the initializer of a constant or of a global variable
+ */
+pub class ConstantGenerator {
+
+    prv {
+        let dmut _gen: &Generator;
+
+        let _target: &Target;
+    }
+
+    pub self (dmut gen: &Generator, tgt: &Target)
+        with _gen = alias gen
+        , _target = tgt
+    {}
+
+    /**
+     * @returns: the constant of `v`, null when it is not a constant
+     */
+    pub fn value(mut self, v: &YILValue)-> LLVMValueRef {
+        match v {
+            i: &YILIntValue => { return self:.intValue(i); }
+            f: &YILFloatValue => { return self:.floatValue(f); }
+            t: &YILTupleValue => { return self:.tupleValue(t); }
+            a: &YILArrayValue => { return self:.arrayValue(a); }
+            s: &YILStringValue => { return self._gen:.stringArray(s); }
+            a: &YILAddrValue => { return self:.address(a.value); }
+            c: &YILCastValue => { return self:.convert(c); }
+            _ => {}
+        }
+
+        self._gen:.unsupport(std::format::format("constant {}", v.__typeinfo__.name));
+        null
+    }
+
+    /**
+     * @returns: the constant of `v` as a value of `to`, a string literal being the address of its text when a pointer is expected
+     */
+    fn valueAs(mut self, v: &YILValue, to: &YILType)-> LLVMValueRef {
+        match v {
+            s: &YILStringValue => {
+                match to {
+                    YILPointer() => { return self._gen:.stringGlobal(s); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        let res = self:.value(v);
+        self:.fit(res, to)
+    }
+
+    /**
+     * @returns: `v` as a value of `to`, an integer written where a pointer is expected being that address
+     */
+    fn fit(mut self, v: LLVMValueRef, to: &YILType)-> LLVMValueRef {
+        if v == null {
+            return null;
+        }
+
+        let t = self._gen:.lowerType(to);
+        let from = LLVMGetTypeKind(LLVMTypeOf(v));
+        if from == TypeKind::INTEGER && LLVMGetTypeKind(t) == TypeKind::POINTER {
+            return LLVMConstIntToPtr(v, t);
+        } else if from == TypeKind::POINTER && LLVMGetTypeKind(t) == TypeKind::INTEGER {
+            return LLVMConstPtrToInt(v, t);
+        }
+
+        v
+    }
+
+    fn intValue(mut self, i: &YILIntValue)-> LLVMValueRef {
+        let t = self._gen:.lowerType(i.type);
+        match i.type {
+            YILPointer() => {
+                return LLVMConstIntToPtr(LLVMConstInt(LLVMIntTypeInContext(self._gen.llvmContext, self._target.pointerBits()), i.value.toN!{u64} (), 0i32), t);
+            }
+            _ => {}
+        }
+
+        if self.signed(i.type) {
+            LLVMConstInt(t, cast!u64(i.value.toN!{i64} ()), 1i32)
+        } else {
+            LLVMConstInt(t, i.value.toN!{u64} (), 0i32)
+        }
+    }
+
+    fn floatValue(mut self, f: &YILFloatValue)-> LLVMValueRef {
+        let bf = f.value;
+        let text = if bf.isNan { "nan" } else if bf.isPositiveInf { "inf" } else if bf.isNegativeInf { "-inf" } else { bf.toHexString() };
+        LLVMConstRealOfStringAndSize(self._gen:.lowerType(f.type), text.ptr, cast!u32(text.len))
+    }
+
+    /**
+     * @returns: the struct of a tuple, a union being the constant of its last field padded with zeros up to its size
+     */
+    fn tupleValue(mut self, t: &YILTupleValue)-> LLVMValueRef {
+        let tuple = match t.type {
+            x: &YILTuple => { x }
+            _ => { return null; }
+        };
+
+        let tt = self._gen:.lowerType(tuple);
+        let mut fields: [mut LLVMValueRef] = copy [LLVMConstNull(f) for f in self.fieldTypes(tt)];
+        for i, v in t.values {
+            let index = self.fieldIndex(tuple, if i < t.fieldNames.len { t.fieldNames[i] } else { "" }, i);
+            let field = self:.valueAs(v, tuple.inners[index]);
+            if field != null {
+                if tuple.isUnion {
+                    return self.unionValue(tt, field);
+                }
+
+                fields[index] = field;
+            }
+        }
+
+        LLVMConstNamedStruct(tt, fields.ptr, cast!u32(fields.len))
+    }
+
+    /**
+     * @returns: the struct of the type `tt` of a union, holding `field`
+     */
+    fn unionValue(self, tt: LLVMTypeRef, field: LLVMValueRef)-> LLVMValueRef {
+        let size = self._target.sizeOf(tt);
+        let used = self._target.sizeOf(LLVMTypeOf(field));
+        let mut values = copy [field];
+        if used < size {
+            let pad = LLVMArrayType2(LLVMIntTypeInContext(self._gen.llvmContext, 8u32), size - used);
+            values ~= [LLVMConstNull(pad)];
+        }
+
+        LLVMConstStructInContext(self._gen.llvmContext, values.ptr, cast!u32(values.len), 0i32)
+    }
+
+    fn fieldTypes(self, tt: LLVMTypeRef)-> [LLVMTypeRef] {
+        let mut res: [LLVMTypeRef] = copy [];
+        for i in 0u32 .. LLVMCountStructElementTypes(tt) {
+            res ~= [LLVMStructGetTypeAtIndex(tt, i)];
+        }
+
+        res
+    }
+
+    fn fieldIndex(self, tuple: &YILTuple, name: [c8], index: usize)-> usize {
+        if name.len != 0us {
+            for i, n in tuple.fieldNames {
+                if n == name { return i; }
+            }
+        }
+
+        index
+    }
+
+    fn arrayValue(mut self, a: &YILArrayValue)-> LLVMValueRef {
+        let inner = match a.type {
+            x: &YILArray => { x.inner }
+            _ => { return null; }
+        };
+
+        let values = copy [self:.valueAs(v, inner) for v in a.value];
+        LLVMConstArray2(self._gen:.lowerType(inner), values.ptr, cast!u64(values.len))
+    }
+
+    /**
+     * @returns: the address of an lvalue that lives in the data segment
+     */
+    fn address(mut self, v: &YILValue)-> LLVMValueRef {
+        match v {
+            x: &YILVar => { return self._gen:.symbol(x); }
+            s: &YILStringValue => { return self._gen:.stringGlobal(s); }
+            f: &YILFieldValue => {
+                let tuple = match f.tuple.type {
+                    x: &YILTuple => { x }
+                    _ => { return null; }
+                };
+
+                let base = self:.address(f.tuple);
+                if tuple.isUnion || base == null {
+                    return base;
+                }
+
+                let i32t = LLVMIntTypeInContext(self._gen.llvmContext, 32u32);
+                let indices = copy [LLVMConstInt(i32t, 0u64, 0i32), LLVMConstInt(i32t, cast!u64(self.fieldIndex(tuple, f.name, f.index)), 0i32)];
+                return LLVMConstInBoundsGEP2(self._gen:.lowerType(tuple), base, indices.ptr, 2u32);
+            }
+            a: &YILArrayAccessValue => {
+                let base = self:.address(a.value);
+                let index = self:.value(a.index);
+                if base == null || index == null {
+                    return null;
+                }
+
+                let indices = copy [LLVMConstNull(LLVMTypeOf(index)), index];
+                return LLVMConstInBoundsGEP2(self._gen:.lowerType(a.value.type), base, indices.ptr, 2u32);
+            }
+            _ => {}
+        }
+
+        self._gen:.unsupport(std::format::format("constant address of {}", v.__typeinfo__.name));
+        null
+    }
+
+    /**
+     * @returns: a cast of a literal, the literal written as a value of the target type, or a cast between pointers and integers
+     */
+    fn convert(mut self, c: &YILCastValue)-> LLVMValueRef {
+        let to = self._gen:.lowerType(c.type);
+        match c.value {
+            i: &YILIntValue => {
+                match c.type {
+                    YILInt() => {
+                        if self.signed(i.type) {
+                            return LLVMConstInt(to, cast!u64(i.value.toN!{i64} ()), 1i32);
+                        }
+
+                        return LLVMConstInt(to, i.value.toN!{u64} (), 0i32);
+                    }
+                    _ => {}
+                }
+            }
+            f: &YILFloatValue => {
+                match c.type {
+                    YILFloat() => { return self:.floatValue(copy YILFloatValue(f.loc, c.type, f.value)); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        let v = self:.value(c.value);
+        if v == null {
+            return null;
+        }
+
+        let from = LLVMGetTypeKind(LLVMTypeOf(v));
+        let target = LLVMGetTypeKind(to);
+        if from == TypeKind::POINTER && target == TypeKind::POINTER {
+            return v;
+        } else if from == TypeKind::POINTER && target == TypeKind::INTEGER {
+            return LLVMConstPtrToInt(v, to);
+        } else if from == TypeKind::INTEGER && target == TypeKind::POINTER {
+            return LLVMConstIntToPtr(v, to);
+        }
+
+        self._gen:.unsupport("constant cast");
+        null
+    }
+
+    fn signed(self, t: &YILType)-> bool {
+        match t {
+            i: &YILInt => { i.signed }
+            _ => { false }
+        }
+    }
+}
