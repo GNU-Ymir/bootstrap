@@ -43,7 +43,12 @@ Options: `-c`, `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`
 host's by default), `-v`; `brokkr --help` lists them.
 
 The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
-`-funittest`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints the `Ymir version` and `Midgard version` lines gyllir reads.
+`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints the `Ymir version` and `Midgard version` lines gyllir reads.
+
+`-funittest` compiles the `__test` frames and the test main of the frontend, with the code coverage instrumentation it adds
+unless `-fno-coverage` is given, which `libgymidgard-tests` reads: `gyllir test` runs the tests of midgard with a `brokkr` compiler,
+with and without `-cov`, and reports the coverage gyc does. Executables are linked `-no-pie` as gyc's are, which the coverage
+symbols lookup of midgard relies on, and C sources (`gyllir` compiles the ones of a package with its compiler) are handed to `cc`.
 
 ## Layout
 
@@ -76,6 +81,5 @@ their frames, and the `clz` / `ctz` builtins (and their `l`, `ll` and `__builtin
 code generation level of the target machine) before it is emitted, `--emit-llvm` included.
 
 What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
-what it lowered first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
-supported. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
+what it lowered first. Only the x86 back end of LLVM is initialized. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
