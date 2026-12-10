@@ -42,8 +42,8 @@ Options: `-c`, `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
 
-The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-lm`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and `-Wl,...`, `-shared`, `-rdynamic`
-(handed to the linker). `--version` prints the `Ymir version` and `Midgard version` lines gyllir reads.
+The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
+`-funittest`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints the `Ymir version` and `Midgard version` lines gyllir reads.
 
 ## Layout
 
@@ -78,4 +78,4 @@ code generation level of the target machine) before it is emitted, `--emit-llvm`
 What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
 what it lowered first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
 supported. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
-`pthread`, `m` and `dwarf`.
+`pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
