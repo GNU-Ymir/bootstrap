@@ -42,6 +42,9 @@ Options: `-c`, `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
 
+The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-lm`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and `-Wl,...`, `-shared`, `-rdynamic`
+(handed to the linker). `--version` prints the `Ymir version` and `Midgard version` lines gyllir reads.
+
 ## Layout
 
 | module | role |
