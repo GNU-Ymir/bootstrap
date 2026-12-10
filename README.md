@@ -31,15 +31,22 @@ host's by default), `-v`; `brokkr --help` lists them.
 |---|---|
 | `main.yr` | the driver: options, frontend, generator, emission |
 | `brokkr::frontend` | sets the ymirc state for the target, and parses a file into YIL |
-| `brokkr::generator` | lowers the YIL nodes into an LLVM module |
+| `brokkr::generator` | lowers the YIL nodes into an LLVM module, and the types |
+| `brokkr::frame` | lowers the body of a frame into an LLVM function |
+| `brokkr::abi` | how tuples and arrays are passed to functions, and returned |
+| `brokkr::linker` | links the object file into an executable |
 | `brokkr::target` | the LLVM target machine and its data layout |
 | `brokkr::llvm` | the declarations of the LLVM C API |
 
 ## State
 
-The generator lowers the YIL types (ints, floats, pointers, arrays, tuples and unions) and declares
-the function of every frame. It does not lower bodies, constants or global variables yet: brokkr
-lists them as not supported and exits with 1, writing the `--emit-llvm` IR of what it lowered
-first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not supported. brokkr links the object file with
-`cc`, `libgymidgard-<release|debug>_<version>`, `pthread`, `m` and `dwarf`, but until bodies are lowered no
-program reaches the link.
+The generator lowers the YIL types (ints, floats, pointers, arrays, tuples and unions), and the body
+of every frame: variables, affectations, operators, casts, calls, labels and jumps, fields, array
+accesses and literals. Tuples and arrays cross calls as the x86-64 System V ABI passes them
+(`brokkr::abi`), so the code of brokkr and the one of gyc call each other.
+
+Constants, global variables, package constructors and `try` / `catch` / `finally` are not lowered yet:
+brokkr lists them as not supported and exits with 1, writing the `--emit-llvm` IR of what it lowered
+first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
+supported. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
+`pthread`, `m` and `dwarf`.
