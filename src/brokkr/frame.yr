@@ -1,6 +1,6 @@
 in frame;
 
-use brokkr::{abi, arg_info, generator, llvm, signature, target};
+use brokkr::{abi, arg_info, generator, llvm, region, signature, target};
 
 use ymirc::lexing::keys;
 use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
@@ -38,6 +38,22 @@ pub class FrameGenerator {
 
         // The blocks of the labels, by YIL id
         let mut _labels: [usize => mut LLVMBasicBlockRef] = copy [];
+
+        // The try parts being lowered, the innermost last
+        let mut _regions: [&Region] = copy [];
+
+        // The exceptions caught by the catch parts being lowered, the innermost last
+        let mut _catches: [LLVMValueRef] = copy [];
+
+        // The stack slots holding the exception in flight, created with the first landing pad
+        let mut _exnSlot: LLVMValueRef = null;
+
+        let mut _selSlot: LLVMValueRef = null;
+
+        // The block continuing the unwinding out of the function
+        let mut _resume: LLVMBasicBlockRef = null;
+
+        let mut _hasPersonality: bool = false;
     }
 
     /**
@@ -115,11 +131,13 @@ pub class FrameGenerator {
             c: &YILCall => { self:.value(c.content); }
             c: &YILCondJmp => {
                 let cond = self.toBool(self:.value(c.cond));
-                LLVMBuildCondBr(self._builder, cond, self:.labelBlock(c.then), self:.labelBlock(c.else_));
+                let then = self:.jumpTarget(c.then);
+                let else_ = self:.jumpTarget(c.else_);
+                LLVMBuildCondBr(self._builder, cond, then, else_);
                 self:.startBlock("dead");
             }
             g: &YILGoto => {
-                LLVMBuildBr(self._builder, self:.labelBlock(g.label));
+                LLVMBuildBr(self._builder, self:.jumpTarget(g.label));
                 self:.startBlock("dead");
             }
             l: &YILLabel => {
@@ -131,6 +149,8 @@ pub class FrameGenerator {
                 LLVMPositionBuilderAtEnd(self._builder, bb);
             }
             r: &YILReturn => { self:.ret(r); }
+            t: &YILTryCatch => { self:.tryCatch(t); }
+            t: &YILTryFinally => { self:.tryFinally(t); }
             v: &YILVarDecl => {
                 let t = self._gen:.lowerType(v.type);
                 self._vars[v.id] = self.slot(t, v.name);
@@ -164,6 +184,8 @@ pub class FrameGenerator {
             YILUnit() => { null }
             v: _ => { self:.value(v) }
         };
+
+        self:.runCleanups(0us);
 
         let info = self._sig.ret;
         if res == null || info.kind == ArgKind::IGNORE {
@@ -246,6 +268,7 @@ pub class FrameGenerator {
             a: &YILArrayValue => { return self:.arrayValue(a); }
             s: &YILStringValue => { return self:.load(s); }
             YILUnit() => { return null; }
+            b: &YILBeginCatch => { return self:.beginCatch(b); }
             YILVar() => { return self:.load(v); }
             YILFieldValue() => { return self:.load(v); }
             YILArrayAccessValue() => { return self:.load(v); }
@@ -431,7 +454,7 @@ pub class FrameGenerator {
             }
         }
 
-        let res = LLVMBuildCall2(self._builder, sig.fnType, callee, args.ptr, cast!u32(args.len), self.noName());
+        let res = self:.emitCall(sig.fnType, callee, args);
         self._abi.annotateCall(res, sig);
 
         if sig.ret.kind == ArgKind::MEMORY {
@@ -448,6 +471,322 @@ pub class FrameGenerator {
             YILVoid() => { null }
             _ => { res }
         }
+    }
+
+    /**
+     * Call `callee`, as an invoke when the call is in a try part
+     */
+    fn emitCall(mut self, fnType: LLVMTypeRef, callee: LLVMValueRef, args: [LLVMValueRef])-> LLVMValueRef {
+        if self._regions.len == 0us {
+            return LLVMBuildCall2(self._builder, fnType, callee, args.ptr, cast!u32(args.len), self.noName());
+        }
+
+        let cont = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "cont".toStringZ());
+        let res = LLVMBuildInvoke2(self._builder, fnType, callee, args.ptr, cast!u32(args.len), cont, self._regions[self._regions.len - 1us].lpad, self.noName());
+        LLVMPositionBuilderAtEnd(self._builder, cont);
+        res
+    }
+
+    /**
+     * @returns: the exception being caught, as the function of the catch gets it from the runtime
+     */
+    fn beginCatch(mut self, b: &YILBeginCatch)-> LLVMValueRef {
+        let ptr = self.pointerType();
+        let params = copy [ptr];
+        let fnType = LLVMFunctionType(ptr, params.ptr, 1u32, 0i32);
+        let mut callee = LLVMGetNamedFunction(self._gen.llvmModule, b.name.toStringZ());
+        if callee == null {
+            callee = LLVMAddFunction(self._gen.llvmModule, b.name.toStringZ(), fnType);
+        }
+
+        let exc = if self._catches.len == 0us { LLVMConstNull(ptr) } else { self._catches[self._catches.len - 1us] };
+        self:.emitCall(fnType, callee, copy [exc])
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================       EXCEPTIONS      ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Lower a try / catch, every exception being caught and its type tested by the catch part
+     */
+    fn tryCatch(mut self, t: &YILTryCatch) {
+        let ctx = self._gen.llvmContext;
+        let lpad = LLVMAppendBasicBlockInContext(ctx, self._fn, "lpad".toStringZ());
+        let handler = LLVMAppendBasicBlockInContext(ctx, self._fn, "catch".toStringZ());
+        let after = LLVMAppendBasicBlockInContext(ctx, self._fn, "endtry".toStringZ());
+        self:.landingPad(lpad, handler, false);
+
+        self._regions ~= [copy Region(lpad, handler, self.labelIds(t.tryPart), copy [], true)];
+        for i in t.tryPart {
+            self:.instr(i);
+        }
+
+        self._regions = self.outerRegions(self._regions.len - 1us);
+        if !self.terminated() {
+            LLVMBuildBr(self._builder, after);
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, handler);
+        self._catches ~= [LLVMBuildLoad2(self._builder, self.pointerType(), self:.exnSlot(), self.noName())];
+        for i in t.catchPart {
+            self:.instr(i);
+        }
+
+        self._catches = copy [c for c in self._catches[0us .. self._catches.len - 1us]];
+        if !self.terminated() {
+            LLVMBuildBr(self._builder, after);
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, after);
+    }
+
+    /**
+     * Lower a try / finally, the finally part is run when the try part is left, by a jump, a return
+     * or an exception, and the exception goes on being unwound after it
+     */
+    fn tryFinally(mut self, t: &YILTryFinally) {
+        let ctx = self._gen.llvmContext;
+        let lpad = LLVMAppendBasicBlockInContext(ctx, self._fn, "cleanup".toStringZ());
+        let handler = LLVMAppendBasicBlockInContext(ctx, self._fn, "finally".toStringZ());
+        let after = LLVMAppendBasicBlockInContext(ctx, self._fn, "endfin".toStringZ());
+        self:.landingPad(lpad, handler, true);
+
+        self._regions ~= [copy Region(lpad, handler, self.labelIds(t.tryPart), t.finPart, false)];
+        for i in t.tryPart {
+            self:.instr(i);
+        }
+
+        self._regions = self.outerRegions(self._regions.len - 1us);
+        if !self.terminated() {
+            self:.finally(t.finPart);
+            if !self.terminated() {
+                LLVMBuildBr(self._builder, after);
+            }
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, handler);
+        let exc = LLVMBuildLoad2(self._builder, self.pointerType(), self:.exnSlot(), self.noName());
+        let sel = LLVMBuildLoad2(self._builder, LLVMIntTypeInContext(ctx, 32u32), self:.selSlot(), self.noName());
+        self:.finally(t.finPart);
+        if !self.terminated() {
+            LLVMBuildStore(self._builder, exc, self:.exnSlot());
+            LLVMBuildStore(self._builder, sel, self:.selSlot());
+            LLVMBuildBr(self._builder, self:.unwindTarget());
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, after);
+    }
+
+    /**
+     * Fill `lpad` with a landing pad saving the exception, and jumping to `handler`
+     * @params:
+     *    - cleanup: true for a finally part, that runs on the way of the exceptions
+     * The exceptions an enclosing try / catch stops are caught here as well, the personality
+     * routine looking for a handler in the landing pads of the calls only.
+     */
+    fn landingPad(mut self, lpad: LLVMBasicBlockRef, handler: LLVMBasicBlockRef, cleanup: bool) {
+        self:.personality();
+        let here = LLVMGetInsertBlock(self._builder);
+        LLVMPositionBuilderAtEnd(self._builder, lpad);
+
+        let ptr = self.pointerType();
+        let fields = copy [ptr, LLVMIntTypeInContext(self._gen.llvmContext, 32u32)];
+        let lp = LLVMBuildLandingPad(self._builder, LLVMStructTypeInContext(self._gen.llvmContext, fields.ptr, 2u32, 0i32), null, 1u32, self.noName());
+        if cleanup {
+            LLVMSetCleanup(lp, 1i32);
+        }
+
+        if !cleanup || self.catching() {
+            LLVMAddClause(lp, LLVMConstNull(ptr));
+        }
+
+        LLVMBuildStore(self._builder, LLVMBuildExtractValue(self._builder, lp, 0u32, self.noName()), self:.exnSlot());
+        LLVMBuildStore(self._builder, LLVMBuildExtractValue(self._builder, lp, 1u32, self.noName()), self:.selSlot());
+        LLVMBuildBr(self._builder, handler);
+        LLVMPositionBuilderAtEnd(self._builder, here);
+    }
+
+    /**
+     * @returns: true if a try / catch being lowered stops the exceptions
+     */
+    fn catching(self)-> bool {
+        for r in self._regions {
+            if r.catches { return true; }
+        }
+
+        false
+    }
+
+    /**
+     * Name the personality routine of the runtime as the one of the function
+     */
+    fn personality(mut self) {
+        if self._hasPersonality {
+            return;
+        }
+
+        let name = "__gyc_personality_v0".toStringZ();
+        let mut p = LLVMGetNamedFunction(self._gen.llvmModule, name);
+        if p == null {
+            p = LLVMAddFunction(self._gen.llvmModule, name, LLVMFunctionType(LLVMIntTypeInContext(self._gen.llvmContext, 32u32), null, 0u32, 1i32));
+        }
+
+        LLVMSetPersonalityFn(self._fn, p);
+        self._hasPersonality = true;
+    }
+
+    /**
+     * Lower a finally part, its labels being free to be defined again by the next copy
+     */
+    fn finally(mut self, fin: [&YILInstr]) {
+        for i in fin {
+            self:.instr(i);
+        }
+
+        let defined = self.labelIds(fin);
+        let mut kept: [usize => mut LLVMBasicBlockRef] = copy [];
+        for id, bb in self._labels {
+            let mut found = false;
+            for d in defined {
+                if d == id { found = true; }
+            }
+
+            if !found {
+                kept[id] = bb;
+            }
+        }
+
+        self._labels = copy kept;
+    }
+
+    /**
+     * Run the finally parts of the try parts from the innermost one down to the `keep`th, when
+     * leaving them
+     */
+    fn runCleanups(mut self, keep: usize) {
+        let saved = copy [r for r in self._regions];
+        let mut k = saved.len;
+        while k > keep {
+            k -= 1us;
+            if saved[k].fin.len != 0us {
+                self._regions = self.outerRegions(k);
+                self:.finally(saved[k].fin);
+            }
+        }
+
+        self._regions = copy [r for r in saved];
+    }
+
+    /**
+     * @returns: the block to jump to for `l`, running the finally parts of the try parts the jump leaves
+     */
+    fn jumpTarget(mut self, l: &YILLabel)-> LLVMBasicBlockRef {
+        let target = self:.labelBlock(l);
+        let mut keep = self._regions.len;
+        while keep > 0us && !self._regions[keep - 1us].defines(l.id) {
+            keep -= 1us;
+        }
+
+        let mut leaves = false;
+        for k in keep .. self._regions.len {
+            if self._regions[k].fin.len != 0us { leaves = true; }
+        }
+
+        if !leaves {
+            return target;
+        }
+
+        let here = LLVMGetInsertBlock(self._builder);
+        let exit = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "exit".toStringZ());
+        LLVMPositionBuilderAtEnd(self._builder, exit);
+        self:.runCleanups(keep);
+        if !self.terminated() {
+            LLVMBuildBr(self._builder, target);
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, here);
+        exit
+    }
+
+    /**
+     * @returns: where an exception goes on when the innermost try part does not handle it
+     */
+    fn unwindTarget(mut self)-> LLVMBasicBlockRef {
+        if self._regions.len != 0us {
+            return self._regions[self._regions.len - 1us].handler;
+        }
+
+        if self._resume == null {
+            let here = LLVMGetInsertBlock(self._builder);
+            self._resume = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "resume".toStringZ());
+            LLVMPositionBuilderAtEnd(self._builder, self._resume);
+
+            let fields = copy [self.pointerType(), LLVMIntTypeInContext(self._gen.llvmContext, 32u32)];
+            let t = LLVMStructTypeInContext(self._gen.llvmContext, fields.ptr, 2u32, 0i32);
+            let mut exn = LLVMGetUndef(t);
+            exn = LLVMBuildInsertValue(self._builder, exn, LLVMBuildLoad2(self._builder, fields[0], self:.exnSlot(), self.noName()), 0u32, self.noName());
+            exn = LLVMBuildInsertValue(self._builder, exn, LLVMBuildLoad2(self._builder, fields[1], self:.selSlot(), self.noName()), 1u32, self.noName());
+            LLVMBuildResume(self._builder, exn);
+            LLVMPositionBuilderAtEnd(self._builder, here);
+        }
+
+        self._resume
+    }
+
+    fn exnSlot(mut self)-> LLVMValueRef {
+        if self._exnSlot == null {
+            self._exnSlot = self.slot(self.pointerType(), "exn.slot");
+        }
+
+        self._exnSlot
+    }
+
+    fn selSlot(mut self)-> LLVMValueRef {
+        if self._selSlot == null {
+            self._selSlot = self.slot(LLVMIntTypeInContext(self._gen.llvmContext, 32u32), "sel.slot");
+        }
+
+        self._selSlot
+    }
+
+    /**
+     * @returns: the `n` outermost try parts being lowered
+     */
+    fn outerRegions(self, n: usize)-> [&Region] {
+        copy [self._regions[i] for i in 0us .. n]
+    }
+
+    /**
+     * @returns: the ids of the labels defined by `instrs`
+     */
+    fn labelIds(self, instrs: [&YILInstr])-> [usize] {
+        let mut res: [usize] = [];
+        for i in instrs {
+            match i {
+                l: &YILLabel => { res ~= [l.id]; }
+                b: &YILBlock => { res ~= self.labelIds(b.instrs); }
+                c: &YILTryCatch => {
+                    res ~= self.labelIds(c.tryPart);
+                    res ~= self.labelIds(c.catchPart);
+                }
+                f: &YILTryFinally => {
+                    res ~= self.labelIds(f.tryPart);
+                    res ~= self.labelIds(f.finPart);
+                }
+                _ => {}
+            }
+        }
+
+        res
+    }
+
+    fn pointerType(self)-> LLVMTypeRef {
+        LLVMPointerTypeInContext(self._gen.llvmContext, 0u32)
     }
 
     /**
