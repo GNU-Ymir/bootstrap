@@ -33,6 +33,7 @@ host's by default), `-v`; `brokkr --help` lists them.
 | `brokkr::frontend` | sets the ymirc state for the target, and parses a file into YIL |
 | `brokkr::generator` | lowers the YIL nodes into an LLVM module, and the types |
 | `brokkr::frame` | lowers the body of a frame into an LLVM function |
+| `brokkr::region` | a try part being lowered: its landing pad and its finally part |
 | `brokkr::constant` | lowers a YIL value into an LLVM constant, the initializer of a global |
 | `brokkr::abi` | how tuples and arrays are passed to functions, and returned |
 | `brokkr::linker` | links the object file into an executable |
@@ -46,7 +47,10 @@ of every frame: variables, affectations, operators, casts, calls, labels and jum
 accesses and literals, and the constants and global variables (weak, thread local, aligned as their type is). Tuples and arrays cross calls as the x86-64 System V ABI passes them
 (`brokkr::abi`), so the code of brokkr and the one of gyc call each other.
 
-Package constructors and `try` / `catch` / `finally` are not lowered yet:
+`try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
+the exceptions cross the frames of brokkr and of gyc alike.
+
+Package constructors are not lowered yet:
 brokkr lists them as not supported and exits with 1, writing the `--emit-llvm` IR of what it lowered
 first. Only the x86 back end of LLVM is initialized, and the unit tests (`-funittest`) are not
 supported. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
