@@ -21,6 +21,14 @@ brokkr main.yr --emit-llvm      # main.ll, the textual IR
 brokkr main.yr -S -O2 -o main.s
 ```
 
+```sh
+brokkr main.yr -fmodule main.yr -fmodule util.yr -fyil yil -fdump-deps deps
+```
+
+writes `yil/<module>.yil` for each `-fmodule` (the whole package when there is none), and their
+`.deps` / `.syms` files into `deps/`, without generating code: it is the way `gyllir` compiles the
+modules of a package apart, a `brokkr` being usable as its `compiler`. `-fPIC` and `-fv` are accepted as gyc does.
+
 Options: `-c`, `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
