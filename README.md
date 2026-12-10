@@ -29,6 +29,15 @@ writes `yil/<module>.yil` for each `-fmodule` (the whole package when there is n
 `.deps` / `.syms` files into `deps/`, without generating code: it is the way `gyllir` compiles the
 modules of a package apart, a `brokkr` being usable as its `compiler`. `-fPIC` and `-fv` are accepted as gyc does.
 
+```sh
+brokkr a.yil b.yil -c -o x.o          # YIL files generated in one module
+brokkr a.yil b.yil -fyil clean        # the same files in clean/, one definition per symbol
+```
+
+`.yil` files are imported together, keeping one definition per symbol (strong over weak, the newest between two
+of a kind). With `-fyil`, they are instead written again into its directory holding only the definitions kept, so that
+blocks of them can be compiled apart and merged with `ld -r`: the clean phase of `gyllir`.
+
 Options: `-c`, `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
