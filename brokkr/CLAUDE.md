@@ -5,8 +5,8 @@ repository.
 
 ## What this is
 
-`brokkr`, the LLVM back end of Ymir, written in Ymir on top of the `ymirc` frontend library (a
-gyllir dependency on GNU-Ymir/bootstrap, pinned by `gyllir.lock`). It lowers the YIL `ymirc`
+`brokkr`, the LLVM back end of Ymir, written in Ymir on top of the `ymirc` frontend library (the
+`brokkr` target of the root `gyllir.toml` links its `ymirc` path target, the package `../ymirc/`). It lowers the YIL `ymirc`
 produces into LLVM IR through the LLVM C API (`src/brokkr/llvm.yr`), as gymir
 (`../gymir/binding/binding/generator/visitor.yr`) lowers it into GCC trees: that visitor is the
 reference for what each YIL node means. See `README.md` for the build.

@@ -167,7 +167,8 @@ passes the address of the caller's storage slot itself. Confirmed by compiling w
 
 ## Build / run / test
 
-Build system is `gyllir` (`gyllir.toml` at the repo root), driven by targets that each invoke the
+Build system is `gyllir` (`gyllir.toml` in this folder, a path target of the root `gyllir.toml`:
+`gyllir build midgard.<target>` from the root), driven by targets that each invoke the
 Ymir compiler, looked up as `gyc` on `PATH` (`compiler = "gyc"` in `gyllir.toml`). CMake
 (`CMakeLists.txt`) has been removed — do not reintroduce a `.build/`/`cmake ..`/`make` flow.
 

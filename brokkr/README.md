@@ -5,13 +5,12 @@ the LLVM C API, and emitted by an LLVM target machine. It is the counterpart of
 [gymir](https://github.com/GNU-Ymir/gymir), which hands the same YIL to GCC.
 
 ```sh
-gyllir build      # ./brokkr
-gyllir test
+gyllir build brokkr      # brokkr/bin/brokkr, from the root of the repository
+gyllir test brokkr
 ```
 
-`ymirc` is the [bootstrap](https://github.com/GNU-Ymir/bootstrap) release that `gyllir.toml`
-names, pinned to a commit by `gyllir.lock` (`gyllir update ymirc` moves it). `brokkr` is built by
-the `gyc` that `[compiler]` pins, with the toolchain `YMIR_VERSION` records. It links
+`brokkr` is a target of the root `gyllir.toml`, linking its `ymirc` path target, the package
+`../ymirc/`. It is built by the compiler of that manifest, with the toolchain `YMIR_VERSION` records. It links
 `libLLVM-21` (`apt install llvm-21-dev`).
 
 ```sh
