@@ -1,0 +1,185 @@
+in manager;
+
+use brokkr::{codegen, error, llvm};
+use brokkr::driver::{arguments, linker};
+
+use ymirc::errors;
+use ymirc::global::common;
+use ymirc::lint::serialize;
+use ymirc::utils::format;
+
+use std::{concurrency, fs, io};
+
+/**
+ * Runs what the command line of brokkr asks: a compilation, a link, or the C compiler on C sources
+ */
+pub class BrokkrManager {
+
+    let _options: BrokkrOptions;
+
+    /**
+     * @params:
+     *    - args: the command line
+     * @warning: exits when the command line is malformed, or only asks for the help or the version
+     */
+    pub self (args: [[c8]])
+        with _options = BrokkrArgumentParser().parse(args)
+    {}
+
+    /**
+     * Run the command line, and exit with a failure status if it fails
+     */
+    pub fn run(self) {
+        if self._options.ccArgs.len != 0us {
+            self.compileC();
+        } else if self._options.files.len == 0us {
+            self.linker().link(copy [], self._options.output);
+        } else {
+            self.compile();
+        }
+    } catch {
+        err: &BackendError => { self.fail("brokkr: " ~ err.msg); }
+        err: &FsError => { self.fail("brokkr: " ~ err.msg); }
+        err: &ErrorMsg => { self.fail(ymirc::utils::format::format("%", err)); }
+    }
+
+    /**
+     * Compile the files of the command line, and write what it asks for
+     * @throws:
+     *    - BackendError: if LLVM fails, or the YIL has nodes brokkr does not lower yet
+     *    - FsError: if a directory of the frontend cannot be created
+     *    - ErrorMsg: if a file does not compile
+     */
+    fn compile(self)
+        throws BackendError, FsError, ErrorMsg
+    {
+        let opts = self._options;
+        let dmut tgt = copy Target(opts.triple, opts.optLevel);
+        frontend::configure(tgt,
+                            prefix-> opts.prefix,
+                            includes-> opts.includes,
+                            versions-> opts.versions,
+                            modules-> opts.modules,
+                            yilDir-> opts.yilDir,
+                            depsDir-> opts.depsDir,
+                            docFile-> opts.docFile,
+                            debug-> opts.debug,
+                            standalone-> opts.standalone,
+                            unittest-> opts.unittest,
+                            coverage-> opts.coverage,
+                            verbose-> opts.verbose,
+                            optLevel-> opts.optLevel);
+
+        let dmut gen = copy Generator(alias tgt, opts.files[0]);
+        let mut importer = serialize::YILImporter();
+        let mut toClean: [[c8]] = [];
+        for f in opts.files {
+            if frontend::isYIL(f) {
+                if opts.exportYIL() {
+                    toClean ~= [f];
+                } else {
+                    frontend::importYIL(ref importer, f);
+                }
+            } else {
+                let nodes = frontend::parse(f);
+                if !opts.exportYIL() && !opts.syntaxOnly {
+                    gen:.generateAll(nodes);
+                }
+            }
+        }
+
+        if toClean.len != 0us {
+            frontend::cleanYIL(toClean);
+        }
+
+        if !importer.isEmpty() {
+            gen:.generateAll(importer.getNodes());
+        }
+
+        if opts.exportYIL() || opts.syntaxOnly {
+            return;
+        }
+
+        if gen.unsupported.len != 0us {
+            if opts.emitLLVM {
+                gen.printTo(opts.output);
+            }
+
+            for u in gen.unsupported {
+                eprintln("brokkr: not supported yet: ", u);
+            }
+
+            etc::c::process::_yrt_exit(1i32);
+        }
+
+        gen.verify();
+        tgt.optimize(gen.llvmModule);
+        if opts.emitLLVM {
+            gen.printTo(opts.output);
+        }
+
+        if opts.link() {
+            self.linkExecutable(tgt, gen.llvmModule);
+        } else if !opts.emitLLVM {
+            tgt.emit(gen.llvmModule, opts.output, asm-> opts.emitAsm);
+        }
+    }
+
+    /**
+     * Emit the module to a temporary object file, and link it into the output
+     * @throws:
+     *    - BackendError: if the object cannot be emitted or linked
+     */
+    fn linkExecutable(self, tgt: &Target, m: LLVMModuleRef)
+        throws BackendError
+    {
+        let tmp = tempDirectory(prefix-> "brokkr-");
+        {
+            tgt.emit(m, tmp.push("main.o").toStr(), asm-> false);
+            self.linker().link(copy [tmp.push("main.o").toStr()], self._options.output);
+        } catch {
+            err: &BackendError => {
+                removeDir(tmp, recursive-> true);
+                throw err;
+            }
+        }
+
+        removeDir(tmp, recursive-> true);
+    } catch {
+        err: &BackendError => { throw err; }
+        err: &FsError => { throw copy BackendError(err.msg); }
+    }
+
+    /**
+     * @returns: the linker of the objects and libraries of the command line, with the midgard of brokkr
+     */
+    fn linker(self)-> &Linker {
+        copy Linker(common::MIDGARD_VERSION,
+                    debug-> self._options.debug,
+                    noMidgard-> self._options.noMidgard,
+                    inputs-> self._options.linkerArgs,
+                    unittest-> self._options.unittest)
+    }
+
+    /**
+     * Compile C sources with the C compiler, as gyc does, and exit with its status
+     */
+    fn compileC(self) {
+        let dmut proc = copy SubProcess("cc", self._options.ccArgs);
+        {
+            proc:.start(redirect-> false);
+        } catch {
+            _ => { self.fail("brokkr: cannot run cc"); }
+        }
+
+        etc::c::process::_yrt_exit(proc:.waitBlocking());
+    }
+
+    /**
+     * Print `msg` on the error output, and exit with a failure status
+     */
+    fn fail(self, msg: [c8]) {
+        eprintln(msg);
+        etc::c::process::_yrt_exit(1i32);
+    }
+}
