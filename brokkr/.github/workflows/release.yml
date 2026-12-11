@@ -1,0 +1,132 @@
+name: Release
+
+# Manual: builds, tests and publishes brokkr_<version>_amd64.deb as a GitHub release asset. The tag
+# is a bare <version> (no leading `v`), read from the `version` key of gyllir.toml - bump it
+# (bump-patch/minor/major.yml) before dispatching this again. Fails instead of overwriting if the
+# version has already been released. The toolchain it is built with is YMIR_VERSION's.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      # fetch-depth: 0 so the changelog step below has the history and the tags it walks.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup-gh
+
+      - name: Compute versions and tag name
+        id: version
+        run: |
+          set -euo pipefail
+          . ./YMIR_VERSION
+          GCC_MAJOR="${GCC_VERSION%%.*}"
+          BROKKR_VERSION="$(bash .github/scripts/brokkr-version.sh)"
+          {
+            echo "brokkr_version=${BROKKR_VERSION}"
+            echo "tag_name=${BROKKR_VERSION}"
+            echo "gyc_version=${GYC_VERSION}"
+            echo "gcc_version=${GCC_VERSION}"
+            echo "gcc_major=${GCC_MAJOR}"
+            echo "gyc_asset=gyc-${GCC_MAJOR}_${GYC_VERSION}_amd64.deb"
+            echo "gyllir_version=${GYLLIR_VERSION}"
+            echo "gyllir_asset=gyllir_${GYLLIR_VERSION}_amd64.deb"
+            echo "midgard_version=${MIDGARD_VERSION}"
+            echo "llvm_version=${LLVM_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Ensure this version has not already been released
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists - bump the version in gyllir.toml before releasing again."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists on origin (with no matching release) - bump the version in gyllir.toml before releasing again."
+            exit 1
+          fi
+
+      # The release body: the build provenance line, then one entry per pull request merged
+      # since the previous release (grouped by the `[kind]` of its title), then a compare link.
+      - name: Build release notes
+        env:
+          TAG: ${{ steps.version.outputs.tag_name }}
+          BROKKR_VERSION: ${{ steps.version.outputs.brokkr_version }}
+          GYC_VERSION: ${{ steps.version.outputs.gyc_version }}
+          GCC_VERSION: ${{ steps.version.outputs.gcc_version }}
+          MIDGARD_VERSION: ${{ steps.version.outputs.midgard_version }}
+          LLVM_VERSION: ${{ steps.version.outputs.llvm_version }}
+        run: |
+          set -euo pipefail
+
+          BASE="$(bash .github/scripts/changelog.sh --print-base)"
+
+          {
+            echo "brokkr ${BROKKR_VERSION}, built with gyc ${GYC_VERSION} (gcc ${GCC_VERSION}) against midgard ${MIDGARD_VERSION} and LLVM ${LLVM_VERSION} @ ${GITHUB_SHA}."
+            echo
+            if [ -n "$BASE" ]; then
+              echo "## What's changed since ${BASE}"
+            else
+              echo "## What's changed"
+            fi
+            echo
+            bash .github/scripts/changelog.sh --since "$BASE"
+            if [ -n "$BASE" ]; then
+              echo
+              echo "**Full changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${BASE}...${TAG}"
+            fi
+          } > "${RUNNER_TEMP}/release-notes.md"
+
+          cat "${RUNNER_TEMP}/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/setup-buildx-action@v4
+
+      # The Dockerfile's `package` stage builds brokkr in release, runs its tests, then stages the
+      # executable into a .deb: a version whose tests fail is never published.
+      - name: Build, test, and package
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: package
+          push: false
+          load: true
+          tags: brokkr-release-build:latest
+          build-args: |
+            GYC_RELEASE_TAG=${{ steps.version.outputs.gyc_version }}
+            GYC_ASSET=${{ steps.version.outputs.gyc_asset }}
+            GYLLIR_RELEASE_TAG=${{ steps.version.outputs.gyllir_version }}
+            GYLLIR_ASSET=${{ steps.version.outputs.gyllir_asset }}
+            LLVM_VERSION=${{ steps.version.outputs.llvm_version }}
+            GCC_MAJOR_VERSION=${{ steps.version.outputs.gcc_major }}
+            MIDGARD_VERSION=${{ steps.version.outputs.midgard_version }}
+            BROKKR_VERSION_NUMBER=${{ steps.version.outputs.brokkr_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract .deb
+        env:
+          BROKKR_VERSION: ${{ steps.version.outputs.brokkr_version }}
+        run: |
+          CID="$(docker create brokkr-release-build:latest)"
+          docker cp "${CID}:/brokkr_${BROKKR_VERSION}_amd64.deb" "./brokkr_${BROKKR_VERSION}_amd64.deb"
+          docker rm "${CID}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag_name }}
+        run: |
+          gh release create "$TAG" \
+            --target "${{ github.sha }}" \
+            --title "Release $TAG" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md" \
+            "brokkr_${TAG}_amd64.deb"

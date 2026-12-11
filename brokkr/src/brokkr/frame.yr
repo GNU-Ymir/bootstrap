@@ -1,0 +1,1275 @@
+in frame;
+
+use brokkr::{abi, arg_info, generator, llvm, region, signature, target};
+
+use ymirc::lexing::keys;
+use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
+
+use std::{conv, format};
+
+/**
+ * Lowers the body of a frame into the basic blocks of an LLVM function. The variables live in the
+ * stack slots of the entry block, and the lvalues of YIL are lowered to addresses.
+ */
+pub class FrameGenerator {
+
+    prv {
+        let dmut _gen: &Generator;
+
+        let _target: &Target;
+
+        let _fn: LLVMValueRef;
+
+        let dmut _abi: &Abi;
+
+        let _sig: &Signature;
+
+        // The builder of the instructions
+        let _builder: LLVMBuilderRef;
+
+        // The builder of the stack slots, inserting at the end of the entry block
+        let _slots: LLVMBuilderRef;
+
+        // The stack slots of the variables, by YIL id
+        let mut _vars: [usize => mut LLVMValueRef] = copy [];
+
+        // The LLVM type of the stack slots, by YIL id, the one of the declaration being the type of every use of the variable
+        let mut _varTypes: [usize => mut LLVMTypeRef] = copy [];
+
+        // The blocks of the labels, by YIL id
+        let mut _labels: [usize => mut LLVMBasicBlockRef] = copy [];
+
+        // The try parts being lowered, the innermost last
+        let mut _regions: [&Region] = copy [];
+
+        // The exceptions caught by the catch parts being lowered, the innermost last
+        let mut _catches: [LLVMValueRef] = copy [];
+
+        // The stack slots holding the exception in flight, created with the first landing pad
+        let mut _exnSlot: LLVMValueRef = null;
+
+        let mut _selSlot: LLVMValueRef = null;
+
+        // The block continuing the unwinding out of the function
+        let mut _resume: LLVMBasicBlockRef = null;
+
+        let mut _hasPersonality: bool = false;
+    }
+
+    /**
+     * @params:
+     *    - gen: the generator of the module
+     *    - fn_: the function declared for the frame
+     *    - sig: the passing of its parameters and result
+     */
+    pub self (dmut gen: &Generator, tgt: &Target, fn_: LLVMValueRef, sig: &Signature)
+        with _gen = alias gen
+        , _target = tgt
+        , _fn = fn_
+        , _abi = copy Abi(alias gen, tgt)
+        , _sig = sig
+        , _builder = LLVMCreateBuilderInContext(gen.llvmContext)
+        , _slots = LLVMCreateBuilderInContext(gen.llvmContext)
+    {}
+
+    /**
+     * Lower the body of a frame into the function
+     */
+    pub fn generate(mut self, frame: &YILFrame) {
+        let ctx = self._gen.llvmContext;
+        let entry = LLVMAppendBasicBlockInContext(ctx, self._fn, "entry".toStringZ());
+        let body = LLVMAppendBasicBlockInContext(ctx, self._fn, "body".toStringZ());
+        LLVMPositionBuilderAtEnd(self._slots, entry);
+        LLVMPositionBuilderBefore(self._slots, LLVMBuildBr(self._slots, body));
+        LLVMPositionBuilderAtEnd(self._builder, body);
+
+        for i, p in frame.params {
+            let info = self._sig.args[i];
+            let t = self._gen:.lowerType(p.type);
+            if info.kind == ArgKind::MEMORY {
+                self._vars[p.id] = LLVMGetParam(self._fn, info.first);
+                self._varTypes[p.id] = t;
+            } else if info.kind == ArgKind::COERCE {
+                let slot = self.slot(self._abi.combine(info.pieces), p.name);
+                self.storePieces(slot, info);
+                self._vars[p.id] = slot;
+                self._varTypes[p.id] = t;
+            } else {
+                let slot = self.slot(t, p.name);
+                if info.kind == ArgKind::DIRECT {
+                    LLVMBuildStore(self._builder, LLVMGetParam(self._fn, info.first), slot);
+                }
+
+                self._vars[p.id] = slot;
+                self._varTypes[p.id] = t;
+            }
+        }
+
+        self:.instr(frame.body);
+        self:.finish(frame.retType);
+
+        LLVMDisposeBuilder(self._builder);
+        LLVMDisposeBuilder(self._slots);
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================        INSTRS         ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    fn instr(mut self, i: &YILInstr) {
+        match i {
+            a: &YILAffect => { self:.affect(a); }
+            b: &YILBlock => {
+                for x in b.instrs {
+                    self:.instr(x);
+                }
+            }
+            c: &YILCall => { self:.value(c.content); }
+            c: &YILCondJmp => {
+                let cond = self.toBool(self:.value(c.cond));
+                let then = self:.jumpTarget(c.then);
+                let else_ = self:.jumpTarget(c.else_);
+                LLVMBuildCondBr(self._builder, cond, then, else_);
+                self:.startBlock("dead");
+            }
+            g: &YILGoto => {
+                LLVMBuildBr(self._builder, self:.jumpTarget(g.label));
+                self:.startBlock("dead");
+            }
+            l: &YILLabel => {
+                let bb = self:.labelBlock(l);
+                if !self.terminated() {
+                    LLVMBuildBr(self._builder, bb);
+                }
+
+                LLVMPositionBuilderAtEnd(self._builder, bb);
+            }
+            r: &YILReturn => { self:.ret(r); }
+            t: &YILTryCatch => { self:.tryCatch(t); }
+            t: &YILTryFinally => { self:.tryFinally(t); }
+            v: &YILVarDecl => {
+                let t = self._gen:.lowerType(v.type);
+                self._vars[v.id] = self.slot(t, v.name);
+                self._varTypes[v.id] = t;
+            }
+            _ => { self._gen:.unsupport(i.__typeinfo__.name); }
+        }
+    }
+
+    fn affect(mut self, a: &YILAffect) {
+        let addr = self:.address(a.left);
+        let right = self:.valueAs(a.right, a.left.type);
+        if right == null {
+            return;
+        }
+
+        let target = self._gen:.lowerType(a.left.type);
+        let stored = self:.convert(right, a.right.type, a.left.type);
+        if LLVMTypeOf(stored) == target {
+            LLVMBuildStore(self._builder, stored, addr);
+        } else {
+            let tmp = self.slot(LLVMTypeOf(stored), "aff");
+            LLVMBuildStore(self._builder, stored, tmp);
+            let size = LLVMConstInt(self.sizeType(), self._target.sizeOf(target), 0i32);
+            LLVMBuildMemCpy(self._builder, addr, 1u32, tmp, 1u32, size);
+        }
+    }
+
+    fn ret(mut self, r: &YILReturn) {
+        let res = match r.value {
+            YILUnit() => { null }
+            v: _ => { self:.value(v) }
+        };
+
+        self:.runCleanups(0us);
+
+        let info = self._sig.ret;
+        if res == null || info.kind == ArgKind::IGNORE {
+            LLVMBuildRetVoid(self._builder);
+        } else if info.kind == ArgKind::MEMORY {
+            LLVMBuildStore(self._builder, self.reinterpret(res, info.type), LLVMGetParam(self._fn, 0u32));
+            LLVMBuildRetVoid(self._builder);
+        } else if info.kind == ArgKind::COERCE {
+            LLVMBuildRet(self._builder, self.loadPieces(self.reinterpret(res, info.type), info));
+        } else {
+            LLVMBuildRet(self._builder, self.reinterpret(res, info.type));
+        }
+
+        self:.startBlock("dead");
+    }
+
+    /**
+     * Store the registers of a coerced parameter into `slot`
+     */
+    fn storePieces(self, slot: LLVMValueRef, info: &ArgInfo) {
+        if info.pieces.len == 1us {
+            LLVMBuildStore(self._builder, LLVMGetParam(self._fn, info.first), slot);
+            return;
+        }
+
+        let mut agg = LLVMGetUndef(self._abi.combine(info.pieces));
+        for i, _ in info.pieces {
+            agg = LLVMBuildInsertValue(self._builder, agg, LLVMGetParam(self._fn, info.first + cast!u32(i)), cast!u32(i), self.noName());
+        }
+
+        LLVMBuildStore(self._builder, agg, slot);
+    }
+
+    /**
+     * @returns: the registers of a coerced value, as one LLVM value
+     */
+    fn loadPieces(self, v: LLVMValueRef, info: &ArgInfo)-> LLVMValueRef {
+        let combined = self._abi.combine(info.pieces);
+        let slot = self.slot(combined, "pieces");
+        LLVMBuildStore(self._builder, v, slot);
+        LLVMBuildLoad2(self._builder, combined, slot, self.noName())
+    }
+
+    /**
+     * Terminate the last block of the function, a frame may end without a return
+     */
+    fn finish(mut self, ret: &YILType) {
+        if self.terminated() {
+            return;
+        }
+
+        match ret {
+            YILVoid() => { LLVMBuildRetVoid(self._builder); }
+            _ => { LLVMBuildUnreachable(self._builder); }
+        }
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================        VALUES         ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the rvalue of `v`, null when it is void
+     */
+    fn value(mut self, v: &YILValue)-> LLVMValueRef {
+        match v {
+            i: &YILIntValue => { return self:.intValue(i); }
+            f: &YILFloatValue => { return self:.floatValue(f); }
+            b: &YILBinaryValue => { return self:.binary(b); }
+            u: &YILUnaryValue => { return self:.unary(u); }
+            c: &YILCastValue => { return self:.convert(self:.value(c.value), c.value.type, c.type); }
+            c: &YILNameCallValue => { return self:.nameCall(c); }
+            c: &YILPtrCallValue => { return self:.ptrCall(c); }
+            a: &YILAddrValue => { return self:.address(a.value); }
+            t: &YILTupleValue => { return self:.tupleValue(t); }
+            a: &YILArrayValue => { return self:.arrayValue(a); }
+            s: &YILStringValue => { return self:.load(s); }
+            YILUnit() => { return null; }
+            b: &YILBeginCatch => { return self:.beginCatch(b); }
+            YILVar() => { return self:.load(v); }
+            YILFieldValue() => { return self:.load(v); }
+            YILArrayAccessValue() => { return self:.load(v); }
+            YILUnrefValue() => { return self:.load(v); }
+            _ => {
+                self._gen:.unsupport(v.__typeinfo__.name);
+                return self:.undef(v.type);
+            }
+        }
+    }
+
+    /**
+     * @returns: `v` as a value of `to`, a string literal being the address of its text when a pointer is expected
+     */
+    fn valueAs(mut self, v: &YILValue, to: &YILType)-> LLVMValueRef {
+        match v {
+            YILStringValue() => {
+                match to {
+                    YILPointer() => { return self:.address(v); }
+                    _ => {}
+                }
+            }
+            YILIntValue() => {
+                match to {
+                    YILPointer() => {
+                        match v.type {
+                            YILPointer() => {}
+                            _ => { return self:.convert(self:.value(v), v.type, to); }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        self:.value(v)
+    }
+
+    fn load(mut self, v: &YILValue)-> LLVMValueRef {
+        match v.type {
+            YILVoid() => { return null; }
+            _ => {}
+        }
+
+        LLVMBuildLoad2(self._builder, self:.loadType(v), self:.address(v), self.noName())
+    }
+
+    /**
+     * @returns: the LLVM type held at the address of `v`, the one of the declaration for a variable
+     */
+    fn loadType(mut self, v: &YILValue)-> LLVMTypeRef {
+        match v {
+            x: &YILVar => {
+                if x.id != 0us {
+                    if let Ok(t) = self._varTypes[x.id] {
+                        return t;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        self._gen:.lowerType(v.type)
+    }
+
+    fn undef(mut self, t: &YILType)-> LLVMValueRef {
+        match t {
+            YILVoid() => { null }
+            _ => { LLVMGetUndef(self._gen:.lowerType(t)) }
+        }
+    }
+
+    fn intValue(mut self, i: &YILIntValue)-> LLVMValueRef {
+        let t = self._gen:.lowerType(i.type);
+        match i.type {
+            YILPointer() => {
+                let n = LLVMConstInt(self.sizeType(), i.value.toN!{u64} (), 0i32);
+                return LLVMBuildIntToPtr(self._builder, n, t, self.noName());
+            }
+            _ => {}
+        }
+
+        if self.signed(i.type) {
+            LLVMConstInt(t, cast!u64(i.value.toN!{i64} ()), 1i32)
+        } else {
+            LLVMConstInt(t, i.value.toN!{u64} (), 0i32)
+        }
+    }
+
+    fn floatValue(mut self, f: &YILFloatValue)-> LLVMValueRef {
+        let bf = f.value;
+        let text = if bf.isNan { "nan" } else if bf.isPositiveInf { "inf" } else if bf.isNegativeInf { "-inf" } else { bf.toHexString() };
+        LLVMConstRealOfStringAndSize(self._gen:.lowerType(f.type), text.ptr, cast!u32(text.len))
+    }
+
+    fn tupleValue(mut self, t: &YILTupleValue)-> LLVMValueRef {
+        let tt = self._gen:.lowerType(t.type);
+        let tuple = match t.type {
+            x: &YILTuple => { x }
+            _ => { return self:.undef(t.type); }
+        };
+
+        if tuple.isUnion {
+            let slot = self.slot(tt, "union");
+            for i, v in t.values {
+                let field = self:.valueAs(v, tuple.inners[self.fieldIndex(tuple, if i < t.fieldNames.len { t.fieldNames[i] } else { "" }, i)]);
+                if field != null {
+                    LLVMBuildStore(self._builder, field, slot);
+                }
+            }
+
+            return LLVMBuildLoad2(self._builder, tt, slot, self.noName());
+        }
+
+        let mut res = LLVMGetUndef(tt);
+        for i, v in t.values {
+            let index = self.fieldIndex(tuple, if i < t.fieldNames.len { t.fieldNames[i] } else { "" }, i);
+            let field = self:.valueAs(v, tuple.inners[index]);
+            if field != null {
+                res = LLVMBuildInsertValue(self._builder, res, field, cast!u32(index), self.noName());
+            }
+        }
+
+        res
+    }
+
+    fn arrayValue(mut self, a: &YILArrayValue)-> LLVMValueRef {
+        let mut res = LLVMGetUndef(self._gen:.lowerType(a.type));
+        let inner = match a.type {
+            x: &YILArray => { x.inner }
+            _ => { a.type }
+        };
+
+        for i, v in a.value {
+            res = LLVMBuildInsertValue(self._builder, res, self:.valueAs(v, inner), cast!u32(i), self.noName());
+        }
+
+        res
+    }
+
+    fn nameCall(mut self, c: &YILNameCallValue)-> LLVMValueRef {
+        let bits = self.countBits(c.funcName);
+        if bits != "" && c.params.len == 1us {
+            return self:.countCall(bits, c);
+        }
+
+        let sig = self._abi:.signature(c.type, copy [p.type for p in c.params]);
+
+        let callee = self._gen:.function(c.funcName, sig.fnType);
+
+        self:.call(sig, callee, c.params, c.type)
+    }
+
+    /**
+     * @returns: the intrinsic counting the bits of the GCC builtin `name` (clz, ctz and their l and ll variants), empty if `name` is not one
+     */
+    fn countBits(self, name: [c8])-> [c8] {
+        if name == "clz" || name == "clzl" || name == "clzll" || name == "__builtin_clz" || name == "__builtin_clzl" || name == "__builtin_clzll" {
+            return "llvm.ctlz";
+        }
+
+        if name == "ctz" || name == "ctzl" || name == "ctzll" || name == "__builtin_ctz" || name == "__builtin_ctzl" || name == "__builtin_ctzll" {
+            return "llvm.cttz";
+        }
+
+        ""
+    }
+
+    /**
+     * Call the intrinsic `intrinsic` on the integer parameter of `c`, the result being an i32 as the one of the builtins is
+     */
+    fn countCall(mut self, intrinsic: [c8], c: &YILNameCallValue)-> LLVMValueRef {
+        let arg = self:.value(c.params[0]);
+        let types = copy [LLVMTypeOf(arg)];
+        let id = LLVMLookupIntrinsicID(intrinsic.toStringZ(), intrinsic.len);
+        let decl = LLVMGetIntrinsicDeclaration(self._gen.llvmModule, id, types.ptr, 1us);
+        let args = copy [arg, LLVMConstInt(LLVMIntTypeInContext(self._gen.llvmContext, 1u32), 0u64, 0i32)];
+        let res = LLVMBuildCall2(self._builder, LLVMGlobalGetValueType(decl), decl, args.ptr, 2u32, self.noName());
+        self.resize(res, false, self._gen:.lowerType(c.type))
+    }
+
+    fn ptrCall(mut self, c: &YILPtrCallValue)-> LLVMValueRef {
+        let ptr = self:.convert(self:.value(c.funcPtr), c.funcPtr.type, copy YILPointer(copy YILVoid()));
+        let sig = self._abi:.signature(c.type, copy [p.type for p in c.params]);
+        self:.call(sig, ptr, c.params, c.type)
+    }
+
+    /**
+     * Call `callee`, passing the arguments and receiving the result the way its signature says
+     */
+    fn call(mut self, sig: &Signature, callee: LLVMValueRef, params: [&YILValue], retType: &YILType)-> LLVMValueRef {
+        let mut args: [LLVMValueRef] = [];
+        let mut result: LLVMValueRef = null;
+        if sig.ret.kind == ArgKind::MEMORY {
+            result = self.slot(sig.ret.type, "ret");
+            args ~= [result];
+        }
+
+        for i, p in params {
+            let info = sig.args[i];
+            let v = self:.value(p);
+            if v == null || info.kind == ArgKind::IGNORE {
+                continue;
+            }
+
+            if info.kind == ArgKind::DIRECT {
+                args ~= [v];
+            } else if info.kind == ArgKind::MEMORY {
+                let copy_ = self.slot(info.type, "arg");
+                LLVMBuildStore(self._builder, v, copy_);
+                args ~= [copy_];
+            } else {
+                let slot = self.slot(self._abi.combine(info.pieces), "arg");
+                LLVMBuildStore(self._builder, v, slot);
+                let combined = LLVMBuildLoad2(self._builder, self._abi.combine(info.pieces), slot, self.noName());
+                if info.pieces.len == 1us {
+                    args ~= [combined];
+                } else {
+                    for k, _ in info.pieces {
+                        args ~= [LLVMBuildExtractValue(self._builder, combined, cast!u32(k), self.noName())];
+                    }
+                }
+            }
+        }
+
+        let res = self:.emitCall(sig.fnType, callee, args);
+        self._abi.annotateCall(res, sig);
+
+        if sig.ret.kind == ArgKind::MEMORY {
+            return LLVMBuildLoad2(self._builder, sig.ret.type, result, self.noName());
+        } else if sig.ret.kind == ArgKind::COERCE {
+            let slot = self.slot(self._abi.combine(sig.ret.pieces), "res");
+            LLVMBuildStore(self._builder, res, slot);
+            return LLVMBuildLoad2(self._builder, sig.ret.type, slot, self.noName());
+        } else if sig.ret.kind == ArgKind::IGNORE {
+            return null;
+        }
+
+        match retType {
+            YILVoid() => { null }
+            _ => { res }
+        }
+    }
+
+    /**
+     * Call `callee`, as an invoke when the call is in a try part
+     */
+    fn emitCall(mut self, fnType: LLVMTypeRef, callee: LLVMValueRef, args: [LLVMValueRef])-> LLVMValueRef {
+        if self._regions.len == 0us {
+            return LLVMBuildCall2(self._builder, fnType, callee, args.ptr, cast!u32(args.len), self.noName());
+        }
+
+        let cont = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "cont".toStringZ());
+        let res = LLVMBuildInvoke2(self._builder, fnType, callee, args.ptr, cast!u32(args.len), cont, self._regions[self._regions.len - 1us].lpad, self.noName());
+        LLVMPositionBuilderAtEnd(self._builder, cont);
+        res
+    }
+
+    /**
+     * @returns: the exception being caught, as the function of the catch gets it from the runtime
+     */
+    fn beginCatch(mut self, b: &YILBeginCatch)-> LLVMValueRef {
+        let ptr = self.pointerType();
+        let params = copy [ptr];
+        let fnType = LLVMFunctionType(ptr, params.ptr, 1u32, 0i32);
+        let callee = self._gen:.function(b.name, fnType);
+
+        let exc = if self._catches.len == 0us { LLVMConstNull(ptr) } else { self._catches[self._catches.len - 1us] };
+        self:.emitCall(fnType, callee, copy [exc])
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================       EXCEPTIONS      ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Lower a try / catch, every exception being caught and its type tested by the catch part
+     */
+    fn tryCatch(mut self, t: &YILTryCatch) {
+        let ctx = self._gen.llvmContext;
+        let lpad = LLVMAppendBasicBlockInContext(ctx, self._fn, "lpad".toStringZ());
+        let handler = LLVMAppendBasicBlockInContext(ctx, self._fn, "catch".toStringZ());
+        let after = LLVMAppendBasicBlockInContext(ctx, self._fn, "endtry".toStringZ());
+        self:.landingPad(lpad, handler, false);
+
+        self._regions ~= [copy Region(lpad, handler, self.labelIds(t.tryPart), copy [], true)];
+        for i in t.tryPart {
+            self:.instr(i);
+        }
+
+        self._regions = self.outerRegions(self._regions.len - 1us);
+        if !self.terminated() {
+            LLVMBuildBr(self._builder, after);
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, handler);
+        self._catches ~= [LLVMBuildLoad2(self._builder, self.pointerType(), self:.exnSlot(), self.noName())];
+        for i in t.catchPart {
+            self:.instr(i);
+        }
+
+        self._catches = copy [c for c in self._catches[0us .. self._catches.len - 1us]];
+        if !self.terminated() {
+            LLVMBuildBr(self._builder, after);
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, after);
+    }
+
+    /**
+     * Lower a try / finally, the finally part is run when the try part is left, by a jump, a return
+     * or an exception, and the exception goes on being unwound after it
+     */
+    fn tryFinally(mut self, t: &YILTryFinally) {
+        let ctx = self._gen.llvmContext;
+        let lpad = LLVMAppendBasicBlockInContext(ctx, self._fn, "cleanup".toStringZ());
+        let handler = LLVMAppendBasicBlockInContext(ctx, self._fn, "finally".toStringZ());
+        let after = LLVMAppendBasicBlockInContext(ctx, self._fn, "endfin".toStringZ());
+        self:.landingPad(lpad, handler, true);
+
+        self._regions ~= [copy Region(lpad, handler, self.labelIds(t.tryPart), t.finPart, false)];
+        for i in t.tryPart {
+            self:.instr(i);
+        }
+
+        self._regions = self.outerRegions(self._regions.len - 1us);
+        if !self.terminated() {
+            self:.finally(t.finPart);
+            if !self.terminated() {
+                LLVMBuildBr(self._builder, after);
+            }
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, handler);
+        let exc = LLVMBuildLoad2(self._builder, self.pointerType(), self:.exnSlot(), self.noName());
+        let sel = LLVMBuildLoad2(self._builder, LLVMIntTypeInContext(ctx, 32u32), self:.selSlot(), self.noName());
+        self:.finally(t.finPart);
+        if !self.terminated() {
+            LLVMBuildStore(self._builder, exc, self:.exnSlot());
+            LLVMBuildStore(self._builder, sel, self:.selSlot());
+            LLVMBuildBr(self._builder, self:.unwindTarget());
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, after);
+    }
+
+    /**
+     * Fill `lpad` with a landing pad saving the exception, and jumping to `handler`
+     * @params:
+     *    - cleanup: true for a finally part, that runs on the way of the exceptions
+     * The exceptions an enclosing try / catch stops are caught here as well, the personality
+     * routine looking for a handler in the landing pads of the calls only.
+     */
+    fn landingPad(mut self, lpad: LLVMBasicBlockRef, handler: LLVMBasicBlockRef, cleanup: bool) {
+        self:.personality();
+        let here = LLVMGetInsertBlock(self._builder);
+        LLVMPositionBuilderAtEnd(self._builder, lpad);
+
+        let ptr = self.pointerType();
+        let fields = copy [ptr, LLVMIntTypeInContext(self._gen.llvmContext, 32u32)];
+        let lp = LLVMBuildLandingPad(self._builder, LLVMStructTypeInContext(self._gen.llvmContext, fields.ptr, 2u32, 0i32), null, 1u32, self.noName());
+        if cleanup {
+            LLVMSetCleanup(lp, 1i32);
+        }
+
+        if !cleanup || self.catching() {
+            LLVMAddClause(lp, LLVMConstNull(ptr));
+        }
+
+        LLVMBuildStore(self._builder, LLVMBuildExtractValue(self._builder, lp, 0u32, self.noName()), self:.exnSlot());
+        LLVMBuildStore(self._builder, LLVMBuildExtractValue(self._builder, lp, 1u32, self.noName()), self:.selSlot());
+        LLVMBuildBr(self._builder, handler);
+        LLVMPositionBuilderAtEnd(self._builder, here);
+    }
+
+    /**
+     * @returns: true if a try / catch being lowered stops the exceptions
+     */
+    fn catching(self)-> bool {
+        for r in self._regions {
+            if r.catches { return true; }
+        }
+
+        false
+    }
+
+    /**
+     * Name the personality routine of the runtime as the one of the function
+     */
+    fn personality(mut self) {
+        if self._hasPersonality {
+            return;
+        }
+
+        let name = "__gyc_personality_v0".toStringZ();
+        let mut p = LLVMGetNamedFunction(self._gen.llvmModule, name);
+        if p == null {
+            p = LLVMAddFunction(self._gen.llvmModule, name, LLVMFunctionType(LLVMIntTypeInContext(self._gen.llvmContext, 32u32), null, 0u32, 1i32));
+        }
+
+        LLVMSetPersonalityFn(self._fn, p);
+        self._hasPersonality = true;
+    }
+
+    /**
+     * Lower a finally part, its labels being free to be defined again by the next copy
+     */
+    fn finally(mut self, fin: [&YILInstr]) {
+        for i in fin {
+            self:.instr(i);
+        }
+
+        let defined = self.labelIds(fin);
+        let mut kept: [usize => mut LLVMBasicBlockRef] = copy [];
+        for id, bb in self._labels {
+            let mut found = false;
+            for d in defined {
+                if d == id { found = true; }
+            }
+
+            if !found {
+                kept[id] = bb;
+            }
+        }
+
+        self._labels = copy kept;
+    }
+
+    /**
+     * Run the finally parts of the try parts from the innermost one down to the `keep`th, when
+     * leaving them
+     */
+    fn runCleanups(mut self, keep: usize) {
+        let saved = copy [r for r in self._regions];
+        let mut k = saved.len;
+        while k > keep {
+            k -= 1us;
+            if saved[k].fin.len != 0us {
+                self._regions = self.outerRegions(k);
+                self:.finally(saved[k].fin);
+            }
+        }
+
+        self._regions = copy [r for r in saved];
+    }
+
+    /**
+     * @returns: the block to jump to for `l`, running the finally parts of the try parts the jump leaves
+     */
+    fn jumpTarget(mut self, l: &YILLabel)-> LLVMBasicBlockRef {
+        let target = self:.labelBlock(l);
+        let mut keep = self._regions.len;
+        while keep > 0us && !self._regions[keep - 1us].defines(l.id) {
+            keep -= 1us;
+        }
+
+        let mut leaves = false;
+        for k in keep .. self._regions.len {
+            if self._regions[k].fin.len != 0us { leaves = true; }
+        }
+
+        if !leaves {
+            return target;
+        }
+
+        let here = LLVMGetInsertBlock(self._builder);
+        let exit = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "exit".toStringZ());
+        LLVMPositionBuilderAtEnd(self._builder, exit);
+        self:.runCleanups(keep);
+        if !self.terminated() {
+            LLVMBuildBr(self._builder, target);
+        }
+
+        LLVMPositionBuilderAtEnd(self._builder, here);
+        exit
+    }
+
+    /**
+     * @returns: where an exception goes on when the innermost try part does not handle it
+     */
+    fn unwindTarget(mut self)-> LLVMBasicBlockRef {
+        if self._regions.len != 0us {
+            return self._regions[self._regions.len - 1us].handler;
+        }
+
+        if self._resume == null {
+            let here = LLVMGetInsertBlock(self._builder);
+            self._resume = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "resume".toStringZ());
+            LLVMPositionBuilderAtEnd(self._builder, self._resume);
+
+            let fields = copy [self.pointerType(), LLVMIntTypeInContext(self._gen.llvmContext, 32u32)];
+            let t = LLVMStructTypeInContext(self._gen.llvmContext, fields.ptr, 2u32, 0i32);
+            let mut exn = LLVMGetUndef(t);
+            exn = LLVMBuildInsertValue(self._builder, exn, LLVMBuildLoad2(self._builder, fields[0], self:.exnSlot(), self.noName()), 0u32, self.noName());
+            exn = LLVMBuildInsertValue(self._builder, exn, LLVMBuildLoad2(self._builder, fields[1], self:.selSlot(), self.noName()), 1u32, self.noName());
+            LLVMBuildResume(self._builder, exn);
+            LLVMPositionBuilderAtEnd(self._builder, here);
+        }
+
+        self._resume
+    }
+
+    fn exnSlot(mut self)-> LLVMValueRef {
+        if self._exnSlot == null {
+            self._exnSlot = self.slot(self.pointerType(), "exn.slot");
+        }
+
+        self._exnSlot
+    }
+
+    fn selSlot(mut self)-> LLVMValueRef {
+        if self._selSlot == null {
+            self._selSlot = self.slot(LLVMIntTypeInContext(self._gen.llvmContext, 32u32), "sel.slot");
+        }
+
+        self._selSlot
+    }
+
+    /**
+     * @returns: the `n` outermost try parts being lowered
+     */
+    fn outerRegions(self, n: usize)-> [&Region] {
+        copy [self._regions[i] for i in 0us .. n]
+    }
+
+    /**
+     * @returns: the ids of the labels defined by `instrs`
+     */
+    fn labelIds(self, instrs: [&YILInstr])-> [usize] {
+        let mut res: [usize] = [];
+        for i in instrs {
+            match i {
+                l: &YILLabel => { res ~= [l.id]; }
+                b: &YILBlock => { res ~= self.labelIds(b.instrs); }
+                c: &YILTryCatch => {
+                    res ~= self.labelIds(c.tryPart);
+                    res ~= self.labelIds(c.catchPart);
+                }
+                f: &YILTryFinally => {
+                    res ~= self.labelIds(f.tryPart);
+                    res ~= self.labelIds(f.finPart);
+                }
+                _ => {}
+            }
+        }
+
+        res
+    }
+
+    fn pointerType(self)-> LLVMTypeRef {
+        LLVMPointerTypeInContext(self._gen.llvmContext, 0u32)
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================       OPERATORS       ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    fn unary(mut self, u: &YILUnaryValue)-> LLVMValueRef {
+        let v = self:.value(u.left);
+        let b = self._builder;
+        if u.op == UnaryOperators::MINUS {
+            return if self.isFloat(u.left.type) { LLVMBuildFNeg(b, v, self.noName()) } else { LLVMBuildNeg(b, v, self.noName()) };
+        }
+
+        if u.op == UnaryOperators::NOT {
+            if self.isBoolean(u.left.type) {
+                let zero = LLVMBuildICmp(b, IntPredicate::EQ, v, LLVMConstNull(LLVMTypeOf(v)), self.noName());
+                return LLVMBuildZExt(b, zero, LLVMTypeOf(v), self.noName());
+            }
+
+            return LLVMBuildNot(b, v, self.noName());
+        }
+
+        self._gen:.unsupport(std::format::format("unary operator {}", u.op));
+        self:.undef(u.type)
+    }
+
+    fn binary(mut self, b: &YILBinaryValue)-> LLVMValueRef {
+        if b.op == BinaryOperators::DAND || b.op == BinaryOperators::DPIPE {
+            return self:.logic(b);
+        }
+
+        let left = self:.value(b.left);
+        let right = self:.value(b.right);
+        let res = match b.left.type {
+            YILPointer() => { self:.pointerBinary(b, left, right) }
+            _ => { self:.scalarBinary(b, left, right) }
+        };
+
+        if res == null {
+            self._gen:.unsupport(std::format::format("binary operator {}", b.op));
+            return self:.undef(b.type);
+        }
+
+        if LLVMTypeOf(res) == self._gen:.lowerType(b.type) {
+            return res;
+        }
+
+        self:.convert(res, copy YILInt(false, 1u32), b.type)
+    }
+
+    /**
+     * @returns: the result of an operator on numbers, converted to the widest of its operands, or
+     *   a comparison that is an i1
+     */
+    fn scalarBinary(mut self, b: &YILBinaryValue, left: LLVMValueRef, right: LLVMValueRef)-> LLVMValueRef {
+        let wide = if b.left.type.size >= b.right.type.size { b.left.type } else { b.right.type };
+        let l = self:.convert(left, b.left.type, wide);
+        let r = self:.convert(right, b.right.type, wide);
+        let signed = self.signed(wide);
+        let bd = self._builder;
+        let op = b.op;
+
+        if self.isFloat(wide) {
+            let pred = self.floatPredicate(op);
+            if pred != 0u32 { return LLVMBuildFCmp(bd, pred, l, r, self.noName()); }
+            if op == BinaryOperators::PLUS { return LLVMBuildFAdd(bd, l, r, self.noName()); }
+            if op == BinaryOperators::MINUS { return LLVMBuildFSub(bd, l, r, self.noName()); }
+            if op == BinaryOperators::STAR { return LLVMBuildFMul(bd, l, r, self.noName()); }
+            if op == BinaryOperators::DIV { return LLVMBuildFDiv(bd, l, r, self.noName()); }
+            if op == BinaryOperators::PERCENT { return LLVMBuildFRem(bd, l, r, self.noName()); }
+            return null;
+        }
+
+        let pred = self.intPredicate(op, signed);
+        if pred != 0u32 { return LLVMBuildICmp(bd, pred, l, r, self.noName()); }
+        if op == BinaryOperators::PLUS { return LLVMBuildAdd(bd, l, r, self.noName()); }
+        if op == BinaryOperators::MINUS { return LLVMBuildSub(bd, l, r, self.noName()); }
+        if op == BinaryOperators::STAR { return LLVMBuildMul(bd, l, r, self.noName()); }
+        if op == BinaryOperators::DIV { return if signed { LLVMBuildSDiv(bd, l, r, self.noName()) } else { LLVMBuildUDiv(bd, l, r, self.noName()) }; }
+        if op == BinaryOperators::PERCENT { return if signed { LLVMBuildSRem(bd, l, r, self.noName()) } else { LLVMBuildURem(bd, l, r, self.noName()) }; }
+        if op == BinaryOperators::PIPE { return LLVMBuildOr(bd, l, r, self.noName()); }
+        if op == BinaryOperators::AND { return LLVMBuildAnd(bd, l, r, self.noName()); }
+        if op == BinaryOperators::XOR { return LLVMBuildXor(bd, l, r, self.noName()); }
+        if op == BinaryOperators::LEFTD { return LLVMBuildShl(bd, l, r, self.noName()); }
+        if op == BinaryOperators::RIGHTD { return if signed { LLVMBuildAShr(bd, l, r, self.noName()) } else { LLVMBuildLShr(bd, l, r, self.noName()) }; }
+        null
+    }
+
+    /**
+     * @returns: the result of an operator on a pointer, its offsets are in bytes
+     */
+    fn pointerBinary(mut self, b: &YILBinaryValue, left: LLVMValueRef, right: LLVMValueRef)-> LLVMValueRef {
+        let bd = self._builder;
+        let op = b.op;
+        let pred = self.intPredicate(op, false);
+        if pred != 0u32 {
+            return LLVMBuildICmp(bd, pred, left, self:.convert(right, b.right.type, b.left.type), self.noName());
+        }
+
+        let wordType = self.sizeType();
+        let bytes = LLVMIntTypeInContext(self._gen.llvmContext, 8u32);
+        match b.right.type {
+            YILPointer() => {
+                if op != BinaryOperators::MINUS { return null; }
+                let l = LLVMBuildPtrToInt(bd, left, wordType, self.noName());
+                let r = LLVMBuildPtrToInt(bd, right, wordType, self.noName());
+                return LLVMBuildSub(bd, l, r, self.noName());
+            }
+            _ => {}
+        }
+
+        let mut offset = self.resize(right, self.signed(b.right.type), wordType);
+        if op == BinaryOperators::MINUS {
+            offset = LLVMBuildNeg(bd, offset, self.noName());
+        } else if op != BinaryOperators::PLUS {
+            return null;
+        }
+
+        let indices = copy [offset];
+        LLVMBuildGEP2(bd, bytes, left, indices.ptr, 1u32, self.noName())
+    }
+
+    /**
+     * Lower `&&` and `||`, the right operand is evaluated when the left one does not decide
+     */
+    fn logic(mut self, b: &YILBinaryValue)-> LLVMValueRef {
+        let ctx = self._gen.llvmContext;
+        let bd = self._builder;
+        let isAnd = b.op == BinaryOperators::DAND;
+
+        let left = self.toBool(self:.value(b.left));
+        let first = LLVMGetInsertBlock(bd);
+        let rhs = LLVMAppendBasicBlockInContext(ctx, self._fn, "rhs".toStringZ());
+        let end = LLVMAppendBasicBlockInContext(ctx, self._fn, "end".toStringZ());
+        if isAnd {
+            LLVMBuildCondBr(bd, left, rhs, end);
+        } else {
+            LLVMBuildCondBr(bd, left, end, rhs);
+        }
+
+        LLVMPositionBuilderAtEnd(bd, rhs);
+        let right = self.toBool(self:.value(b.right));
+        let last = LLVMGetInsertBlock(bd);
+        LLVMBuildBr(bd, end);
+
+        LLVMPositionBuilderAtEnd(bd, end);
+        let bit = LLVMIntTypeInContext(ctx, 1u32);
+        let phi = LLVMBuildPhi(bd, bit, self.noName());
+        let values = copy [LLVMConstInt(bit, if isAnd { 0u64 } else { 1u64 }, 0i32), right];
+        let blocks = copy [first, last];
+        LLVMAddIncoming(phi, values.ptr, blocks.ptr, 2u32);
+        LLVMBuildZExt(bd, phi, self._gen:.lowerType(b.type), self.noName())
+    }
+
+    /**
+     * @returns: the predicate of an integer comparison, 0 when `op` is not one
+     */
+    fn intPredicate(self, op: BinaryOperators, signed: bool)-> u32 {
+        if op == BinaryOperators::DEQUAL || op == BinaryOperators::IS { return IntPredicate::EQ; }
+        if op == BinaryOperators::NOT_EQUAL || op == BinaryOperators::NOT_IS { return IntPredicate::NE; }
+        if op == BinaryOperators::INF { return if signed { IntPredicate::SLT } else { IntPredicate::ULT }; }
+        if op == BinaryOperators::INF_EQUAL { return if signed { IntPredicate::SLE } else { IntPredicate::ULE }; }
+        if op == BinaryOperators::SUP { return if signed { IntPredicate::SGT } else { IntPredicate::UGT }; }
+        if op == BinaryOperators::SUP_EQUAL { return if signed { IntPredicate::SGE } else { IntPredicate::UGE }; }
+        0u32
+    }
+
+    /**
+     * @returns: the predicate of a float comparison, 0 when `op` is not one
+     */
+    fn floatPredicate(self, op: BinaryOperators)-> u32 {
+        if op == BinaryOperators::DEQUAL || op == BinaryOperators::IS { return RealPredicate::OEQ; }
+        if op == BinaryOperators::NOT_EQUAL || op == BinaryOperators::NOT_IS { return RealPredicate::UNE; }
+        if op == BinaryOperators::INF { return RealPredicate::OLT; }
+        if op == BinaryOperators::INF_EQUAL { return RealPredicate::OLE; }
+        if op == BinaryOperators::SUP { return RealPredicate::OGT; }
+        if op == BinaryOperators::SUP_EQUAL { return RealPredicate::OGE; }
+        0u32
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================       ADDRESSES       ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the address of an lvalue, a stack slot holding the value of anything else
+     */
+    fn address(mut self, v: &YILValue)-> LLVMValueRef {
+        match v {
+            x: &YILVar => { return self:.varAddress(x); }
+            f: &YILFieldValue => { return self:.fieldAddress(f); }
+            a: &YILArrayAccessValue => {
+                let arr = self._gen:.lowerType(a.value.type);
+                let indices = copy [LLVMConstNull(self.sizeType()), self:.index(a.index)];
+                return LLVMBuildGEP2(self._builder, arr, self:.address(a.value), indices.ptr, 2u32, self.noName());
+            }
+            u: &YILUnrefValue => {
+                let ptr = self:.value(u.value);
+                if LLVMGetTypeKind(LLVMTypeOf(ptr)) == TypeKind::POINTER {
+                    return ptr;
+                }
+
+                return self:.convert(ptr, u.value.type, copy YILPointer(copy YILVoid()));
+            }
+            s: &YILStringValue => { return self:.string(s); }
+            _ => {}
+        }
+
+        let res = self:.value(v);
+        if res == null {
+            return LLVMConstNull(LLVMPointerTypeInContext(self._gen.llvmContext, 0u32));
+        }
+
+        let slot = self.slot(LLVMTypeOf(res), "tmp");
+        LLVMBuildStore(self._builder, res, slot);
+        slot
+    }
+
+    fn varAddress(mut self, v: &YILVar)-> LLVMValueRef {
+        if v.id != 0us {
+            if let Ok(slot) = self._vars[v.id] {
+                return slot;
+            }
+        }
+
+        self._gen:.symbol(v)
+    }
+
+    fn fieldAddress(mut self, f: &YILFieldValue)-> LLVMValueRef {
+        let base = self:.address(f.tuple);
+        let tuple = match f.tuple.type {
+            x: &YILTuple => { x }
+            _ => {
+                self._gen:.unsupport("field of a value that is not a tuple");
+                return base;
+            }
+        };
+
+        if tuple.isUnion {
+            return base;
+        }
+
+        let index = self.fieldIndex(tuple, f.name, f.index);
+        LLVMBuildStructGEP2(self._builder, self._gen:.lowerType(tuple), base, cast!u32(index), self.noName())
+    }
+
+    /**
+     * @returns: the position of a field of a tuple, by its name when it has one
+     */
+    fn fieldIndex(self, tuple: &YILTuple, name: [c8], index: usize)-> usize {
+        if name.len != 0us {
+            for i, n in tuple.fieldNames {
+                if n == name { return i; }
+            }
+        }
+
+        index
+    }
+
+    fn index(mut self, i: &YILValue)-> LLVMValueRef {
+        self.resize(self:.value(i), self.signed(i.type), self.sizeType())
+    }
+
+    /**
+     * @returns: the address of a private constant holding a string literal
+     */
+    fn string(mut self, s: &YILStringValue)-> LLVMValueRef {
+        self._gen:.stringGlobal(s)
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================      CONVERSIONS      ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: `v`, of the YIL type `from`, as a value of the YIL type `to`
+     */
+    fn convert(mut self, v: LLVMValueRef, declared: &YILType, to: &YILType)-> LLVMValueRef {
+        if v == null {
+            return null;
+        }
+
+        let from = match declared {
+            YILPointer() => { declared }
+            _ => {
+                if LLVMGetTypeKind(LLVMTypeOf(v)) == 12u32 { copy YILPointer(copy YILVoid()) } else { declared }
+            }
+        };
+
+        let t = self._gen:.lowerType(to);
+        let b = self._builder;
+        match to {
+            YILVoid() => { return null; }
+            YILInt() => {
+                match from {
+                    YILInt() => { return self.resize(v, self.signed(from), t); }
+                    YILFloat() => {
+                        return if self.signed(to) { LLVMBuildFPToSI(b, v, t, self.noName()) } else { LLVMBuildFPToUI(b, v, t, self.noName()) };
+                    }
+                    YILPointer() => { return LLVMBuildPtrToInt(b, v, t, self.noName()); }
+                    _ => {}
+                }
+            }
+            YILFloat() => {
+                match from {
+                    YILInt() => {
+                        return if self.signed(from) { LLVMBuildSIToFP(b, v, t, self.noName()) } else { LLVMBuildUIToFP(b, v, t, self.noName()) };
+                    }
+                    YILFloat() => {
+                        if from.size == to.size { return v; }
+                        return if from.size < to.size { LLVMBuildFPExt(b, v, t, self.noName()) } else { LLVMBuildFPTrunc(b, v, t, self.noName()) };
+                    }
+                    _ => {}
+                }
+            }
+            YILPointer() => {
+                match from {
+                    YILInt() => { return LLVMBuildIntToPtr(b, self.resize(v, self.signed(from), self.sizeType()), t, self.noName()); }
+                    YILPointer() => { return v; }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        self.reinterpret(v, t)
+    }
+
+    /**
+     * @returns: the integer `v` resized to the integer type `t`
+     */
+    fn resize(self, v: LLVMValueRef, signed: bool, t: LLVMTypeRef)-> LLVMValueRef {
+        let from = LLVMGetIntTypeWidth(LLVMTypeOf(v));
+        let to = LLVMGetIntTypeWidth(t);
+        if from == to { return v; }
+        if from > to { return LLVMBuildTrunc(self._builder, v, t, self.noName()); }
+        if signed { LLVMBuildSExt(self._builder, v, t, self.noName()) } else { LLVMBuildZExt(self._builder, v, t, self.noName()) }
+    }
+
+    /**
+     * @returns: the bits of `v` as a value of the type `t`, through the stack
+     */
+    fn reinterpret(self, v: LLVMValueRef, t: LLVMTypeRef)-> LLVMValueRef {
+        let from = LLVMTypeOf(v);
+        if from == t {
+            return v;
+        }
+
+        let slot = self.slot(if self._target.sizeOf(from) >= self._target.sizeOf(t) { from } else { t }, "cast");
+        LLVMBuildStore(self._builder, v, slot);
+        LLVMBuildLoad2(self._builder, t, slot, self.noName())
+    }
+
+    /**
+     * @returns: the i1 telling if the integer `v` is not 0
+     */
+    fn toBool(self, v: LLVMValueRef)-> LLVMValueRef {
+        let t = LLVMTypeOf(v);
+        if LLVMGetTypeKind(t) == 8u32 && LLVMGetIntTypeWidth(t) == 1u32 {
+            return v;
+        }
+
+        LLVMBuildICmp(self._builder, IntPredicate::NE, v, LLVMConstNull(t), self.noName())
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================        HELPERS        ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    fn noName(self)-> *c8 {
+        "".toStringZ()
+    }
+
+    /**
+     * @returns: the integer type of a pointer
+     */
+    fn sizeType(self)-> LLVMTypeRef {
+        LLVMIntTypeInContext(self._gen.llvmContext, self._target.pointerBits())
+    }
+
+    /**
+     * @returns: a stack slot for a `t`, in the entry block
+     */
+    fn slot(self, t: LLVMTypeRef, name: [c8])-> LLVMValueRef {
+        LLVMBuildAlloca(self._slots, t, name.toStringZ())
+    }
+
+    fn terminated(self)-> bool {
+        LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(self._builder)) != null
+    }
+
+    /**
+     * Continue in a new block, the code after a terminator is not reachable but still lowered
+     */
+    fn startBlock(mut self, name: [c8]) {
+        LLVMPositionBuilderAtEnd(self._builder, LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, name.toStringZ()));
+    }
+
+    fn labelBlock(mut self, l: &YILLabel)-> LLVMBasicBlockRef {
+        if let Ok(bb) = self._labels[l.id] {
+            return bb;
+        }
+
+        let bb = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, l.name.toStringZ());
+        self._labels[l.id] = bb;
+        bb
+    }
+
+    fn signed(self, t: &YILType)-> bool {
+        match t {
+            i: &YILInt => { i.signed }
+            _ => { false }
+        }
+    }
+
+    fn isFloat(self, t: &YILType)-> bool {
+        match t {
+            YILFloat() => { true }
+            _ => { false }
+        }
+    }
+
+    /**
+     * @returns: true for the u8 the booleans are
+     */
+    fn isBoolean(self, t: &YILType)-> bool {
+        match t {
+            i: &YILInt => { !i.signed && i.size == 1u32 }
+            _ => { false }
+        }
+    }
+}
