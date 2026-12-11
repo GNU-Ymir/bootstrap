@@ -5,8 +5,9 @@
 #           (.github/scripts/stage0-version.sh), builds ymirc and brokkr: /deb/stage0, without a std
 #   stage1  that brokkr builds midgard: /deb/stage1, brokkr and midgard
 #   stage2  that one builds every target again: /deb/release, the .deb that is released
-# `test` installs the released .deb and builds the test executables of ymirc, brokkr and midgard
-# with it, which the CI runs.
+# `test` installs the stage1 .deb and builds the test executables of ymirc, brokkr and midgard with
+# it, which the CI runs: that brokkr is built from these sources already, so the tests do not wait
+# for stage2, which the CI builds as a check of its own.
 #
 # The build-args have no default on purpose - YMIR_VERSION at the repo root is the single source of
 # truth for the toolchain, and every CI workflow computes them from it. To build locally:
@@ -67,6 +68,7 @@ RUN dpkg -i /deb/stage1/*.deb \
 # The compiler output is kept in the image rather than only in the build log: a warning is
 # non-fatal in debug, which is how this stage compiles, so CI has to read them back afterwards -
 # and it must still see them when this layer comes from the cache and prints nothing.
-FROM stage2 AS test
-RUN dpkg -i /deb/release/*.deb \
+FROM stage1 AS test
+RUN dpkg -i /deb/stage1/*.deb \
+    && rm -rf ymirc/.target brokkr/.target \
     && bash -o pipefail -c '{ gyllir test ymirc --dry && gyllir test brokkr --dry && gyllir build midgard.midgard_tests; } 2>&1 | tee build.log'
