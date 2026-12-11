@@ -34,5 +34,5 @@ rewrite ymirc/src/ymirc/global/common.yr \
     -e "s/^pub lazy __YMIR_VERSION__ = \"[^\"]*\";/pub lazy __YMIR_VERSION__ = \"$SHORT\";/" \
     -e "s/^pub lazy MIDGARD_VERSION = \"[^\"]*\";/pub lazy MIDGARD_VERSION = \"$SHORT\";/"
 
-rewrite brokkr/src/brokkr/frontend.yr \
+rewrite brokkr/src/brokkr/driver/arguments.yr \
     -e "s/^pub lazy VERSION = \"[^\"]*\";/pub lazy VERSION = \"$VERSION\";/"
