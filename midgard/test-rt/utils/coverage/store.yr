@@ -1,0 +1,247 @@
+/*
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: utils::coverage::store
+ * @File: utils/coverage/store.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-07-31
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in store;
+
+use etc::c::process;
+
+use std::fs;
+use std::config;
+use std::config::json;
+use utils::coverage::conv;
+
+// Every process-local coverage file is named "{PID_FILE_PREFIX}{pid}{PID_FILE_SUFFIX}", so that
+// concurrent/successive runs of the test binary(e.g. across `--resume` sessions) each get their
+// own file instead of clobbering one another.
+pub def PID_FILE_PREFIX = ".ymir_coverage_";
+pub def PID_FILE_SUFFIX = ".json";
+
+// The merged coverage of a run, written alongside the per-process files when a report is printed,
+// with the functions that were never entered included(see `CoverageConv::fromConfigs`)
+pub def REPORT_FILE = ".ymir_coverage.json";
+
+/**
+ * Exports a `CoverageTree` into a json configuration(see `CoverageConv` to convert it for `CoverageFormat`, `CoverageLoad` to read it back)
+ * */
+pub mod CoverageStore {
+
+    /**
+     * @returns: the content of `tree`, encoded as a json configuration
+     * */
+    pub fn toConfig(tree: &CoverageTree)-> &Config {
+        let dmut root = copy Dict();
+        let dmut functions = copy Array();
+
+        for framePtr, hits in tree.frames() {
+            let info = unsafe {*framePtr};
+            functions:.push(functionToConfig(info.file, info.func, info.locations, hits));
+        }
+        root["functions"] = functions;
+        root["callTree"] = callTreeToConfig(tree);
+
+        return root;
+    }
+
+    /**
+     * @returns: the content of `rep`, encoded as a json configuration in the format of `toConfig`
+     * */
+    pub fn reportToConfig(rep: CoverageReport)-> &Config {
+        let dmut root = copy Dict();
+        let dmut functions = copy Array();
+        for fnEntry in rep.functions {
+            functions:.push(functionToConfig(fnEntry.file, fnEntry.func, fnEntry.locations, fnEntry.hits));
+        }
+
+        let dmut callTreeArr = copy Array();
+        for caller in rep.callTree {
+            let dmut calleesArr = copy Array();
+            for callee in caller.callees {
+                let dmut c = funcToConfig(callee.file, callee.func);
+                c["count"] = copy Int(cast!i64(callee.count));
+                calleesArr:.push(c);
+            }
+
+            let dmut entry = funcToConfig(caller.file, caller.func);
+            entry["callees"] = calleesArr;
+            callTreeArr:.push(entry);
+        }
+
+        root["functions"] = functions;
+        root["callTree"] = callTreeArr;
+
+        return root;
+    }
+
+    /**
+     * Export `rep` to the json file `REPORT_FILE`(created, or erased if it already existed)
+     * @throws:
+     *    - FsError: if the file could not be created/written
+     * */
+    pub fn storeReport(rep: CoverageReport)
+        throws FsError
+    {
+        let dmut file = File::create(Path(REPORT_FILE), write-> true);
+        file:.write(dump(reportToConfig(rep)));
+    }
+
+    /**
+     * Delete the file `REPORT_FILE`, if any
+     * */
+    pub fn removeReport() {
+        {
+            removeFile(Path(REPORT_FILE));
+        } catch {
+            _ => {}
+        }
+    }
+
+    /**
+     * Export `tree` to a json file at `path`(created, or erased if it already existed)
+     * @throws:
+     *    - FsError: if the file could not be created/written
+     * */
+    pub fn store(tree: &CoverageTree, path: [c8])
+        throws FsError
+    {
+        let dmut file = File::create(Path(path), write-> true);
+        file:.write(dump(toConfig(tree)));
+    }
+
+    /**
+     * @returns: the path of the per-process coverage file of the running process(see `PID_FILE_PREFIX`)
+     * */
+    pub fn pidPath()-> [c8] {
+        return pidPathOf(cast!u32(getpid()));
+    }
+
+    /**
+     * @returns: the path of the coverage file of the process whose pid is `pid`(see `pidPath`),
+     *           so a parent can address a specific worker's coverage file directly
+     * */
+    pub fn pidPathOf(pid: u32)-> [c8] {
+        return PID_FILE_PREFIX ~ std::conv::to!{[c8]} (pid) ~ PID_FILE_SUFFIX;
+    }
+
+    /**
+     * Export `tree` to this process's own coverage file(see `pidPath`), so that it can later be
+     * merged with the coverage of other(e.g. previous `--resume`) runs by `CoverageLoad::loadAll`
+     * @throws:
+     *    - FsError: if the file could not be created/written
+     * */
+    pub fn storePid(tree: &CoverageTree)
+        throws FsError
+    {
+        store(tree, pidPath());
+    }
+
+    /**
+     * Delete every per-process coverage file found by `CoverageLoad::listPidFiles`,
+     * ignoring the ones that fail to be removed
+     * */
+    pub fn removePidFiles(paths: [Path]) {
+        for path in paths {
+            {
+                removeFile(path);
+            } catch {
+                _ => {}
+            }
+        }
+    }
+
+    /**
+     * @returns: a "functions" entry, with its locations as (line, column, kind) triples
+     * */
+    fn functionToConfig(file: [c8], func: [c8], locations: [(u32, u32, u32)], hits: [u32])-> &Config {
+        let dmut fnEntry = funcToConfig(file, func);
+
+        let dmut locs = copy Array();
+        for loc in locations {
+            let (line, col, kind) = loc;
+            let dmut triple = copy Array();
+            triple:.push(copy Int(cast!i64(line)));
+            triple:.push(copy Int(cast!i64(col)));
+            triple:.push(copy Int(cast!i64(kind)));
+            locs:.push(triple);
+        }
+        fnEntry["locations"] = locs;
+
+        let dmut hitsArr = copy Array();
+        for h in hits {
+            hitsArr:.push(copy Int(cast!i64(h)));
+        }
+        fnEntry["hits"] = hitsArr;
+
+        return fnEntry;
+    }
+
+    /**
+     * @returns: a `{"file", "func"}` dictionary
+     * */
+    fn funcToConfig(file: [c8], func: [c8])-> dmut &Dict {
+        let dmut res = copy Dict();
+        res["file"] = copy Str(file);
+        res["func"] = copy Str(func);
+
+        return alias res;
+    }
+
+    /**
+     * @returns: the calling tree of `tree`, encoded as a json array of
+     *           `{"file", "func", "callees": [{"file", "func", "count"}]}`
+     * */
+    fn callTreeToConfig(tree: &CoverageTree)-> &Config {
+        let dmut callTreeArr = copy Array();
+
+        for callerPtr, callees in tree.callTree() {
+            let dmut entry = copy Dict();
+            if let Ok(cinfo) = tree.funcInfos()[callerPtr] {
+                entry["file"] = copy Str(cinfo.file);
+                entry["func"] = copy Str(cinfo.func);
+            }
+
+            let dmut calleesArr = copy Array();
+            for calleePtr, nb in callees {
+                let dmut c = copy Dict();
+                if let Ok(cinfo) = tree.funcInfos()[calleePtr] {
+                    c["file"] = copy Str(cinfo.file);
+                    c["func"] = copy Str(cinfo.func);
+                }
+                c["count"] = copy Int(cast!i64(nb));
+                calleesArr:.push(c);
+            }
+
+            entry["callees"] = calleesArr;
+            callTreeArr:.push(entry);
+        }
+
+        return callTreeArr;
+    }
+}

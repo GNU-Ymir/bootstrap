@@ -1,0 +1,269 @@
+in file;
+
+use core::concurrency;
+use std::{conv, fs, io, option};
+use std::concurrency;
+
+__test createWriteAppend {
+    let path = Path("midgard_test_create_write_append.txt");
+
+    // Create a file, and write something in it
+    {
+        let dmut file = File::create(path, write-> true);
+        file:.write("Hello World!");
+    } catch {
+        err: &FsError => { // creation failed for some reason
+            println(err);
+            assert(false);
+        }
+    }
+
+    {
+        let content = {
+            let dmut file = File::open(path);
+            file:.readAll() // read the all the content of the file
+        } catch {
+            // File does not exist or permission denied
+            FsError() => { "" } // return an empty string
+        };
+
+        assert(content == "Hello World!");
+    }
+
+    {
+        let dmut file = File::open(path, append-> true);
+        file:.write("\nAppending content");
+        // files are entities, so automatically closed when scope is exited
+    } catch {
+        // File does not exist or permission denied
+        err: &FsError => {
+            println(err);
+            assert(false);
+        }
+    }
+
+    {
+        let content = {
+            let dmut file = File::open(path);
+            file:.readAll() // read the all the content of the file
+        } catch {
+            // File does not exist or permission denied
+            FsError() => { "" } // return an empty string
+        };
+
+        assert(content == "Hello World!\nAppending content");
+    }
+
+    // seek / tell / len are 64-bit offsets
+    {
+        let (fullLen, afterSeek, restLen, rest) = {
+            let dmut file = File::open(path);
+            let l = file.len();
+            file:.seek(6u64);
+            (l, file.tell(), file.len(), file:.readAll())
+        } catch {
+            err: &FsError => {
+                println(err);
+                (0u64, 0u64, 0u64, "")
+            }
+        };
+
+        assert(fullLen == 30u64);
+        assert(afterSeek == 6u64);
+        assert(restLen == 30u64);
+        assert(rest == "World!\nAppending content");
+    }
+
+    assert(isFile(path));
+    removeFile(path);
+    assert(!isFile(path));
+
+}
+
+__test asyncReadAll {
+    let path = Path("midgard_test_async_read_all.txt");
+    let dmut content = core::types::array::allocArray!{c8} (8us * 1024us * 1024us);
+    for i in 0us .. content.len {
+        content[i] = cast!c8(cast!u8(32us + (i * 7us) % 95us));
+    }
+
+    writeFile(path, content);
+    let read = {
+        let dmut file = File::open(path);
+        let dmut h = file:.handle();
+        h:.readAll().run()
+    };
+
+    removeFile(path);
+    match read {
+        Ok(r) => assert(r == content);
+        _ => assert(false);
+    }
+}
+
+__test asyncWrite {
+    let path = Path("midgard_test_async_write.txt");
+    {
+        let dmut file = File::create(path, write-> true);
+        let dmut h = file:.handle();
+        assert(h:.write("Hello ").run().hasValue);
+        assert(h:.writeBytes(copy [87u8, 111u8, 114u8, 108u8, 100u8]).run().hasValue);
+        assert(h:.writeRaw(copy ['!'c8]).run().hasValue);
+
+        file:.seek(0u64);
+        assert(file:.readAll() == "Hello World!");
+    }
+
+    assert(readFile(path) == "Hello World!");
+    removeFile(path);
+}
+
+__test asyncOnClosedHandle {
+    let path = Path("midgard_test_async_closed.txt");
+    writeFile(path, "content");
+
+    let dmut h = copy FileHandle::open(path);
+    h:.close();
+    h:.close();
+    assert(!h.isOpen());
+
+    match h:.readAll().run() {
+        Err(FsError(code-> c)) => assert(c == FsErrorCode::FILE_CLOSED);
+        _ => assert(false);
+    }
+
+    match h:.write("x").run() {
+        Err(FsError(code-> c)) => assert(c == FsErrorCode::FILE_CLOSED);
+        _ => assert(false);
+    }
+
+    removeFile(path);
+}
+
+__test asyncNotWritable {
+    let path = Path("midgard_test_async_not_writable.txt");
+    writeFile(path, "content");
+
+    let dmut h = copy FileHandle::open(path);
+    match h:.write("x").run() {
+        Err(FsError(code-> c)) => assert(c == FsErrorCode::NOT_WRITABLE);
+        _ => assert(false);
+    }
+
+    assert(h.isOpen());
+    h:.close();
+    removeFile(path);
+}
+
+/**
+ * Open a FileHandle, read it, and close it
+ * @returns: the content of the file, and whether the handle was still open after the close
+ */
+async loadAndClose(path: Path)-> ([c8], bool)? {
+    let dmut h = {
+        copy FileHandle::open(path)
+    } catch {
+        err: &FsError => return failure!{([c8], bool)} (err);
+    };
+
+    let content = await h:.readAll();
+    h:.close();
+    match content {
+        Ok(c) => return (c, h.isOpen())?;
+        Err(err: &core::exception::Exception) => return failure!{([c8], bool)} (err);
+        _ => {}
+    }
+
+    failure!{([c8], bool)} (copy FsError(FsErrorCode::IO_ERROR, path.toStr()))
+}
+
+__test asyncOpenReadClose {
+    let path = Path("midgard_test_async_open_read_close.txt");
+    writeFile(path, "Hello World!");
+
+    match loadAndClose(path).run() {
+        Ok((content, open)) => {
+            assert(content == "Hello World!");
+            assert(!open);
+        }
+        _ => assert(false);
+    }
+
+    match loadAndClose(Path("midgard_test_async_missing.txt")).run() {
+        Err(FsError(code-> c)) => assert(c == FsErrorCode::NOT_FOUND);
+        _ => assert(false);
+    }
+
+    removeFile(path);
+}
+
+extern (C) fn mkfifo(path: *c8, mode: u32)-> i32;
+extern (C) fn unlink(path: *c8)-> i32;
+
+/**
+ * @returns: the number of file descriptors of the process open on a file whose path ends with `name`
+ */
+fn openedOn(name: [c8])-> usize {
+    let mut n = 0us;
+    {
+        for entry in readDir(Path("/proc/self/fd")) {
+            let to = { readLink(entry.path).toStr() } catch { _: &FsError => { "" } };
+            if to.len >= name.len && to[to.len - name.len .. to.len] == name {
+                n += 1us;
+            }
+        }
+    } catch {
+        _: &FsError => {}
+    }
+
+    n
+}
+
+/**
+ * Start an async read of a line of `fifo` through the handle of a File, and poll it once, its task being sent to
+ * `queue` and `ready` posted once it is woken
+ * @returns: the handle of the read, still in flight, the File being closed at return
+ */
+fn startRead(fifo: Path, dmut queue: &MailBox!{dmut &Task}, dmut ready: &Semaphore)-> dmut &TaskHandle!{[c8]?}
+    throws FsError, core::exception::assertion::AssertError
+{
+    let dmut file = File::open(fifo, write-> true);
+    let dmut h = file:.handle();
+    let dmut read = copy TaskHandle!{[c8]?} (h:.readUntil("\n"));
+    let dmut task = copy Task(read:.drive(), copy |dmut t| => {
+        queue:.send(alias t);
+        ready:.post();
+    });
+
+    assert(!task:.run());
+    assert(h.isOpen());
+
+    alias read
+}
+
+__test fileLeavingScopeDuringAsyncRead {
+    let name = "midgard_test_file_in_flight.fifo";
+    let fifo = Path(name);
+    unlink(name.toStringZ());
+    assert(mkfifo(name.toStringZ(), 0o600u32) == 0);
+
+    let dmut queue = copy MailBox!{dmut &Task}();
+    let dmut ready = copy Semaphore();
+    let dmut read = startRead(fifo, alias queue, alias ready);
+    assert(openedOn(name) == 1us);
+
+    writeFile(fifo, "hello\nworld\n");
+    ready:.wait();
+
+    if let Ok(dmut t) = alias queue:.receive() {
+        assert(t:.run());
+    }
+
+    match read:.wait() {
+        Ok(line) => assert(line == "hello\n");
+        _ => assert(false);
+    }
+
+    assert(openedOn(name) == 0us);
+    unlink(name.toStringZ());
+}

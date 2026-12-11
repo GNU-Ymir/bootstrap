@@ -1,0 +1,649 @@
+in tcp;
+
+use std::net;
+use std::net::tcp;
+use std::io;
+use std::format;
+use std::algorithm::searching;
+use std::time;
+use std::option;
+use std::concurrency;
+
+use etc::c::files;
+use etc::c::socket;
+use core::exception::assertion;
+
+extern (C) fn _yrt_test_interrupt_then_write (fd: i32)-> *void;
+extern (C) fn _yrt_test_interrupt_then_connect (port: u16)-> *void;
+extern (C) fn _yrt_test_interrupter_join (handle: *void)-> void;
+
+/**
+ * @returns: true if the O_NONBLOCK flag is set on `fd`
+ * */
+fn isNonBlocking(fd: i32)-> bool {
+    let flags = files::fcntl(fd, files::FileFlags::F_GETFL, 0u32);
+
+    (flags & SocketFlag::O_NONBLOCK) != 0u32
+}
+
+/**
+ * Bind a listener on the loopback, on a port the kernel picks, that its `addr` reports
+ * */
+fn listenOnLoopback()-> dmut &TcpListener
+    throws TcpError
+{
+    copy TcpListener(SockAddr(copy Ipv4Addr([127u8, 0u8, 0u8, 1u8]), 0u16))
+}
+
+__test connectKeepsBlocking { // MID-64: connect() switched the socket to O_NONBLOCK for its select() and never restored it
+    {
+        let dmut server = listenOnLoopback();
+
+        let dmut client = copy TcpStream::connect(server.addr);
+        assert(!isNonBlocking(client.getHandle()), "connect left the socket non blocking");
+
+        let dmut accepted = server:.acceptBlocking();
+        client:.sendBlocking("ping");
+        assert(accepted:.receiveBlocking!{[c8]} () == "ping", "round trip");
+
+        client:.dispose();
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test receiveRetriesWhenInterrupted { // MID-143: an EINTR from recv was taken for a closed connection
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+
+        let interrupter = _yrt_test_interrupt_then_write(client.getHandle());
+        let byte = accepted:.receiveBlocking!{u8} ();
+        _yrt_test_interrupter_join(interrupter);
+
+        assert(byte == 42u8, "a");
+
+        client:.dispose();
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test acceptRetriesWhenInterrupted { // MID-143: an EINTR from accept was reported as a failed accept
+    {
+        let dmut server = listenOnLoopback();
+
+        let interrupter = _yrt_test_interrupt_then_connect(server.addr.port);
+        let dmut accepted = server:.acceptBlocking();
+        _yrt_test_interrupter_join(interrupter);
+
+        assert(accepted.isOpen(), "a");
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test connectByHostName { // MID-144: connect resolves the host, and tries its addresses until one connects
+    {
+        let dmut server = listenOnLoopback();
+        let port = server.addr.port;
+
+        for host in ["localhost", "127.0.0.1"] {
+            let dmut client = copy TcpStream::connect(host, port);
+            assert(client.addr == SockAddr(copy Ipv4Addr([127u8, 0u8, 0u8, 1u8]), port), host);
+            assert(!isNonBlocking(client.getHandle()), host);
+
+            let dmut accepted = server:.acceptBlocking();
+            client:.sendBlocking("ping");
+            assert(accepted:.receiveBlocking!{[c8]} () == "ping", host);
+
+            client:.dispose();
+            accepted:.dispose();
+        }
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+/**
+ * Bind a socket on a free port of the loopback without listening on it
+ * @returns: the socket and its port, which refuses connections and cannot be bound by another socket until it is closed
+ * */
+fn bindRefusingPort()-> (i32, u16)
+    throws AssertError
+{
+    let fd = socket::socket(AddressFamily::AF_INET, SocketType::SOCK_STREAM, 0);
+    assert(fd >= 0, "socket");
+
+    let mut servaddr = sockaddr_in(sin_family-> AddressFamily::AF_INET,
+                                   sin_addr-> in_addr(s_addr-> (copy Ipv4Addr([127u8, 0u8, 0u8, 1u8])).toN()));
+    assert(socket::bind(fd, &servaddr, cast!u32(sockaddr_in::size)) == 0, "bind");
+
+    let mut len = sockaddr_in::size;
+    assert(socket::getsockname(fd, alias &servaddr, alias &len) == 0, "getsockname");
+
+    (fd, ntohs(servaddr.sin_port))
+}
+
+__test connectByHostNameRefused { // MID-144: when no address connects, the error lists each attempt
+    let (fd, port) = bindRefusingPort();
+
+    let mut threw = false;
+    {
+        copy TcpStream::connect("127.0.0.1", port);
+    } catch {
+        err: &TcpError => {
+            assert(err.code == TcpErrorCode::CONNECT, "a");
+            assert(startsWith(err.msg, format("failed to connect to 127.0.0.1 (127.0.0.1 {}: ", port)), err.msg);
+            threw = true;
+        }
+        err: &ResolveError => { println(err); }
+    }
+    socket::close(fd);
+    assert(threw, "b");
+}
+
+__test connectUnknownHost { // MID-144: a host that does not resolve is a ResolveError, not a TcpError
+    let mut threw = false;
+    {
+        copy TcpStream::connect("a..b", 80u16);
+    } catch {
+        err: &ResolveError => {
+            assert(err.code == ResolveErrorCode::UNKNOWN_HOST, "a");
+            threw = true;
+        }
+        err: &TcpError => { println(err); }
+    }
+    assert(threw, "b");
+}
+
+__test recvTimeout { // MID-194: the timeout is honoured below a second, then the stream still receives
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+        accepted:.setRecvTimeout(millis(50u64));
+
+        let start = Instant::now();
+        assert({
+            accepted:.receiveBlocking!{u8} ();
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::WOULD_BLOCK }
+        }, "code");
+        let waited = Instant::now() - start;
+        assert(waited >= millis(40u64) && waited < seconds(1u64), format("waited {}", waited));
+
+        client:.sendBlocking("late");
+        assert(accepted.isOpen(), "open");
+        assert(accepted:.receiveBlocking!{[c8]} () == "late", "after timeout");
+
+        client:.dispose();
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test recvTimeoutInterrupted { // MID-194: each signal interrupting the wait restarted the whole timeout
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+        accepted:.setRecvTimeout(millis(50u64));
+
+        // signals every 20ms for 100ms, then the byte
+        let interrupter = _yrt_test_interrupt_then_write(client.getHandle());
+        let timedOut = {
+            accepted:.receiveBlocking!{u8} ();
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::WOULD_BLOCK }
+        };
+        _yrt_test_interrupter_join(interrupter);
+        assert(timedOut, "stretched");
+
+        accepted:.setRecvTimeout(seconds(5u64));
+        assert(accepted:.receiveBlocking!{u8} () == 42u8, "after timeout");
+
+        client:.dispose();
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+/**
+ * Set the integer option `opt` of level SOL_SOCKET of `fd` to `val`
+ * */
+fn setIntOption(fd: i32, opt: SocketOptions, val: i32) {
+    socket::setsockopt(fd, SocketOptions::SOL_SOCKET, opt, cast!{*void} (&val), cast!u32(i32::size));
+}
+
+__test sendTimeout { // MID-194: a send to a peer that does not read times out, and leaves the stream open
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+        setIntOption(client.getHandle(), SocketOptions::SO_SNDBUF, 4096);
+        setIntOption(accepted.getHandle(), SocketOptions::SO_RCVBUF, 4096);
+
+        client:.setSendTimeout(millis(50u64));
+        let big = copy [0u8 ; 4_194_304us];
+        let start = Instant::now();
+        assert({
+            client:.sendRawBlocking(big);
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::WOULD_BLOCK }
+        }, "code");
+        let waited = Instant::now() - start;
+        assert(waited >= millis(40u64) && waited < seconds(1u64), format("waited {}", waited));
+        assert(client.isOpen(), "open");
+
+        client:.dispose();
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test nonBlocking { // MID-194: a non blocking stream throws WOULD_BLOCK instead of waiting, and stays open
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+
+        accepted:.setNonBlocking(true);
+        assert(isNonBlocking(accepted.getHandle()), "flag");
+        assert({
+            accepted:.receiveBlocking!{u8} ();
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::WOULD_BLOCK }
+        }, "empty");
+
+        setIntOption(client.getHandle(), SocketOptions::SO_SNDBUF, 4096);
+        setIntOption(accepted.getHandle(), SocketOptions::SO_RCVBUF, 4096);
+        client:.setNonBlocking(true);
+        let big = copy [0u8 ; 4_194_304us];
+        assert({
+            client:.sendRawBlocking(big);
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::WOULD_BLOCK }
+        }, "full");
+        assert(client.isOpen() && accepted.isOpen(), "open");
+
+        accepted:.setNonBlocking(false);
+        assert(!isNonBlocking(accepted.getHandle()), "blocking again");
+        assert(accepted:.receiveBlocking!{u8} () == 0u8, "received");
+
+        client:.dispose();
+        accepted:.dispose();
+        assert({
+            accepted:.setNonBlocking(true);
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::SOCKET_CLOSED }
+        }, "closed");
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test rawSliceOfWideElements { // sendRaw and receiveRaw transferred one byte per element, whatever its size
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+        accepted:.setRecvTimeout(seconds(5u64));
+
+        client:.sendRawBlocking(copy [1u32, 2u32, 3u32, 4u32]);
+        let dmut result = copy [0u32 ; 4us];
+        accepted:.receiveRawBlocking(alias result);
+        assert(result == [1u32, 2u32, 3u32, 4u32], "elements");
+
+        client:.sendRawBlocking(copy [0x01020304u32]);
+        let dmut bytes = copy [0u8 ; 4us];
+        accepted:.receiveRawBlocking(alias bytes);
+        assert(bytes == [4u8, 3u8, 2u8, 1u8], "bytes");
+
+        client:.dispose();
+        accepted:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+/**
+ * @returns: true if `r` holds a TcpError of code SOCKET_CLOSED
+ * */
+fn closedWith {T} (r: T?)-> bool {
+    match r {
+        Err(e: &TcpError) => { return e.code == TcpErrorCode::SOCKET_CLOSED; }
+        _ => { return false; }
+    }
+}
+
+__test asyncInteropBlocking { // the async forms read and write the format of the blocking ones
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut acc = server:.accept().run();
+        if let Ok(dmut accepted) = alias acc {
+            assert(!isNonBlocking(accepted.getHandle()), "accepted blocking");
+
+            assert(client:.send(42u32).run().hasValue, "a");
+            assert(accepted:.receiveBlocking!{u32} () == 42u32, "b");
+            assert(client:.send((1u8, 2u64, 'x'c8)).run().hasValue, "c");
+            assert(accepted:.receiveBlocking!{(u8, u64, c8)} () == (1u8, 2u64, 'x'c8), "d");
+            assert(client:.send(copy ["ab", "cde"]).run().hasValue, "e");
+            assert(accepted:.receiveBlocking!{[[c8]]} () == ["ab", "cde"], "f");
+            assert(client:.sendRaw(copy [1u32, 2u32]).run().hasValue, "g");
+            let dmut raw = copy [0u32 ; 2us];
+            accepted:.receiveRawBlocking(alias raw);
+            assert(raw == [1u32, 2u32], "h");
+
+            accepted:.sendBlocking(7i64);
+            assert(client:.receive!{i64} ().run() == (7i64)?, "i");
+            accepted:.sendBlocking((3u16, "hi"));
+            if let Ok((a, b)) = client:.receive!{(u16, [c8])} ().run() {
+                assert(a == 3u16 && b == "hi", "j");
+            } else {
+                assert(false, "k");
+            }
+
+            accepted:.sendBlocking(copy [copy [1, 2], copy [3]]);
+            if let Ok(l) = client:.receive!{[[i32]]} ().run() {
+                assert(l.len == 2us && l[0] == [1, 2] && l[1] == [3], "l");
+            } else {
+                assert(false, "m");
+            }
+
+            accepted:.sendRawBlocking(copy [5u16, 6u16]);
+            let dmut raw2 = copy [0u16 ; 2us];
+            assert(client:.receiveRaw(alias raw2).run().hasValue, "n");
+            assert(raw2 == [5u16, 6u16], "o");
+
+            accepted:.sendBlocking(copy [1, 2, 3]);
+            assert(closedWith(client:.receive!{[i32]} (limit-> 2us).run()), "limit");
+
+            accepted:.dispose();
+        } else {
+            assert(false, "accept");
+        }
+
+        client:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+/**
+ * Send back the slice `c` sends
+ * @returns: true once echoed
+ * */
+async echoOn(dmut c: &TcpStream)-> bool {
+    let msg = await c:.receive!{[c8]} ();
+    if let Ok(m) = msg {
+        return (await c:.send(m)).hasValue;
+    }
+
+    false
+}
+
+/**
+ * Accept a client of `server` and send back the slice it sends
+ * @returns: true once echoed
+ * */
+async echoAsync(dmut server: &TcpListener)-> bool {
+    let dmut acc = alias (await server:.accept());
+    if let Ok(dmut c) = alias acc {
+        let ok = await echoOn(alias c);
+        c:.dispose();
+        return ok;
+    }
+
+    false
+}
+
+/**
+ * Accept a client of `server` and send back the slice it sends, blocking the thread
+ * @returns: true once echoed
+ * */
+async echoBlocking(dmut server: &TcpListener)-> bool {
+    {
+        let dmut c = server:.acceptBlocking();
+        let msg = c:.receiveBlocking!{[c8]} ();
+        c:.sendBlocking(msg);
+        c:.dispose();
+        true
+    } catch {
+        err => {
+            println(err);
+            false
+        }
+    }
+}
+
+/**
+ * Send `msg` on `c`, and receive the answer
+ * */
+async ask(dmut c: &TcpStream, msg: [c8])-> [c8]? {
+    let s = await c:.send(msg);
+    if let Err(e: &Exception) = s return failure!{[c8]} (e);
+
+    await c:.receive!{[c8]} ()
+}
+
+__test asyncServerBlockingClient {
+    {
+        let dmut server = listenOnLoopback();
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut served = pool:.submit(echoAsync(alias server)); // parked until the client connects
+
+        let dmut client = copy TcpStream::connect(server.addr);
+        client:.sendBlocking("ping");
+        assert(client:.receiveBlocking!{[c8]} () == "ping", "a");
+        assert(served:.wait(), "b");
+
+        client:.dispose();
+        pool:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test asyncClientBlockingServer {
+    {
+        let dmut server = listenOnLoopback();
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut served = pool:.submit(echoBlocking(alias server));
+
+        let dmut client = copy TcpStream::connect(server.addr);
+        assert(ask(alias client, "pong").run() == ("pong")?, "a");
+        assert(served:.wait(), "b");
+
+        client:.dispose();
+        pool:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+def SIXTEEN_MIB = 16_777_216us;
+
+__test asyncSendRawLarge { // far more than the socket buffers hold: partial sends and EAGAIN, the reader draining slowly
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+
+        let dmut data = copy [0u8 ; SIXTEEN_MIB];
+        for i in 0us .. SIXTEEN_MIB {
+            data[i] = cast!u8(i % 251us);
+        }
+
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut sent = pool:.submit(client:.sendRaw(data));
+
+        let dmut got = copy [0u8 ; SIXTEEN_MIB];
+        let chunk = 65536us;
+        for k in 0us .. SIXTEEN_MIB / chunk {
+            accepted:.receiveRawBlocking(alias got[k * chunk .. (k + 1us) * chunk]);
+            if k % 16us == 0us {
+                sleep(millis(1u64));
+            }
+        }
+
+        assert(sent:.wait().hasValue, "a");
+        assert(got == data, "b");
+
+        pool:.dispose();
+        client:.dispose();
+        accepted:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test asyncReceivePeerClosed { // the peer closing mid-receive completes it with an error
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut r = pool:.submit(accepted:.receive!{u64} ());
+        client:.sendRawBlocking(copy [1u8, 2u8, 3u8]);
+        sleep(millis(20u64));
+        client:.dispose();
+
+        assert(closedWith(r:.wait()), "a");
+        assert(!accepted.isOpen(), "b");
+
+        pool:.dispose();
+        accepted:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test asyncReceiveDisposed { // disposing the stream from another thread completes a pending receive
+    {
+        let dmut server = listenOnLoopback();
+        let dmut client = copy TcpStream::connect(server.addr);
+        let dmut accepted = server:.acceptBlocking();
+
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut r = pool:.submit(accepted:.receive!{u32} ());
+        sleep(millis(20u64));
+        accepted:.dispose();
+
+        assert(closedWith(r:.wait()), "a");
+
+        pool:.dispose();
+        client:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+/**
+ * Accept a client of `server`
+ * @returns: true if the accept failed with a SOCKET_CLOSED error
+ * */
+async acceptClosed(dmut server: &TcpListener)-> bool {
+    let dmut acc = alias (await server:.accept());
+    closedWith(acc)
+}
+
+__test asyncAcceptDisposed { // disposing the listener from another thread completes a pending accept
+    {
+        let dmut server = listenOnLoopback();
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut r = pool:.submit(acceptClosed(alias server));
+        sleep(millis(20u64));
+        server:.dispose();
+
+        assert(r:.wait(), "a");
+        assert(!server.isOpen(), "b");
+        assert({
+            server:.acceptBlocking();
+            false
+        } catch {
+            err: &TcpError => { err.code == TcpErrorCode::SOCKET_CLOSED }
+        }, "c");
+
+        pool:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+/**
+ * Accept a client of `server`, blocking the thread
+ * @returns: true if the accept threw a SOCKET_CLOSED error
+ * */
+async acceptBlockingClosed(dmut server: &TcpListener)-> bool {
+    {
+        server:.acceptBlocking();
+        false
+    } catch {
+        err: &TcpError => { err.code == TcpErrorCode::SOCKET_CLOSED }
+    }
+}
+
+__test acceptBlockingDisposed { // disposing the listener from another thread wakes a blocking accept
+    {
+        let dmut server = listenOnLoopback();
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut r = pool:.submit(acceptBlockingClosed(alias server));
+        sleep(millis(20u64));
+        server:.dispose();
+
+        assert(r:.wait(), "a");
+        pool:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}
+
+__test asyncManyClientsOneThread { // 100 clients served by the asyncs of a single worker, out of order
+    {
+        let nb = 100us;
+        let dmut server = copy TcpListener(SockAddr(copy Ipv4Addr([127u8, 0u8, 0u8, 1u8]), 0u16), backlog-> 128u32);
+        let dmut clients = copy [copy TcpStream::connect(server.addr) for _ in 0us .. nb];
+
+        let dmut pool = copy TaskPool(nbThreads-> 1u32);
+        let dmut handles = pool:.submitAll(copy [echoAsync(alias server) for _ in 0us .. nb]);
+
+        for i in 0us .. nb {
+            let j = nb - 1us - i;
+            let dmut c = alias clients[j];
+            c:.sendBlocking(format("client {}", j));
+            assert(c:.receiveBlocking!{[c8]} () == format("client {}", j), "echo");
+        }
+
+        for i in 0us .. nb {
+            assert(handles[i]:.wait(), "served");
+            clients[i]:.dispose();
+        }
+
+        pool:.dispose();
+        server:.dispose();
+    } catch {
+        err => { println(err); assert(false, "threw"); }
+    }
+}

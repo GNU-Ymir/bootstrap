@@ -1,0 +1,668 @@
+/**
+ * This module implements the IO reactor: a thread waiting on an epoll set, that calls the waker of an async once the
+ * file descriptor it waits on is ready. It is the leaf side of async IO, independent of whatever drives the async.
+ * The process has one reactor, behind `register` and `deregister`, whose thread is started on the first registration.
+ * A registration is one-shot: once the descriptor is ready, its waker is called once and the registration ends, so a
+ * leaf registers again whenever its next try would block. Nothing busy waits: a descriptor never ready keeps its
+ * async parked, with no CPU used. A descriptor is deregistered before it is closed, which the `dispose` of the pipes
+ * and the sockets of midgard does, so that an async awaiting it is resumed and finds it closed.
+ * @Authors: Emile Cadorel
+ * @License: GPLv3
+ * <hr>
+ * @example:
+ * ```
+ * use std::io;
+ * use std::concurrency;
+ * use core::concurrency;
+ * use etc::c::socket;
+ *
+ * async receive (fd: i32)-> u8 {
+ *     await readable (fd); // parked until the pipe holds a byte
+ *     let mut b = 0u8;
+ *     read (fd, cast!{*void} (&b), 1us);
+ *     b
+ * }
+ *
+ * fn send (fd: i32, b: u8) {
+ *     write (fd, cast!{*void} (&b), 1us);
+ * }
+ *
+ * let dmut p = copy IOPipe::new ();
+ * let th = spawn send (p.opipe.getHandle (), 42u8);
+ * println (receive (p.ipipe.getHandle ()).run ()); // 42
+ * th.value;
+ * p:.dispose (); // deregisters the pipe before closing it
+ * ```
+ */
+in reactor;
+
+use etc::c::{poll, process, socket};
+use etc::runtime::errno;
+
+/**
+ * The direction a registration waits for
+ */
+pub enum Interest : u32
+| READ  = 1u32 // EPOLLIN
+| WRITE = 4u32; // EPOLLOUT
+
+/**
+ * True on the thread of a reactor
+ */
+@thread
+lazy mut __IN_REACTOR__ : bool = false;
+
+// the most events a reactor takes from one epoll_wait
+def MAX_EVENTS = 64us;
+
+/**
+ * A thread waiting on an epoll set, calling the waker of each registration once its file descriptor is ready.
+ * Reading and writing on a descriptor are two registrations, merged into one epoll mask for the descriptor.
+ * The epoll set, the eventfd stopping it, and the thread are created on the first registration.
+ * The event of a descriptor carries a generation along with it, so an event of a descriptor deregistered meanwhile,
+ * whose number may have been reused, wakes nothing.
+ */
+@final
+pub class Reactor {
+
+    let mut _epoll: i32 = -1;
+
+    let mut _event: i32 = -1;
+
+    let mut _thread: (future-> void)? = none;
+
+    let mut _pid: i32 = 0;
+
+    let mut _stopping: bool = false;
+
+    let dmut _readers: [i32 => (dg ()-> void)] = copy [];
+
+    let dmut _writers: [i32 => (dg ()-> void)] = copy [];
+
+    // the descriptors in the epoll set, with the generation their events carry
+    let dmut _known: [i32 => u32] = copy [];
+
+    let mut _generation: u32 = 0u32;
+
+    pub self () {}
+
+    /**
+     * Call `waker` once, from the thread of the reactor, when `fd` is ready for `interest`, or has an error or was hung
+     * up. A registration for a direction `fd` already has replaces it, its waker never being called.
+     * The waker is called at once if `fd` cannot be watched, a regular file or a closed descriptor, so that the leaf
+     * registering it finds why on its next try.
+     * @params:
+     *    - fd: an open file descriptor, deregistered before it is closed
+     *    - interest: the direction to wait for
+     *    - waker: called once, without any lock of the reactor held
+     */
+    pub fn register (mut self, fd: i32, interest: Interest, waker: dg ()-> void) {
+        let mut wakers: [dg ()-> void] = [];
+        atomic self {
+            if !self:.start () {
+                wakers = copy [waker];
+            } else {
+                if interest == Interest::READ {
+                    self._readers [fd] = waker;
+                } else {
+                    self._writers [fd] = waker;
+                }
+
+                if fd in self._known && !self:.arm (fd) {
+                    // closed without a deregistration: the waker left from its previous file is stale
+                    self._known:.remove (fd);
+                    wakers = self:.take (fd, interest != Interest::READ, interest != Interest::WRITE);
+                }
+
+                if !(fd in self._known) {
+                    if self:.add (fd) {
+                        self._known [fd] = self._generation;
+                    } else {
+                        wakers ~= self:.take (fd, true, true);
+                    }
+                }
+            }
+        }
+
+        for w in wakers {
+            w ();
+        }
+    }
+
+    /**
+     * Remove the registrations of `fd`, and call their wakers once, so that an async waiting on it is resumed.
+     * Called before closing `fd`, no event of the closed descriptor or of the one reusing its number calls them again.
+     * @params:
+     *    - fd: the file descriptor, registered or not
+     */
+    pub fn deregister (mut self, fd: i32) {
+        let mut wakers: [dg ()-> void] = [];
+        atomic self {
+            wakers = self:.take (fd, true, true);
+            if fd in self._known {
+                self._known:.remove (fd);
+                let ev = epoll_event ();
+                epoll_ctl (self._epoll, EPOLL_CTL_DEL, fd, &ev);
+            }
+        }
+
+        for w in wakers {
+            w ();
+        }
+    }
+
+    /**
+     * Stop the thread, close the epoll set, and call the waker of every registration left.
+     * A later registration starts the reactor again.
+     * @info: does nothing from the thread of a reactor, nor in a process forked from the one that started it
+     */
+    pub fn shutdown (mut self) {
+        let mut thread: (future-> void)? = none;
+        atomic self {
+            if !self._thread.hasValue || __IN_REACTOR__ || self._pid != getpid () return;
+            self._stopping = true;
+            thread = self._thread;
+            self._thread = none;
+
+            let one = 1u64;
+            socket::write (self._event, cast!{*void} (&one), 8us);
+        }
+
+        if let Ok (t) = thread {
+            t.value;
+        }
+
+        let mut wakers: [dg ()-> void] = [];
+        atomic self {
+            for fd, _ in self._known {
+                wakers ~= self:.take (fd, true, true);
+            }
+
+            self._known = copy [];
+            socket::close (self._epoll);
+            socket::close (self._event);
+            self._epoll = -1;
+            self._event = -1;
+            self._stopping = false;
+        }
+
+        for w in wakers {
+            w ();
+        }
+    }
+
+    /**
+     * @returns: the number of registrations, a direction of a descriptor counting as one
+     */
+    @field
+    pub fn len (self)-> usize {
+        atomic self {
+            return self._readers.len + self._writers.len;
+        }
+    }
+
+    /**
+     * Create the epoll set and the eventfd if they do not exist, and start the thread if it is not running; the lock
+     * is held
+     * @returns: false if the epoll set or the eventfd could not be created
+     */
+    fn start (mut self)-> bool {
+        if self._thread.hasValue return true;
+        if self._epoll < 0 {
+            let epfd = epoll_create1 (EPOLL_CLOEXEC);
+            if epfd < 0 return false;
+
+            let evfd = eventfd (0u32, EFD_CLOEXEC | EFD_NONBLOCK);
+            if evfd < 0 {
+                socket::close (epfd);
+                return false;
+            }
+
+            let ev = epoll_event (events-> EPOLLIN, data-> tag (evfd, 0u32));
+            if epoll_ctl (epfd, EPOLL_CTL_ADD, evfd, &ev) != 0 {
+                socket::close (evfd);
+                socket::close (epfd);
+                return false;
+            }
+
+            self._epoll = epfd;
+            self._event = evfd;
+        }
+
+        self._pid = getpid ();
+        self._thread = (spawn self:.serve ())?;
+        true
+    }
+
+    /**
+     * @returns: the epoll mask of the registrations of `fd`, 0 if it has none; the lock is held
+     */
+    fn mask (self, fd: i32)-> u32 {
+        let r = if fd in self._readers { EPOLLIN | EPOLLRDHUP } else { 0u32 };
+        let w = if fd in self._writers { EPOLLOUT } else { 0u32 };
+        r | w
+    }
+
+    /**
+     * Arm `fd`, in the epoll set, for the directions it has a registration for; the lock is held
+     * @returns: false if epoll refused it, `fd` being closed or no longer in the set
+     */
+    fn arm (mut self, fd: i32)-> bool {
+        let m = self.mask (fd);
+        if m == 0u32 return true;
+
+        if let Ok (gen) = self._known [fd] {
+            let ev = epoll_event (events-> m | EPOLLONESHOT, data-> tag (fd, gen));
+            return epoll_ctl (self._epoll, EPOLL_CTL_MOD, fd, &ev) == 0;
+        }
+
+        false
+    }
+
+    /**
+     * Add `fd` to the epoll set, armed for the directions it has a registration for, under a new generation; the
+     * lock is held
+     * @returns: false if epoll refused it
+     */
+    fn add (mut self, fd: i32)-> bool {
+        self._generation += 1u32;
+        let ev = epoll_event (events-> self.mask (fd) | EPOLLONESHOT, data-> tag (fd, self._generation));
+        if epoll_ctl (self._epoll, EPOLL_CTL_ADD, fd, &ev) == 0 return true;
+        if errno () != ErrnoValue::EEXIST return false;
+
+        epoll_ctl (self._epoll, EPOLL_CTL_MOD, fd, &ev) == 0
+    }
+
+    /**
+     * Remove the registrations of `fd` for the directions given; the lock is held
+     * @returns: their wakers
+     */
+    fn take (mut self, fd: i32, reader: bool, writer: bool)-> [dg ()-> void] {
+        let mut res: [dg ()-> void] = [];
+        if reader {
+            if let Ok (w) = self._readers [fd] {
+                res ~= [w];
+                self._readers:.remove (fd);
+            }
+        }
+
+        if writer {
+            if let Ok (w) = self._writers [fd] {
+                res ~= [w];
+                self._writers:.remove (fd);
+            }
+        }
+
+        res
+    }
+
+    /**
+     * Wait for the events of the epoll set and call the wakers of the descriptors they make ready, until `shutdown`
+     */
+    fn serve (mut self) {
+        __IN_REACTOR__ = true;
+        let mut epfd = -1;
+        atomic self {
+            epfd = self._epoll;
+        }
+
+        let events = copy [epoll_event (); MAX_EVENTS];
+        loop {
+            let n = epoll_wait (epfd, events.ptr, cast!i32 (MAX_EVENTS), -1);
+            if n < 0 {
+                if errno () == ErrnoValue::EINTR continue; // a handshake of the collector
+                return;
+            }
+
+            let mut due: [dg ()-> void] = [];
+            atomic self {
+                if self._stopping return;
+                for i in 0us .. cast!usize (n) {
+                    due ~= self:.ready (events [i]);
+                }
+            }
+
+            for w in due {
+                w ();
+            }
+        }
+    }
+
+    /**
+     * Take the registrations an event makes ready, an error or a hang-up waking both directions, and arm the
+     * descriptor again for the ones left; the lock is held
+     * @returns: the wakers of the registrations taken
+     */
+    fn ready (mut self, ev: epoll_event)-> [dg ()-> void] {
+        let fd = ev.data.fd;
+        if let Ok (gen) = self._known [fd] {
+            if gen != ev.data.words._1 return [];
+        } else {
+            return [];
+        }
+
+        let failed = (ev.events & (EPOLLERR | EPOLLHUP)) != 0u32;
+        let reader = failed || (ev.events & (EPOLLIN | EPOLLRDHUP)) != 0u32;
+        let writer = failed || (ev.events & EPOLLOUT) != 0u32;
+
+        let mut res = self:.take (fd, reader, writer);
+        if !self:.arm (fd) {
+            res ~= self:.take (fd, true, true);
+        }
+
+        res
+    }
+
+}
+
+/**
+ * @returns: the data of an event of `fd`, under the generation `gen`: `fd` in its low word, `gen` in its high one
+ */
+fn tag (fd: i32, gen: u32)-> epoll_data_t {
+    epoll_data_t::ofU64 (cast!u64 (cast!u32 (fd)) | (cast!u64 (gen) << 32u64))
+}
+
+lazy dmut __REACTOR__ = makeReactor ();
+
+/**
+ * @returns: the reactor of the process, stopped at exit
+ */
+fn makeReactor ()-> dmut &Reactor {
+    atexit (&stopAtExit);
+    copy Reactor ()
+}
+
+fn stopAtExit () {
+    __REACTOR__:.shutdown ();
+}
+
+/**
+ * Call `waker` once, from the thread of the reactor of the process, when `fd` is ready for `interest`, or has an
+ * error or was hung up. See `Reactor::register`.
+ * @params:
+ *    - fd: an open file descriptor, deregistered before it is closed
+ *    - interest: the direction to wait for
+ *    - waker: called once, a registration for a direction `fd` already has being replaced
+ * @example:
+ * ```
+ * use std::concurrency;
+ * use core::concurrency;
+ * use etc::c::socket;
+ *
+ * let dmut p = copy IOPipe::new ();
+ * let dmut done = copy Semaphore ();
+ * register (p.ipipe.getHandle (), Interest::READ, copy || => done:.post ());
+ *
+ * let b = 1u8;
+ * write (p.opipe.getHandle (), cast!{*void} (&b), 1us);
+ * done:.wait (); // posted from the thread of the reactor
+ * p:.dispose ();
+ * ```
+ */
+pub fn register (fd: i32, interest: Interest, waker: dg ()-> void) {
+    __REACTOR__:.register (fd, interest, waker);
+}
+
+/**
+ * Remove the registrations of `fd` from the reactor of the process, and call their wakers once.
+ * Called before closing `fd`, so that an async waiting on it is resumed and finds it closed, and that the descriptor
+ * reusing its number wakes none of them. See `Reactor::deregister`.
+ * @params:
+ *    - fd: the file descriptor, registered or not
+ */
+pub fn deregister (fd: i32) {
+    __REACTOR__:.deregister (fd);
+}
+
+/**
+ * A file descriptor that asyncs await through the reactor while another thread may close it.
+ * Its leaves register it under its lock, and `take` removes it under the same lock before deregistering it, so that
+ * an async awaiting it is woken whichever comes first, and never registers it once it is taken, nor the descriptor
+ * reusing its number.
+ * @example:
+ * ```
+ * use std::concurrency;
+ * use etc::c::{files, socket};
+ *
+ * let dmut fds: [i32 ; 2] = [0, 0];
+ * files::pipe (fds.ptr);
+ * let dmut fd = copy Descriptor (fds [0]);
+ *
+ * let dmut pool = copy TaskPool (nbThreads-> 1u32);
+ * let dmut h = pool:.submit (fd.readable ()); // parked: nothing is written to the pipe
+ * socket::close (fd:.take ()); // wakes it, or it finds the descriptor taken
+ * h:.wait ();
+ *
+ * socket::close (fds [1]);
+ * pool:.dispose ();
+ * ```
+ */
+@final
+pub class Descriptor {
+
+    let mut _fd: i32 = -1;
+
+    /**
+     * @params:
+     *    - fd: the file descriptor, -1 for none
+     */
+    pub self (fd: i32)
+        with _fd = fd
+    {}
+
+    /**
+     * @returns: the file descriptor, -1 once it is taken
+     */
+    @field
+    pub fn fd (self)-> i32 {
+        atomic self {
+            return self._fd;
+        }
+    }
+
+    /**
+     * Remove the file descriptor and deregister it, waking the asyncs awaiting it, for the caller to close it
+     * @returns: the file descriptor, -1 if it was already taken
+     */
+    pub fn take (mut self)-> i32 {
+        let mut fd = -1;
+        atomic self {
+            fd = self._fd;
+            self._fd = -1;
+        }
+
+        if fd >= 0 {
+            deregister (fd);
+        }
+
+        fd
+    }
+
+    /**
+     * Register `waker` for `interest` in the reactor, under the lock `take` takes, unless the descriptor is taken.
+     * See `register`.
+     * @returns: false if it is taken, `waker` not being registered
+     */
+    pub fn watch (self, interest: Interest, waker: dg ()-> void)-> bool {
+        atomic self {
+            if self._fd < 0 return false;
+            register (self._fd, interest, waker);
+        }
+
+        true
+    }
+
+    /**
+     * Completes once the descriptor has something to read, an end of file, an error or a hang-up, or once it is taken
+     */
+    pub async readable (self) {
+        let dmut r = copy Readable (self);
+        await alias r;
+    }
+
+    /**
+     * Completes once the descriptor can be written to, or has an error or a hang-up, or once it is taken
+     */
+    pub async writable (self) {
+        let dmut w = copy Writable (self);
+        await alias w;
+    }
+
+}
+
+/**
+ * A leaf pending until its file descriptor is ready, or was deregistered.
+ * Its first poll registers it, and it is ready from the time it is woken on: to wait again, create another.
+ * A leaf over a non-blocking descriptor rather tries its operation first, and only awaits one when it would block.
+ * A leaf over a `Descriptor` is ready at once if it is taken.
+ */
+pub class Readiness {
+
+    let _fd: i32 = -1;
+
+    let _desc: (&Descriptor)? = none;
+
+    let _interest: Interest;
+
+    let mut _armed: bool = false;
+
+    let mut _fired: bool = false;
+
+    let mut _waker: (dg ()-> void)? = none;
+
+    prot self (fd: i32, interest: Interest)
+        with _fd = fd, _interest = interest
+    {}
+
+    prot self (fd: &Descriptor, interest: Interest)
+        with _desc = fd?, _interest = interest
+    {}
+
+    /**
+     * @returns: a value once the descriptor was ready, none otherwise, `waker` being called once it is
+     */
+    pub fn poll (mut self, waker: dg ()-> void)-> void? {
+        atomic self {
+            if self._fired return {}?;
+            self._waker = waker?;
+            if self._armed return none;
+            self._armed = true;
+        }
+
+        if let Ok (d) = self._desc {
+            if !d.watch (self._interest, &self:.fire) {
+                self:.fire ();
+            }
+        } else {
+            register (self._fd, self._interest, &self:.fire);
+        }
+
+        none
+    }
+
+    fn fire (mut self) {
+        let mut waker: (dg ()-> void)? = none;
+        atomic self {
+            self._fired = true;
+            waker = self._waker;
+        }
+
+        if let Ok (w) = waker {
+            w ();
+        }
+    }
+
+}
+
+/**
+ * A leaf pending until its file descriptor has something to read, an end of file, an error or a hang-up.
+ * See `Readiness`.
+ */
+@final
+pub class Readable over Readiness {
+
+    /**
+     * @params:
+     *    - fd: the descriptor to wait on, deregistered before it is closed
+     */
+    pub self (fd: i32) with super (fd, Interest::READ) {}
+
+    /**
+     * @params:
+     *    - fd: the descriptor to wait on, ready at once if it is taken
+     */
+    pub self (fd: &Descriptor) with super (fd, Interest::READ) {}
+
+}
+
+/**
+ * A leaf pending until its file descriptor can be written to, or has an error or a hang-up.
+ * See `Readiness`.
+ */
+@final
+pub class Writable over Readiness {
+
+    /**
+     * @params:
+     *    - fd: the descriptor to wait on, deregistered before it is closed
+     */
+    pub self (fd: i32) with super (fd, Interest::WRITE) {}
+
+    /**
+     * @params:
+     *    - fd: the descriptor to wait on, ready at once if it is taken
+     */
+    pub self (fd: &Descriptor) with super (fd, Interest::WRITE) {}
+
+}
+
+/**
+ * Completes once `fd` has something to read, an end of file, an error or a hang-up, or once it is deregistered.
+ * @params:
+ *    - fd: the descriptor to wait on, deregistered before it is closed
+ * @example:
+ * ```
+ * use std::io;
+ * use std::concurrency;
+ * use core::concurrency;
+ *
+ * async waitHangUp (fd: i32) {
+ *     await readable (fd);
+ *     println ("the writer is gone");
+ * }
+ *
+ * let dmut p = copy IOPipe::new ();
+ * p.opipe:.dispose ();
+ * waitHangUp (p.ipipe.getHandle ()).run ();
+ * p:.dispose ();
+ * ```
+ */
+pub async readable (fd: i32) {
+    let dmut r = copy Readable (fd);
+    await alias r;
+}
+
+/**
+ * Completes once `fd` can be written to, or has an error or a hang-up, or once it is deregistered.
+ * @params:
+ *    - fd: the descriptor to wait on, deregistered before it is closed
+ * @example:
+ * ```
+ * use std::concurrency;
+ * use core::concurrency;
+ * use etc::c::socket;
+ *
+ * async send (fd: i32, b: u8) {
+ *     await writable (fd);
+ *     write (fd, cast!{*void} (&b), 1us);
+ * }
+ *
+ * let dmut p = copy IOPipe::new ();
+ * send (p.opipe.getHandle (), 7u8).run ();
+ * p:.dispose ();
+ * ```
+ */
+pub async writable (fd: i32) {
+    let dmut w = copy Writable (fd);
+    await alias w;
+}
