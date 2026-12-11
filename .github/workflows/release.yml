@@ -1,17 +1,23 @@
 name: Release
 
-# Manual: builds and publishes libymirc_<version>.a (release build) and
-# ymirc_<version>_yil.zip (the expanded .yil build output under .target/release/yils/) as GitHub
-# release assets. The tag is the bare <version> (no leading v), read from gyllir.toml's
-# `version` key - bump it before dispatching this again for a new release. This repo is
-# type = "library" (no runnable compiler binary is produced), so unlike gymir/Gyllir there is
-# no .deb here. Fails instead of overwriting if the target version has already been released;
-# see release-preview.yml for a replaceable rolling build.
+# Manual, on a commit whose CI run is green, so it does not run the tests again. The version comes
+# from the pull requests merged since the last release tag (next-version.sh): a minor for a
+# feature or a breaking change, a patch for fixes only, a major when asked, and its first stage is
+# built by the last release of the minor before it (stage0-version.sh). It is written into
+# gyllir.toml (and by tools/set-version.sh into the sources), the three stages of the Dockerfile
+# build brokkr_<version>_amd64.deb from that tree, then the `chore: release <version>` commit and
+# its tag are pushed onto the commit released, and the .deb is published.
 on:
   workflow_dispatch:
+    inputs:
+      major:
+        description: "Release a new major version"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: read
 
 # The queue of ci.yml: on the single self-hosted runner, a job of this workflow would otherwise
 # slip in between the jobs of a CI run.
@@ -23,7 +29,7 @@ jobs:
   release:
     runs-on: [self-hosted, linux, x64]
     steps:
-      # fetch-depth: 0 so the changelog step below has the history and the tags it walks.
+      # fetch-depth: 0 so the version and the changelog have the history and the tags they walk.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -31,106 +37,131 @@ jobs:
       # The self-hosted runners have no gh CLI of their own; the release steps below need one.
       - uses: ./.github/actions/setup-gh
 
-      - name: Compute toolchain build-args and version
-        id: version
-        run: |
-          . ./YMIR_VERSION
-          GCC_MAJOR_VERSION="$(echo "$GCC_VERSION" | cut -d. -f1)"
-          YMIRC_VERSION="$(bash .github/scripts/ymirc-version.sh)"
-          echo "ymirc_version=${YMIRC_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "gyc_release_tag=${YMIR_BOOTSTRAP_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "gyc_asset=gyc-${GCC_MAJOR_VERSION}_${YMIR_BOOTSTRAP_VERSION}_amd64.deb" >> "$GITHUB_OUTPUT"
-          echo "gyllir_release_tag=${GYLLIR_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "gyllir_asset=gyllir_${GYLLIR_VERSION}_amd64.deb" >> "$GITHUB_OUTPUT"
-          echo "midgard_tag=${MIDGARD_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${YMIRC_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "lib_asset=libymirc_${YMIRC_VERSION}.a" >> "$GITHUB_OUTPUT"
-          echo "yil_asset=ymirc_${YMIRC_VERSION}_yil.zip" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure this version has not already been released
+      - name: Ensure the CI of this commit is green
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::Release $TAG already exists - bump the version in gyllir.toml before releasing again."
+          set -euo pipefail
+          # The last CI run of the commit: a run attempted again after a failure counts by its
+          # latest attempt.
+          CONCLUSION="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+                            --json conclusion --jq '.[0].conclusion // ""')"
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "::error::the CI of ${GITHUB_SHA} on ${GITHUB_REF_NAME} is '${CONCLUSION:-missing}', not green: release a commit whose CI passed"
             exit 1
           fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "::error::Tag $TAG already exists on origin (with no matching release) - bump the version in gyllir.toml before releasing again."
+
+      - name: Compute the version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAJOR: ${{ inputs.major }}
+        run: |
+          set -euo pipefail
+          . ./YMIR_VERSION
+          VERSION="$(bash .github/scripts/next-version.sh $([ "$MAJOR" = true ] && echo --major))"
+          if [ -z "$VERSION" ]; then
+            echo "::error::nothing to release: no [feat], [breaking] or [fix] pull request merged since $(bash .github/scripts/changelog.sh --print-base)"
             exit 1
           fi
+          if gh release view "$VERSION" >/dev/null 2>&1 \
+             || git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            echo "::error::${VERSION} is already tagged or released"
+            exit 1
+          fi
+          STAGE0="$(bash .github/scripts/stage0-version.sh "$VERSION")"
+          {
+            echo "version=${VERSION}"
+            echo "stage0=${STAGE0}"
+            echo "gyllir_version=${GYLLIR_VERSION}"
+            echo "llvm_version=${LLVM_VERSION}"
+          } >> "$GITHUB_OUTPUT"
 
       # The release body: the build provenance line, then one entry per pull request merged
       # since the previous release (grouped by the `[kind]` of its title), then a compare link.
       - name: Build release notes
         env:
-          TAG: ${{ steps.version.outputs.tag_name }}
-          YIL_ASSET: ${{ steps.version.outputs.yil_asset }}
+          TAG: ${{ steps.version.outputs.version }}
+          STAGE0: ${{ steps.version.outputs.stage0 }}
         run: |
           set -euo pipefail
-
           BASE="$(bash .github/scripts/changelog.sh --print-base)"
-
           {
-            echo "ymirc ${TAG} @ ${GITHUB_SHA}: libymirc.a (release build) plus ${YIL_ASSET}, the expanded .yil build output, usable to build ymirc without the source."
+            echo "brokkr ${TAG} and its midgard, built from ${GITHUB_SHA} by brokkr ${STAGE0} then by itself."
             echo
-            if [ -n "$BASE" ]; then
-              echo "## What's changed since ${BASE}"
-            else
-              echo "## What's changed"
-            fi
+            echo "## What's changed since ${BASE}"
             echo
             bash .github/scripts/changelog.sh --since "$BASE"
-            if [ -n "$BASE" ]; then
-              echo
-              echo "**Full changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${BASE}...${TAG}"
-            fi
+            echo
+            echo "**Full changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${BASE}...${TAG}"
           } > "${RUNNER_TEMP}/release-notes.md"
-
           cat "${RUNNER_TEMP}/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Only the first top-level `version` key: the one above the first [table] header.
+          awk -v new="$VERSION" '
+            !done && /^[[:space:]]*\[/ { done = 1 }
+            !done && /^[[:space:]]*version[[:space:]]*=/ { sub(/"[^"]*"/, "\"" new "\""); done = 1 }
+            { print }
+          ' gyllir.toml > gyllir.toml.tmp
+          mv gyllir.toml.tmp gyllir.toml
+          WRITTEN="$(bash .github/scripts/ymirc-version.sh)"
+          if [ "$WRITTEN" != "$VERSION" ]; then
+            echo "::error::failed to write ${VERSION} into gyllir.toml (still reads ${WRITTEN})"
+            exit 1
+          fi
+          sh tools/set-version.sh
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -qam "chore: release ${VERSION}"
+          git tag "$VERSION"
 
       - uses: docker/setup-buildx-action@v4
 
-      # Same `package` stage the CI workflow's `build`/`test` stages sit under: compiles
-      # ymirc, runs ./ymirc.test -sf (failing the job if anything regressed), rebuilds
-      # libymirc.a in release mode, and zips the release build's .yil output. See ./Dockerfile.
-      - name: Build, test, and package
+      - name: Build the three stages
         uses: docker/build-push-action@v7
         with:
           context: .
-          target: package
+          target: stage2
           push: false
           load: true
-          tags: ymirc-release-build:latest
+          tags: brokkr-release-build:${{ steps.version.outputs.version }}
           build-args: |
-            GYC_RELEASE_TAG=${{ steps.version.outputs.gyc_release_tag }}
-            GYC_ASSET=${{ steps.version.outputs.gyc_asset }}
-            GYLLIR_RELEASE_TAG=${{ steps.version.outputs.gyllir_release_tag }}
-            GYLLIR_ASSET=${{ steps.version.outputs.gyllir_asset }}
-            MIDGARD_TAG=${{ steps.version.outputs.midgard_tag }}
+            GYLLIR_VERSION=${{ steps.version.outputs.gyllir_version }}
+            LLVM_VERSION=${{ steps.version.outputs.llvm_version }}
+            STAGE0_VERSION=${{ steps.version.outputs.stage0 }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Extract release assets
+      - name: Extract the .deb
         env:
-          LIB_ASSET: ${{ steps.version.outputs.lib_asset }}
-          YIL_ASSET: ${{ steps.version.outputs.yil_asset }}
+          IMAGE: brokkr-release-build:${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          CID="$(docker create ymirc-release-build:latest)"
-          docker cp "${CID}:/libymirc_release.a" "./${LIB_ASSET}"
-          docker cp "${CID}:/ymirc_yil.zip" "./${YIL_ASSET}"
-          docker rm "${CID}"
+          set -euo pipefail
+          CID="$(docker create "$IMAGE")"
+          docker cp "${CID}:/deb/release/brokkr_${VERSION}_amd64.deb" .
+          docker rm "$CID"
+          docker image rm -f "$IMAGE"
+
+      # One push for the commit and its tag: refused as a whole when the branch moved since the
+      # commit released, which is then released again from the new head instead.
+      - name: Push the release commit and its tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: git push --atomic origin "HEAD:refs/heads/${GITHUB_REF_NAME}" "refs/tags/${VERSION}"
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag_name }}
-          LIB_ASSET: ${{ steps.version.outputs.lib_asset }}
-          YIL_ASSET: ${{ steps.version.outputs.yil_asset }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "$TAG" \
-            --target "${{ github.sha }}" \
-            --title "Release $TAG" \
+          gh release create "$VERSION" --verify-tag \
+            --title "Release $VERSION" \
             --notes-file "${RUNNER_TEMP}/release-notes.md" \
-            "${LIB_ASSET}" "${YIL_ASSET}"
+            "brokkr_${VERSION}_amd64.deb"
