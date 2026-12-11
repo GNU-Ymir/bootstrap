@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Fails if a built archive exports a symbol outside the prefixes the runtime owns. Executed
-# *inside* the midgard build image, from /midgard, by the `symbols` job of ci.yml.
+# *inside* the build image, from /bootstrap, by the `midgard` jobs of ci.yml.
 #
 #   usage: check-symbols.sh [archive]...      (defaults to every libgymidgard_*.a at the root)
 #
@@ -14,10 +14,10 @@
 # The prefixes allowed below, and nothing else:
 #   _yrt_     the public C ABI: what compiled code, the bindings and etc::runtime::* call
 #   _yrt_i_   runtime-internal helpers, shared between rt/*.c but called from nowhere else
-#   _Y        mangled Ymir symbols emitted by gyc
+#   _Y        mangled Ymir symbols emitted by the compiler
 #   __        the compiler/ABI reserved namespace (__gyc_personality_v0, __YRT_DEBUG__, ...)
 #   DW.ref.   unwind-table references, compiler-generated
-#   main      the entry point gyc synthesizes into the -funittest archive
+#   main      the entry point the compiler synthesizes into the -funittest archive
 
 set -uo pipefail
 
