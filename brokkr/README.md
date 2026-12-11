@@ -38,7 +38,7 @@ brokkr a.yil b.yil -fyil clean        # the same files in clean/, one definition
 of a kind). With `-fyil`, they are instead written again into its directory holding only the definitions kept, so that
 blocks of them can be compiled apart and merged with `ld -r`: the clean phase of `gyllir`.
 
-Options: `-c`, `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
+Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
 
