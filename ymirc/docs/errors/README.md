@@ -137,7 +137,7 @@ deliberately carry no code, and have no page here.
 | [E3041](E3041.md) | `UNDEFINED_ATTRIBUTE_FOR_MODULE` | custom attribute <> is not valid on modules |
 | [E3042](E3042.md) | `UNDEFINED_ATTRIBUTE_FOR_ENTITY` | custom attribute <> is not valid on entities |
 | [E3043](E3043.md) | `COMPANION_WITHOUT_TYPE` | the companion module <> is not named after a class, a record or an entity of module <> |
-| [E3044](E3044.md) | `NOT_SUPPORTED_IN` | <> is not supported in version ymir <> |
+| [E3044](E3044.md) | `UNTAGGABLE` | <> cannot be tagged |
 | [E3045](E3045.md) | `UNEXPECTED_IN_TAG` | a declaration of a tag is a global, an apply or a self overload, not <> |
 | [E3046](E3046.md) | `EXTERNAL_IMPL_IN_TEMPLATE` | a trait cannot be implemented for a type inside a template |
 | [E3047](E3047.md) | `BLANKET_IMPL` | a blanket impl cannot be written for the variadic template parameter <> |
