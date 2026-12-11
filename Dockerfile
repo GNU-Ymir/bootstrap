@@ -71,4 +71,4 @@ RUN dpkg -i /deb/stage1/*.deb \
 FROM stage1 AS test
 RUN dpkg -i /deb/stage1/*.deb \
     && rm -rf ymirc/.target brokkr/.target \
-    && bash -o pipefail -c '{ gyllir test ymirc --dry && gyllir test brokkr --dry && gyllir build midgard.midgard_tests; } 2>&1 | tee build.log'
+    && bash -o pipefail -c '{ gyllir test ymirc --dry -cov && gyllir test brokkr --dry && gyllir build midgard.midgard_tests; } 2>&1 | tee build.log'
