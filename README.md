@@ -52,8 +52,8 @@ gyllir build midgard.gymidgard_release    # midgard, with -nostdinc: a brokkr of
 tools/make-deb.sh <dir> --with-midgard  # <dir>/brokkr_<version>_amd64.deb from what the lines above built
 ```
 
-A release is built in three stages (`Dockerfile`): the last release of the minor before the one
-being built (`.github/scripts/stage0-version.sh`) builds brokkr, which builds midgard, and that pair
+A release is built in three stages (`Dockerfile`): the compiler `.github/scripts/stage0-version.sh`
+names (gyc 1.18.0 for now, then the last brokkr of the minor before the one being built) builds brokkr, which builds midgard, and that pair
 builds everything again. The version comes from the pull requests merged since the last tag
 (`.github/scripts/next-version.sh`): a minor for a `[feat]` or a `[breaking]`, a patch for `[fix]`
 only. `release.yml` runs on a commit whose CI passed, pushes the `chore: release <version>` commit
