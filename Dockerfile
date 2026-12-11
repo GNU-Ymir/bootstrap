@@ -54,14 +54,14 @@ RUN printf '[compiler]\nversion = "%s"\n' "$STAGE0_VERSION" > gyllir.toml.overri
 FROM stage0 AS stage1
 RUN dpkg -i /deb/stage0/*.deb \
     && printf '[compiler]\nbin = "brokkr"\n' > gyllir.toml.override \
-    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "$t" || exit 1; done \
+    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-deb.sh /deb/stage1 --with-midgard
 
 FROM stage1 AS stage2
 RUN dpkg -i /deb/stage1/*.deb \
-    && rm -rf .target \
+    && rm -rf ymirc/.target brokkr/.target midgard/.target \
     && gyllir build brokkr --release \
-    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "$t" || exit 1; done \
+    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-deb.sh /deb/release --with-midgard
 
 # The compiler output is kept in the image rather than only in the build log: a warning is
@@ -69,4 +69,4 @@ RUN dpkg -i /deb/stage1/*.deb \
 # and it must still see them when this layer comes from the cache and prints nothing.
 FROM stage2 AS test
 RUN dpkg -i /deb/release/*.deb \
-    && bash -o pipefail -c '{ gyllir test ymirc --dry && gyllir test brokkr --dry && gyllir build midgard_tests; } 2>&1 | tee build.log'
+    && bash -o pipefail -c '{ gyllir test ymirc --dry && gyllir test brokkr --dry && gyllir build midgard.midgard_tests; } 2>&1 | tee build.log'

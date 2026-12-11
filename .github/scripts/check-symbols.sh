@@ -3,7 +3,7 @@
 # Fails if a built archive exports a symbol outside the prefixes the runtime owns. Executed
 # *inside* the build image, from /bootstrap, by the `midgard` jobs of ci.yml.
 #
-#   usage: check-symbols.sh [archive]...      (defaults to every libgymidgard_*.a at the root)
+#   usage: check-symbols.sh [archive]...      (defaults to every midgard/libgymidgard_*.a)
 #
 # libgymidgard_*.a is a static archive linked into every Ymir program, so every external symbol it
 # defines lands in that program's global namespace. Anything the runtime defines under a bare name
@@ -23,7 +23,7 @@ set -uo pipefail
 
 ARCHIVES=("$@")
 if [ "${#ARCHIVES[@]}" -eq 0 ]; then
-    mapfile -t ARCHIVES < <(ls libgymidgard_*.a 2>/dev/null)
+    mapfile -t ARCHIVES < <(ls midgard/libgymidgard_*.a 2>/dev/null)
 fi
 
 if [ "${#ARCHIVES[@]}" -eq 0 ]; then

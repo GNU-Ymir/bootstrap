@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Runs one CI shard's slice of the test suite. Executed *inside* the ymirc build image, from
-# /bootstrap, by the `shard` job of ci.yml - there is no runnable compiler in this repo, the test
-# binary is the only way to run anything.
+# Runs one CI shard's slice of the test suite. Executed *inside* the ymirc build image by the
+# `shard` job of ci.yml, from the ymirc package whose test_resources/ the tests read - there is no
+# runnable compiler in this repo, the test binary is the only way to run anything.
 #
 #   usage: run-shard.sh <shard-name> <filter>...
 #
@@ -17,6 +17,8 @@
 # hand to the final `--resume -cov` job, which turns them back into a single whole-suite report.
 
 set -uo pipefail
+
+cd "$(dirname "$0")/../../ymirc" || exit 2
 
 SHARD="${1:-}"
 shift || true
