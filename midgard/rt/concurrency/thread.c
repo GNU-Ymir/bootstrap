@@ -302,16 +302,21 @@ uint64_t _yrt_thread_self_id () {
     return pthread_self ();
 }
 
-// The collector takes all of its locks before the fork, so that the child, which only has the
-// thread that forked, never finds one held by a thread it does not have (YMI-104). The child
-// collects no more: it is about to exec.
+// The global locks and the ones of the collector are taken before the fork, so that the child,
+// which only has the thread that forked, never finds one held by a thread it does not have
+// (YMI-104, YMI-372). The child collects no more: it is about to exec.
 uint32_t _yrt_fork () {
+    pthread_mutex_lock (&__global_atom__);
+    pthread_mutex_lock (&__monitor_mutex__);
     _yrt_nh_atfork_prepare ();
     pid_t pid = fork ();
     if (pid == 0) {
         _yrt_nh_atfork_child ();
+        _yrt_i_atomic_init ();
     } else {
         _yrt_nh_atfork_parent ();
+        pthread_mutex_unlock (&__monitor_mutex__);
+        pthread_mutex_unlock (&__global_atom__);
     }
 
     return (uint32_t) pid;
