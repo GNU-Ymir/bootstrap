@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # brokkr is built in three stages, each one installing the .deb of the one before:
-#   stage0  the brokkr release STAGE0_VERSION, the last of the minor before the one being built
+#   stage0  the compiler STAGE0_COMPILER, `<name> <version>` of a gyllir `[compiler]` table
 #           (.github/scripts/stage0-version.sh), builds ymirc and brokkr: /deb/stage0, without a std
 #   stage1  that brokkr builds midgard: /deb/stage1, brokkr and midgard
 #   stage2  that one builds every target again: /deb/release, the .deb that is released
@@ -13,10 +13,10 @@
 # truth for the toolchain, and every CI workflow computes them from it. To build locally:
 #   . ./YMIR_VERSION
 #   docker build --build-arg GYLLIR_VERSION="$GYLLIR_VERSION" --build-arg LLVM_VERSION="$LLVM_VERSION" \
-#                --build-arg STAGE0_VERSION="$(.github/scripts/stage0-version.sh "$(.github/scripts/next-version.sh --patch-if-none)")" .
+#                --build-arg STAGE0_COMPILER="$(.github/scripts/stage0-version.sh "$(.github/scripts/next-version.sh --patch-if-none)")" .
 ARG GYLLIR_VERSION
 ARG LLVM_VERSION
-ARG STAGE0_VERSION
+ARG STAGE0_COMPILER
 
 FROM ubuntu:26.04 AS toolchain
 ARG GYLLIR_VERSION
@@ -43,11 +43,12 @@ RUN curl -fsSL -o /tmp/gyllir.deb \
 RUN gyllir --version
 
 FROM toolchain AS stage0
-ARG STAGE0_VERSION
-RUN test -n "$STAGE0_VERSION" || (echo "the STAGE0_VERSION build-arg is required" >&2 && exit 1)
+ARG STAGE0_COMPILER
+RUN test -n "$STAGE0_COMPILER" || (echo "the STAGE0_COMPILER build-arg is required" >&2 && exit 1)
 WORKDIR /bootstrap
 COPY . .
-RUN printf '[compiler]\nversion = "%s"\n' "$STAGE0_VERSION" > gyllir.toml.override \
+RUN set -- $STAGE0_COMPILER \
+    && printf '[compiler]\nname = "%s"\nversion = "%s"\n' "$1" "$2" > gyllir.toml.override \
     && gyllir build brokkr --release \
     && tools/make-deb.sh /deb/stage0
 
