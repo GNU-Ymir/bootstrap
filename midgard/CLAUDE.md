@@ -5,15 +5,13 @@ repository.
 
 ## Issue tracking (Plane)
 
-Project **Midgard** (key `MID`), workspace `ymir-bootstrap`. Use the plane MCP tools.
-
-Work items used to live in Linear under a single `YMI` key shared by every repository, which
-is why older PR titles and branch names here all read `YMI-`. Each repository now has its own
-Plane project, and new work for this one goes under `MID`.
+Project **YMI** of the repository (see the root `CLAUDE.md`), module `midgard`. The open items of
+the former Midgard project (`MID`) moved there; a `MID-` key of an older commit or PR names the
+cancelled original, whose comment gives its `YMI-` key.
 
 ## Pull request titles
 
-PR titles must read `[MID-XXX][kind] Log` — `MID-XXX` is the Plane work item, and `[kind]` is
+PR titles must read `[YMI-XXX][kind] Log` — `YMI-XXX` is the Plane work item, and `[kind]` is
 optional and defaults to a feature. Known kinds: `feat`/`feature`, `fix`, `perf`, `refactor`,
 `doc(s)`, `test(s)`, `chore`/`ci`/`build`/`style`, `breaking`. This is not cosmetic: the release
 notes are generated from these titles by `.github/scripts/changelog.sh`, one entry per merged PR

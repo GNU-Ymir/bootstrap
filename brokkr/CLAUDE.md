@@ -13,13 +13,13 @@ reference for what each YIL node means. See `README.md` for the build.
 
 ## Issue tracking (Plane)
 
-Project **Bifrost** (key `BIFRO`), workspace `ymir-bootstrap`. Use the plane MCP tools.
+Project **YMI** of the repository (see the root `CLAUDE.md`), module `brokkr`. The open items of
+the former Bifrost project (`BIFRO`) moved there; a `BIFRO-` key of an older commit or PR names
+the cancelled original, whose comment gives its `YMI-` key.
 
 ## Pull request titles
 
-PR titles must read `[BIFRO-XXX][kind] Log`, `[kind]` being optional. The Plane sync
-(`.github/workflows/plane-sync.yml`) attaches a PR to the work item of the leading `[BIFRO-XXX]`
-tag of its title, and of nothing else: a PR without it is never mirrored onto Plane.
+As for the whole repository: `[YMI-XXX][kind] Log`, see the root `CLAUDE.md`.
 
 ## Policy
 
