@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 #
-# Renders the log of the final `-cov` run of a test executable into $GITHUB_STEP_SUMMARY: the
-# whole-suite coverage report (merged from every shard's coverage files) with a badge on success,
-# the raw log on failure.
+# Renders the log of the `-cov` run of a test executable into $GITHUB_STEP_SUMMARY: its coverage
+# report with a badge on success, the raw log on failure.
 #
 #   usage: coverage-summary.sh <log-file> <outcome of the step that produced it> [<test executable>]
 
@@ -35,7 +34,6 @@ fi
 
 HEADER_LINE="$(echo "$CLEAN" | grep -n 'COVERAGE' | head -1 | cut -d: -f1)"
 if [ -z "$HEADER_LINE" ]; then
-    # The run passed but printed no report - the coverage files never made it into the container.
     {
         echo "## Coverage report missing"
         echo
@@ -45,7 +43,7 @@ if [ -z "$HEADER_LINE" ]; then
         echo "$CLEAN"
         echo '```'
     } >> "$SUMMARY"
-    echo "::warning::the final --resume run printed no coverage report"
+    echo "::warning::${RUNNER} printed no coverage report"
     exit 0
 fi
 
@@ -65,15 +63,6 @@ else
     BADGE_COLOR="yellow"
 fi
 
-# Every test a shard ran is already recorded as passed in the merged success map, so --resume only
-# ever runs what no shard claimed. Those tests did run - the suite stays complete whatever the
-# shard filters say - but they ran here, serially, instead of in parallel with the rest.
-UNCLAIMED="$(echo "$CLEAN" | grep -E '^\[RUN\] : ' | sed -E 's/^\[RUN\] : //')"
-UNCLAIMED_COUNT=0
-if [ -n "$UNCLAIMED" ]; then
-    UNCLAIMED_COUNT="$(echo "$UNCLAIMED" | wc -l)"
-fi
-
 {
     echo "## Coverage ![coverage](https://img.shields.io/badge/coverage-${TOTAL_NUM}%25-${BADGE_COLOR})"
     echo
@@ -81,19 +70,3 @@ fi
     echo "$REPORT"
     echo '```'
 } >> "$SUMMARY"
-
-if [ "$UNCLAIMED_COUNT" -ne 0 ]; then
-    {
-        echo
-        echo "### ${UNCLAIMED_COUNT} test(s) matched no shard"
-        echo
-        echo "They ran here instead of in a shard. Add them to a shard's \`filters\` in"
-        echo "\`.github/workflows/ci.yml\` to run them in parallel with the rest."
-        echo
-        echo '```'
-        echo "$UNCLAIMED"
-        echo '```'
-    } >> "$SUMMARY"
-
-    echo "::warning::${UNCLAIMED_COUNT} test(s) matched no shard filter and ran serially in the coverage job"
-fi
