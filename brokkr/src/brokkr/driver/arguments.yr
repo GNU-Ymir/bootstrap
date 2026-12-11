@@ -1,0 +1,221 @@
+in arguments;
+
+use ymirc::global::common;
+
+use std::{conv, fs, io};
+use std::algorithm::searching;
+use std::config;
+use std::config::args;
+
+/**
+ * The version of brokkr, rewritten from gyllir.toml by tools/set-version.sh
+ */
+pub lazy VERSION = "1.18.0";
+
+/**
+ * Parses the command line of brokkr, written as the one of gyc
+ */
+pub record BrokkrArgumentParser {
+
+    let _parser: &ArgumentParser;
+
+    pub self ()
+        with _parser = (copy ArgumentParser())
+        :.position!{[[c8]]} ("files", default-> copy [], comments-> "the .yr or .yil files to compile")
+        :.option!{[c8]} ("output", short-> "o", comments-> "the file to write")
+        :.option!{[c8]} ("opt", short-> "O", default-> "0", comments-> "the optimization level, 0 to 3")
+        :.option!{[c8]} ("include", short-> "I", list-> true, comments-> "a directory to search modules in")
+        :.option!{[c8]} ("iprefix", default-> "/usr", comments-> "the prefix of include/ymir/<std>")
+        :.option!{[c8]} ("fversion", list-> true, comments-> "a version to set")
+        :.option!{[c8]} ("fmodule", list-> true, comments-> "a module to compile, the whole package when none is given")
+        :.option!{[c8]} ("fyil", comments-> "write a .yil file per module into this directory without generating code, or the .yil files given cleaned of the definitions importing them together would drop")
+        :.option!{[c8]} ("fdump-deps", comments-> "write the dependency files of the modules into this directory")
+        :.option!{[c8]} ("fdoc", comments-> "write the JSON documentation of the compiled modules into this file")
+        :.option!{[c8]} ("target", comments-> "the target triple, the host's by default")
+        :.flag("debug", short-> "g", comments-> "generate the debug version")
+        :.flag("nostdinc", comments-> "compile without the std")
+        :.flag("compile", short-> "c", comments-> "write an object file, without linking")
+        :.flag("funittest", comments-> "compile the unit tests and their main, and link the test runner")
+        :.flag("fsyntax-only", comments-> "validate the files without generating code")
+        :.flag("fno-coverage", comments-> "do not instrument the unit tests with the code coverage")
+        :.flag("nomidgardlib", comments-> "link without midgard")
+        :.flag("emit-llvm", comments-> "write the LLVM IR instead of an object file")
+        :.flag("asm", short-> "S", comments-> "write the assembly instead of an object file")
+        :.flag("verbose", short-> "v", comments-> "log what the frontend does")
+        :.flag("fPIC", comments-> "accepted, brokkr always emits position independent code")
+        :.flag("fv", comments-> "same as -v")
+        :.flag("version", comments-> "print the version and exit")
+        :.defaultHelp()
+    {}
+
+    /**
+     * Parse a command line, a C source handing it whole to the C compiler
+     * @returns: the options of the command line
+     * @warning: exits after printing the help or the version, and when the command line is malformed
+     */
+    pub fn parse(self, args: [[c8]])-> BrokkrOptions {
+        if hasCSource(args) {
+            return BrokkrOptions(ccArgs-> copy args[1us .. $]);
+        }
+
+        let (parsed, linkerArgs) = normalize(args);
+        let cfg = {
+            self._parser.parse(parsed)
+        } catch {
+            HelpRequestError() => {
+                println(self._parser.getHelp(usage-> "brokkr"));
+                etc::c::process::_yrt_exit(0i32);
+                panic;
+            }
+            err => {
+                eprintln(self._parser.explain(err, usage-> "brokkr"));
+                etc::c::process::_yrt_exit(2i32);
+                panic;
+            }
+        };
+
+        if (cfg.boolean("version") ?? false) {
+            println("Ymir version ", common::__YMIR_VERSION__, " brokkr-", VERSION);
+            etc::c::process::_yrt_exit(0i32);
+        }
+
+        let files = list(cfg, "files");
+        let emitLLVM = cfg.boolean("emit-llvm") ?? false;
+        let emitAsm = cfg.boolean("asm") ?? false;
+        let emitObject = cfg.boolean("compile") ?? false;
+        let link = !emitLLVM && !emitAsm && !emitObject;
+        if files.len == 0us && (!link || linkerArgs.len == 0us) {
+            eprintln("brokkr: no input file");
+            etc::c::process::_yrt_exit(2i32);
+        }
+
+        let ext = if emitLLVM { ".ll" } else if emitAsm { ".s" } else { ".o" };
+        BrokkrOptions(files-> files,
+                      linkerArgs-> linkerArgs,
+                      output-> cfg.str("output") ?? if link { "a.out" } else { defaultOutput(files[0], ext) },
+                      optLevel-> level(cfg.str("opt") ?? "0"),
+                      triple-> cfg.str("target") ?? "",
+                      prefix-> cfg.str("iprefix") ?? "/usr",
+                      includes-> list(cfg, "include"),
+                      versions-> list(cfg, "fversion"),
+                      modules-> list(cfg, "fmodule"),
+                      yilDir-> cfg.str("fyil") ?? "",
+                      depsDir-> cfg.str("fdump-deps") ?? "",
+                      docFile-> cfg.str("fdoc") ?? "",
+                      debug-> cfg.boolean("debug") ?? false,
+                      standalone-> cfg.boolean("nostdinc") ?? false,
+                      unittest-> cfg.boolean("funittest") ?? false,
+                      coverage-> !(cfg.boolean("fno-coverage") ?? false),
+                      syntaxOnly-> cfg.boolean("fsyntax-only") ?? false,
+                      noMidgard-> cfg.boolean("nomidgardlib") ?? false,
+                      emitLLVM-> emitLLVM,
+                      emitAsm-> emitAsm,
+                      emitObject-> emitObject,
+                      verbose-> (cfg.boolean("verbose") ?? false) || (cfg.boolean("fv") ?? false))
+    }
+}
+
+/**
+ * Rewrites a gyc command line into the one the argument parser reads
+ * @returns:
+ *    - .0: the arguments for the parser
+ *    - .1: the inputs of the linker, in the order they were written (-l, -L, -Wl, -shared, -rdynamic, .o, .a, .so)
+ */
+fn normalize(args: [[c8]])-> ([[c8]], [[c8]]) {
+    let mut res: [[c8]] = [];
+    let mut link: [[c8]] = [];
+    let mut i = 0us;
+    while i < args.len {
+        let a = args[i];
+        i += 1us;
+        if i == 1us {
+            res ~= [a];
+        } else if a == "-imultilib" {
+            i += 1us;
+        } else if (a == "-o" || a == "--output" || a == "-iprefix") && i < args.len {
+            res ~= [a, args[i]];
+            i += 1us;
+        } else if isLinkOption(a) || isLinkInput(a) {
+            link ~= [a];
+        } else if startsWith(a, "-fversion=") {
+            res ~= ["--fversion", a[10us .. $]];
+        } else if startsWith(a, "-O") && a.len > 2us {
+            res ~= ["-O", a[2us .. $]];
+        } else if a.len > 2us && a[0us] == '-' && a[1us] == 'I' {
+            res ~= [a[0us .. 2us], a[2us .. $]];
+        } else {
+            res ~= [a];
+        }
+    }
+
+    (res, link)
+}
+
+/**
+ * @returns: true if one of `args` is a C source file, which is compiled by the C compiler
+ */
+fn hasCSource(args: [[c8]])-> bool {
+    for a in args[1us .. $] {
+        if a.len != 0us && a[0us] != '-' && endsWith(a, ".c") {
+            return true;
+        }
+    }
+
+    false
+}
+
+/**
+ * @returns: true if `a` is an option the linker reads
+ */
+fn isLinkOption(a: [c8])-> bool {
+    a == "-shared" || a == "-rdynamic" || a == "-static" || a == "-pie" || a == "-no-pie" || a == "-pthread"
+        || startsWith(a, "-Wl,") || (a.len > 2us && (startsWith(a, "-l") || startsWith(a, "-L")))
+}
+
+/**
+ * @returns: true if `a` is an object, an archive or a shared library
+ */
+fn isLinkInput(a: [c8])-> bool {
+    a.len != 0us && a[0us] != '-' && (endsWith(a, ".o") || endsWith(a, ".a") || endsWith(a, ".so") || contains(a, ".so."))
+}
+
+/**
+ * @returns: true if `s` holds `part`
+ */
+fn contains(s: [c8], part: [c8])-> bool {
+    let mut i = 0us;
+    while i + part.len <= s.len {
+        if s[i .. i + part.len] == part {
+            return true;
+        }
+
+        i += 1us;
+    }
+
+    false
+}
+
+/**
+ * @returns: the values of the list option `name` of `cfg`, empty when it is absent
+ */
+fn list(cfg: &Config, name: [c8])-> [[c8]] {
+    cfg[name].to!{[[c8]]} ()
+} catch {
+    _ => { copy [] }
+}
+
+/**
+ * @returns: the optimization level of -O, 0 when it is not a number
+ */
+fn level(opt: [c8])-> u32 {
+    std::conv::to!{u32} (opt)
+} catch {
+    _ => { 0u32 }
+}
+
+/**
+ * @returns: the output of `input` when -o is not given, its basename with the extension `ext`
+ */
+fn defaultOutput(input: [c8], ext: [c8])-> [c8] {
+    Path(input).stripExtension().file() ~ ext
+}

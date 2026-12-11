@@ -42,7 +42,7 @@ Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, 
 host's by default), `-v`; `brokkr --help` lists them.
 
 The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
-`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints the `Ymir version` and `Midgard version` lines gyllir reads.
+`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints the `Ymir version` line gyllir reads; midgard is released with brokkr, under its version.
 
 `-funittest` compiles the `__test` frames and the test main of the frontend, with the code coverage instrumentation it adds
 unless `-fno-coverage` is given, which `libgymidgard-tests` reads: `gyllir test` runs the tests of midgard with a `brokkr` compiler,
@@ -51,17 +51,18 @@ symbols lookup of midgard relies on, and C sources (`gyllir` compiles the ones o
 
 ## Layout
 
+Each package exports through its root module only what the others use, one class or record per module.
+
 | module | role |
 |---|---|
-| `main.yr` | the driver: options, frontend, generator, emission |
+| `main.yr` | creates the `BrokkrManager` of the command line, and runs it |
+| `brokkr::driver` | the `BrokkrManager` running a compilation, a link or `cc`, the `BrokkrArgumentParser` reading the command line of gyc into `BrokkrOptions`, and the `Linker` of the object files with midgard |
 | `brokkr::frontend` | sets the ymirc state for the target, and parses a file into YIL |
-| `brokkr::generator` | lowers the YIL nodes into an LLVM module, and the types |
-| `brokkr::frame` | lowers the body of a frame into an LLVM function |
-| `brokkr::region` | a try part being lowered: its landing pad and its finally part |
-| `brokkr::constant` | lowers a YIL value into an LLVM constant, the initializer of a global |
-| `brokkr::abi` | how tuples and arrays are passed to functions, and returned |
-| `brokkr::linker` | links the object file into an executable |
-| `brokkr::target` | the LLVM target machine and its data layout |
+| `brokkr::codegen` | the `Generator` lowering the YIL nodes and types into an LLVM module, the `Target` machine and its data layout, and the `Abi` passing tuples and arrays to functions |
+| `brokkr::codegen::frame` | lowers the body of a frame into an LLVM function |
+| `brokkr::codegen::region` | a try part being lowered: its landing pad and its finally part |
+| `brokkr::codegen::constant` | lowers a YIL value into an LLVM constant, the initializer of a global |
+| `brokkr::error` | `BackendError`, a failure of LLVM or of the link |
 | `brokkr::llvm` | the declarations of the LLVM C API |
 
 ## State
@@ -69,7 +70,7 @@ symbols lookup of midgard relies on, and C sources (`gyllir` compiles the ones o
 The generator lowers the YIL types (ints, floats, pointers, arrays, tuples and unions), and the body
 of every frame: variables, affectations, operators, casts, calls, labels and jumps, fields, array
 accesses and literals, and the constants and global variables (weak, thread local, aligned as their type is). Tuples and arrays cross calls as the x86-64 System V ABI passes them
-(`brokkr::abi`), so the code of brokkr and the one of gyc call each other.
+(`brokkr::codegen::abi`), so the code of brokkr and the one of gyc call each other.
 
 `try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
 the exceptions cross the frames of brokkr and of gyc alike.

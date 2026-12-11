@@ -25,6 +25,10 @@ As for the whole repository: `[YMI-XXX][kind] Log`, see the root `CLAUDE.md`.
 
 Code layout:
 - one class (or record) per file
+- a package (`codegen`, `driver`) declares its modules private (`mod ::x;`) and exports through
+  `pub def X: x::X;` in its root module only what other packages or the tests use; its modules see
+  those aliases without importing one another for them
+- `main.yr` only creates the `BrokkrManager` of the command line and runs it, as gyllir does
 
 Concise comments:
 - only describe what the functions do, not what the current work is adding

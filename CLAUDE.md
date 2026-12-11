@@ -60,7 +60,7 @@ compilation**, so the run belongs before the final `gyllir test`, not after.
 
 ## Build / run / test
 
-Build system is `gyllir` (1.18 or later, built with the `brokkr` on `PATH`). The root
+Build system is `gyllir` (1.18.1 or later, built with the `brokkr` on `PATH`). The root
 `gyllir.toml` declares `ymirc` and `midgard` as path targets, the packages of `ymirc/` and
 `midgard/` with a `gyllir.toml` of their own, and `brokkr` linking `ymirc`. Run the commands from
 the root, where they share its compiler and `.deps/`; they name the `ymirc` target, `brokkr`,
@@ -76,6 +76,8 @@ artifacts in its own folder.
   --dry` builds the binary without running it, which is what you want before invoking
   `./ymirc.test` yourself, from `ymirc/`. Results are cached in `ymirc/.ymir_test_success`. The
   build jobs of `gyllir test` are `--build-jobs N`, its `-j` is the one of the test runner.
+  The binary is instrumented only when the build is asked a report: `./ymirc.test -cov` prints
+  `TOTAL:0/0` after a plain `--dry`, so build it with `gyllir test ymirc --dry -cov` (`-m`, `-ct`).
 - `gyllir build --release` / `gyllir test --release` for release-mode builds.
 
 ### Measuring allocation
