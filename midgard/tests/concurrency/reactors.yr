@@ -1,0 +1,392 @@
+in reactors;
+
+use std::concurrency;
+use core::concurrency;
+use std::time;
+use std::rand;
+use core::exception::assertion;
+
+use etc::c::{files, poll, socket};
+
+/**
+ * A waker counting its calls, posting a semaphore at each of them
+ */
+class Counter {
+    let mut _calls: u32 = 0u32;
+    let dmut _sem: &Semaphore = copy Semaphore ();
+
+    pub self () {}
+
+    pub fn wake (mut self) {
+        atomic self {
+            self._calls += 1u32;
+        }
+
+        self._sem:.post ();
+    }
+
+    /**
+     * @returns: the number of times the waker was called so far
+     */
+    pub fn calls (self)-> u32 {
+        atomic self {
+            return self._calls;
+        }
+    }
+
+    /**
+     * @returns: true if the waker was called within a few seconds
+     */
+    pub fn waitCall (mut self)-> bool {
+        self._sem:.wait (timeout-> seconds (5u64))
+    }
+}
+
+/**
+ * @returns: the reading and the writing end of a new pipe
+ */
+fn makePipe ()-> (i32, i32)
+    throws AssertError
+{
+    let fds = copy [-1, -1];
+    assert (files::pipe (fds.ptr) == 0);
+    (fds [0], fds [1])
+}
+
+/**
+ * @returns: the two ends of a new unix stream socket pair
+ */
+fn makeSocketPair ()-> (i32, i32)
+    throws AssertError
+{
+    let fds = copy [-1, -1];
+    assert (socketpair (AddressFamily::AF_UNIX, SocketType::SOCK_STREAM, 0, fds.ptr) == 0);
+    (fds [0], fds [1])
+}
+
+/**
+ * @returns: true if `b` was written
+ */
+fn writeByte (fd: i32, b: u8)-> bool {
+    write (fd, cast!{*void} (&b), 1us) == 1
+}
+
+/**
+ * @returns: the byte read, 0 if none could be
+ */
+fn readByte (fd: i32)-> u8 {
+    let mut b = 0u8;
+    read (fd, cast!{*void} (&b), 1us);
+    b
+}
+
+fn writeLater (fd: i32, b: u8) {
+    sleep (millis (20u64));
+    writeByte (fd, b);
+}
+
+fn closeLater (fd: i32) {
+    sleep (millis (20u64));
+    files::close (fd);
+}
+
+/**
+ * @returns: a thread writing `b` to `fd` after a delay
+ * @info: a spawn right in a test that may throw makes gyc 1.15.0 crash
+ */
+fn startWrite (fd: i32, b: u8)-> future-> void {
+    spawn writeLater (fd, b)
+}
+
+/**
+ * @returns: a thread closing `fd` after a delay
+ */
+fn startClose (fd: i32)-> future-> void {
+    spawn closeLater (fd)
+}
+
+__test epollEventLayout { // the packed layout of glibc on x86_64, which ::size alone does not show (YMI-334)
+    let evs = copy [epoll_event (), epoll_event (data-> epoll_data_t::ofU64 (0x0000000200000001u64))];
+    unsafe {
+        let base = cast!usize (cast!{*void} (evs.ptr));
+        assert (cast!usize (cast!{*void} (&evs [1])) - base == 12us);
+        assert (cast!usize (cast!{*void} (&evs [0].data)) - base == 4us);
+    }
+
+    assert (evs [1].data.fd == 1);
+    assert (evs [1].data.asU64 () == 0x0000000200000001u64);
+}
+
+async receive (fd: i32)-> u8 {
+    await readable (fd);
+    readByte (fd)
+}
+
+__test readWokenOnce {
+    let (r, w) = makePipe ();
+    let dmut counter = copy Counter ();
+    let h = receive (r);
+    assert (!h.poll (&counter:.wake).hasValue);
+
+    let th = startWrite (w, 42u8);
+
+    assert (counter:.waitCall ());
+    if let Ok (b) = h.poll (&counter:.wake) {
+        assert (b == 42u8);
+    } else {
+        assert (false, "still pending once woken");
+    }
+
+    th.value;
+    sleep (millis (20u64));
+    assert (counter.calls () == 1u32);
+
+    deregister (r);
+    files::close (r);
+    files::close (w);
+}
+
+__test readDrivenByRun {
+    let (r, w) = makePipe ();
+    let th = startWrite (w, 7u8);
+
+    assert (receive (r).run () == 7u8);
+    th.value;
+
+    deregister (r);
+    files::close (r);
+    files::close (w);
+}
+
+__test readAndWriteIndependent {
+    let (a, b) = makeSocketPair ();
+    let dmut reader = copy Counter ();
+    let dmut writer = copy Counter ();
+    let dmut rl = copy Readable (a);
+    let dmut wl = copy Writable (a);
+
+    assert (!rl:.poll (&reader:.wake).hasValue);
+    assert (!wl:.poll (&writer:.wake).hasValue);
+
+    assert (writer:.waitCall ()); // the socket buffer is empty, it is writable at once
+    assert (wl:.poll (&writer:.wake).hasValue);
+    sleep (millis (20u64));
+    assert (reader.calls () == 0u32);
+    assert (!rl:.poll (&reader:.wake).hasValue);
+
+    assert (writeByte (b, 1u8));
+    assert (reader:.waitCall ());
+    assert (rl:.poll (&reader:.wake).hasValue);
+    assert (readByte (a) == 1u8);
+
+    sleep (millis (20u64));
+    assert (reader.calls () == 1u32);
+    assert (writer.calls () == 1u32);
+
+    deregister (a);
+    files::close (a);
+    files::close (b);
+}
+
+/**
+ * Replace the file `fd` refers to by the reading end of a new pipe, in one step, so that no other test takes the
+ * number meanwhile
+ * @returns: the writing end of the new pipe
+ */
+fn reuseNumber (fd: i32)-> i32
+    throws AssertError
+{
+    let (r, w) = makePipe ();
+    assert (files::dup2 (r, cast!u32 (fd)) == fd);
+    files::close (r);
+    w
+}
+
+__test deregisterWakesOnce {
+    let (r, w) = makePipe ();
+    let dmut counter = copy Counter ();
+    let dmut leaf = copy Readable (r);
+    assert (!leaf:.poll (&counter:.wake).hasValue);
+
+    deregister (r);
+    assert (counter.calls () == 1u32);
+    assert (leaf:.poll (&counter:.wake).hasValue);
+
+    files::close (w);
+    let w2 = reuseNumber (r);
+    let dmut fresh = copy Counter ();
+    register (r, Interest::READ, &fresh:.wake);
+    assert (writeByte (w2, 3u8));
+    assert (fresh:.waitCall ());
+
+    sleep (millis (20u64));
+    assert (counter.calls () == 1u32);
+    assert (fresh.calls () == 1u32);
+
+    deregister (r);
+    assert (fresh.calls () == 1u32); // its registration ended when it was woken
+    files::close (r);
+    files::close (w2);
+}
+
+__test closedWithoutDeregister {
+    let (r, w) = makePipe ();
+    let dmut stale = copy Counter ();
+    register (r, Interest::WRITE, &stale:.wake); // a reading end is never writable
+    let w2 = reuseNumber (r); // closing w first would hang it up, which wakes it from the thread of the reactor
+    files::close (w);
+
+    let dmut fresh = copy Counter ();
+    register (r, Interest::READ, &fresh:.wake);
+    assert (stale.calls () == 1u32); // its file is gone, it is woken rather than left waiting forever
+    assert (writeByte (w2, 1u8));
+    assert (fresh:.waitCall ());
+
+    sleep (millis (20u64));
+    assert (stale.calls () == 1u32);
+    assert (fresh.calls () == 1u32);
+
+    deregister (r);
+    files::close (r);
+    files::close (w2);
+}
+
+async receiveFrom (fd: i32)-> i32 {
+    let b = await receive (fd);
+    cast!i32 (b)
+}
+
+__test manyPipesRandomOrder {
+    let ends = copy [makePipe () for _ in 0 .. 100];
+    let dmut pool = copy TaskPool (nbThreads-> 4u32);
+    let dmut handles = copy [pool:.submit (receiveFrom (e._0)) for e in ends];
+
+    let dmut order = copy [i for i in 0us .. ends.len];
+    for i in shuffle (alias order) {
+        assert (writeByte (ends [i]._1, cast!u8 (i)));
+    }
+
+    for i in 0us .. handles.len {
+        assert (handles [i]:.wait () == cast!i32 (i));
+    }
+
+    pool:.dispose ();
+    for e in ends {
+        deregister (e._0);
+        files::close (e._0);
+        files::close (e._1);
+    }
+}
+
+__test disposeWakesReader {
+    let dmut p = copy IOPipe::new ();
+    let dmut counter = copy Counter ();
+    let dmut leaf = copy Readable (p.ipipe.getHandle ());
+    assert (!leaf:.poll (&counter:.wake).hasValue);
+
+    p.ipipe:.dispose ();
+    assert (counter.calls () == 1u32);
+    assert (leaf:.poll (&counter:.wake).hasValue);
+    p:.dispose ();
+}
+
+__test hangUpWakesReader {
+    let (r, w) = makePipe ();
+    let th = startClose (w);
+
+    readable (r).run ();
+    th.value;
+
+    let mut b = 0u8;
+    assert (read (r, cast!{*void} (&b), 1us) == 0); // end of file
+    deregister (r);
+    files::close (r);
+}
+
+__test refusedWokenAtOnce {
+    let dmut counter = copy Counter ();
+    register (-1, Interest::READ, &counter:.wake);
+    assert (counter.calls () == 1u32);
+}
+
+__test shutdownWakesLeft {
+    let (r, w) = makePipe ();
+    let dmut reactor = copy Reactor ();
+    let dmut counter = copy Counter ();
+    reactor:.register (r, Interest::READ, &counter:.wake);
+    assert (reactor.len == 1us);
+
+    reactor:.shutdown ();
+    assert (counter.calls () == 1u32);
+    assert (reactor.len == 0us);
+
+    reactor:.register (r, Interest::READ, &counter:.wake); // started again
+    assert (writeByte (w, 1u8));
+    assert (counter:.waitCall ());
+    assert (counter:.waitCall ());
+    assert (counter.calls () == 2u32);
+
+    reactor:.shutdown ();
+    assert (counter.calls () == 2u32);
+    files::close (r);
+    files::close (w);
+}
+
+__test takeWakesWatcher {
+    let (r, w) = makePipe ();
+    let dmut fd = copy Descriptor (r);
+    let dmut counter = copy Counter ();
+    let dmut leaf = copy Readable (fd);
+    assert (!leaf:.poll (&counter:.wake).hasValue);
+
+    assert (fd:.take () == r);
+    assert (counter.calls () == 1u32);
+    assert (leaf:.poll (&counter:.wake).hasValue);
+
+    assert (fd:.take () == -1);
+    assert (fd.fd == -1);
+    assert (counter.calls () == 1u32);
+    files::close (r);
+    files::close (w);
+}
+
+__test takenNeverRegistered { // a leaf over a taken descriptor is ready at once, without registering it
+    let (r, w) = makePipe ();
+    let dmut fd = copy Descriptor (r);
+    fd:.take ();
+
+    let dmut stale = copy Counter ();
+    assert (!fd.watch (Interest::READ, &stale:.wake));
+    let dmut leaf = copy Writable (fd);
+    assert (!leaf:.poll (&stale:.wake).hasValue);
+    assert (stale.calls () == 1u32);
+    assert (leaf:.poll (&stale:.wake).hasValue);
+
+    let dmut fresh = copy Counter ();
+    register (r, Interest::READ, &fresh:.wake); // the number is still registered by nobody else
+    assert (writeByte (w, 1u8));
+    assert (fresh:.waitCall ());
+    assert (stale.calls () == 1u32);
+
+    deregister (r);
+    files::close (r);
+    files::close (w);
+}
+
+async waitTaken (fd: &Descriptor)-> bool {
+    await fd.readable ();
+    fd.fd == -1
+}
+
+__test takeEndsAwait {
+    let (r, w) = makePipe ();
+    let dmut fd = copy Descriptor (r);
+    let dmut pool = copy TaskPool (nbThreads-> 1u32);
+    let dmut h = pool:.submit (waitTaken (fd));
+    sleep (millis (20u64));
+
+    files::close (fd:.take ());
+    assert (h:.wait ());
+    pool:.dispose ();
+    files::close (w);
+}

@@ -1,0 +1,1285 @@
+/**
+ * This class implement a tcp stream used to send remote message
+ * @Authors: Emile Cadorel
+ * @Licence: GPLv3
+ * <hr>
+ * */
+
+in stream;
+
+use std::time;
+use std::net;
+use std::net::wait;
+use std::concurrency;
+use std::net::tcp::{tcp_error, tcp_error_code};
+
+use etc::c::{files, socket, time};
+use etc::runtime::errno;
+
+use std::{traits, conv, format, option};
+use core::exception;
+
+// the most bytes a single send or recv of the async forms transfers
+def MAX_TRANSFER = 1_073_741_824us;
+
+/**
+ * A tcp stream is a tcp connection from a client to a server, or a server to a client.
+ * It can be acquired directly by construction, or using a TcpListener when accepting clients.
+ * Sending and receiving are asyncs (`send`, `receive`, `sendRaw`, `receiveRaw`), awaiting the reactor whenever the
+ * transfer would block and completing with an option holding the TcpError of a failure; their blocking forms carry a
+ * `Blocking` suffix and throw it. Both use the same format, a value sent by one is received by the other.
+ * Disposing the stream completes an async pending on it with a SOCKET_CLOSED TcpError, whatever thread disposes it.
+ * @example:
+ * ```
+ * use std::net::tcp;
+ * use std::conv;
+ * use std::net;
+ *
+ * pub fn greets_client(dmut client: &TcpStream)
+ *    throws TcpError
+ * {
+ *    // Communicate with the client
+ *    client:.sendRawBlocking("Hello !!\n"s8);
+ * }
+ *
+ * fn serve ()
+ *    throws TcpError, CastFailure
+ * {
+ *    let dmut server = copy TcpListener(SockAddr(("127.0.0.1"s8).to!{&IpAddr} (), 8080u16));
+ *    loop {
+ *       // Accept creates a TcpStream to a connected client
+ *       let dmut client = server:.acceptBlocking();
+ *       println("New client connected: ", client);
+ *       greets_client(alias client);
+ *
+ *       // Closing the connection to the client
+ *       client:.dispose();
+ *    }
+ * }
+ * ```
+ *
+ * A TcpStream is also used on the client side to connect to a tcp server.
+ * @example:
+ * ```
+ * use std::net::tcp;
+ * use std::conv;
+ * use std::net;
+ *
+ * fn connect ()
+ *    throws TcpError, CastFailure
+ * {
+ *    let dmut client = copy TcpStream::connect(SockAddr(("127.0.0.1"s8).to!{&IpAddr} (), 8080u16));
+ *
+ *    let dmut result = copy [' 'c8 ; 8us];
+ *    client:.receiveRawBlocking(alias result);
+ *    println("Message from server: ", result);
+ *
+ *    // client is automatically closed when garbabe collected
+ *    // but it is recommanded to close it manually to avoid opening too many sockets
+ *    client:.dispose();
+ * }
+ * ```
+ */
+@final
+pub class TcpStream {
+
+    // Set to true when the socket fails
+    let mut _error: bool = false;
+
+    // The file descriptor of the socket
+    let mut _sockFd: i32 = 0;
+
+    // The ip address to which the stream is connected
+    let mut _addr: SockAddr;
+
+    // The longest wait of a reception, zero waiting forever
+    let mut _recvTimeout: Duration = Duration(0u64, 0u64);
+
+    // The longest wait of a send, zero waiting forever
+    let mut _sendTimeout: Duration = Duration(0u64, 0u64);
+
+    // True if the stream never waits
+    let mut _nonBlocking: bool = false;
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          CTORS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Create a tcp stream with an already opened socket(e.g. for tcp listener)
+     * */
+    pub self (sock: i32, addr: SockAddr)
+        with _sockFd = sock
+        , _addr = addr
+    {}
+
+    /**
+     * Connect the stream to 'addr'
+     * @example:
+     * ```
+     * use std::net::tcp;
+     * use std::conv;
+     * use std::net;
+     *
+     * fn ping ()
+     *    throws TcpError, CastFailure
+     * {
+     *    let addr = SockAddr(("127.0.0.1"s8).to!{&IpAddr} (), 8080u16);
+     *    let dmut client = copy TcpStream::connect(addr);
+     *
+     *    client:.sendRawBlocking("Ping !"s8);
+     *    client:.dispose();
+     * }
+     * ```
+     *
+     * @params:
+     *   - addr: the address to which to connect
+     *   - timeout: the timeout of the connection
+     * @throws:
+     *    - TcpError: if the connection fails, or timeout
+     * */
+    pub self connect(addr: SockAddr, timeout: Duration = seconds(2))
+        with _addr = addr
+        throws TcpError
+    {
+        self:.connectTo(addr, timeout);
+    }
+
+    /**
+     * Connect the stream to `port` on `host`, trying each address the host resolves to in turn
+     * until one connects. The attempts share `timeout`, each one getting an equal part of what
+     * is left of it, so an unreachable address cannot starve the ones after it.
+     * @example:
+     * ```
+     * use std::net::tcp;
+     * use std::net;
+     *
+     * fn ping ()
+     *    throws TcpError, ResolveError
+     * {
+     *    let dmut client = copy TcpStream::connect("localhost", 8080u16);
+     *
+     *    client:.sendRawBlocking("Ping !"s8);
+     *    client:.dispose();
+     * }
+     * ```
+     *
+     * @params:
+     *   - host: a host name or an ip literal (which is not resolved)
+     *   - port: the port to which to connect
+     *   - timeout: the timeout of the connection, the resolution of the host not included
+     * @throws:
+     *    - ResolveError: if the host cannot be resolved
+     *    - TcpError: if no address of the host could be connected to in time
+     * */
+    pub self connect(host: [c8], port: u16, timeout: Duration = seconds(2))
+        with _addr = SockAddr(Ipv4::UNSPECIFIED, port)
+        throws TcpError, ResolveError
+    {
+        let ips = resolve(host);
+        let deadline = Instant::now() + timeout;
+
+        let mut failures = "";
+        let mut connected = false;
+        for i, ip in ips {
+            let left = deadline - Instant::now();
+            if left.isNegative() || left == Duration(0u64, 0u64) {
+                failures = failures ~ (if failures.len == 0us { "" } else { "; " }) ~ "timed out";
+                break;
+            }
+
+            let addr = SockAddr(ip, port);
+            {
+                self:.connectTo(addr, left / cast!u64(ips.len - i));
+                self._addr = addr;
+                connected = true;
+                break;
+            } catch {
+                err: &TcpError => {
+                    failures = failures ~ (if failures.len == 0us { "" } else { "; " }) ~ format("{}: {}", addr, err.msg);
+                }
+            }
+        }
+
+        if !connected {
+            throw copy TcpError(TcpErrorCode::CONNECT, "failed to connect to " ~ host ~ " (" ~ failures ~ ")");
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Bound the time a blocking send waits for room in the send buffer, after which it throws a WOULD_BLOCK TcpError.
+     * The async `send` and `sendRaw` wait as long as it takes, the bound does not apply to them.
+     * The bound is for a whole call, sending every element of a slice or tuple, however many times signals interrupt it.
+     * The stream stays open after a timeout, but the part of the value already sent is not taken back.
+     * @params:
+     *    - timeout: the longest wait, a null or negative one waiting forever
+     * */
+    pub fn setSendTimeout(mut self, timeout: Duration) {
+        self._sendTimeout = if timeout.isNegative() { Duration(0u64, 0u64) } else { timeout };
+    }
+
+    /**
+     * Bound the time a blocking reception waits for data, after which it throws a WOULD_BLOCK TcpError.
+     * The async `receive` and `receiveRaw` wait as long as it takes, the bound does not apply to them.
+     * The bound is for a whole call, receiving every element of a slice or tuple, however many times signals interrupt it.
+     * The stream stays open after a timeout, but the part of the value already received is lost.
+     * @params:
+     *    - timeout: the longest wait, a null or negative one waiting forever
+     * @example:
+     * ```
+     * use std::net::tcp;
+     * use std::time;
+     *
+     * fn poll (dmut stream: &TcpStream)-> [c8]
+     *    throws TcpError
+     * {
+     *    stream:.setRecvTimeout(millis(250u64));
+     *    {
+     *       return stream:.receiveBlocking!{[c8]} ();
+     *    } catch {
+     *       err: &TcpError => {
+     *          if err.code != TcpErrorCode::WOULD_BLOCK { throw err; }
+     *          return "";
+     *       }
+     *    }
+     * }
+     * ```
+     * */
+    pub fn setRecvTimeout(mut self, timeout: Duration) {
+        self._recvTimeout = if timeout.isNegative() { Duration(0u64, 0u64) } else { timeout };
+    }
+
+    /**
+     * Make the blocking sends and receptions of the stream throw a WOULD_BLOCK TcpError instead of waiting.
+     * The async forms are not affected: they await the reactor whenever the transfer would block.
+     * The stream stays open, but the part of a value already transferred when the transfer would block is not taken back.
+     * @params:
+     *    - nonBlocking: true to never wait, false to wait again
+     * @throws:
+     *    - TcpError: if the stream is closed (SOCKET_CLOSED), or the system refuses the option (OPTION)
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * fn tryReceive (dmut stream: &TcpStream)-> u32
+     *    throws TcpError
+     * {
+     *    stream:.setNonBlocking(true);
+     *    {
+     *       return stream:.receiveBlocking!{u32} ();
+     *    } catch {
+     *       err: &TcpError => {
+     *          if err.code != TcpErrorCode::WOULD_BLOCK { throw err; }
+     *          return 0u32; // nothing has arrived yet
+     *       }
+     *    }
+     * }
+     * ```
+     * */
+    pub fn setNonBlocking(mut self, nonBlocking: bool)
+        throws TcpError
+    {
+        self.checkOpen();
+        if !self:.setONonBlock(nonBlocking) {
+            let err = errno();
+            throw copy TcpError(TcpErrorCode::OPTION, "failed to set O_NONBLOCK: (errno = " ~ strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ "))");
+        }
+
+        self._nonBlocking = nonBlocking;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the address to which the stream is connected
+     * */
+    @field
+    pub fn addr(self)-> SockAddr {
+        self._addr
+    }
+
+    /**
+     * @returns: the file descriptor of the socket
+     * @warning: for low level management only
+     * */
+    pub fn getHandle(self)-> i32 {
+        self._sockFd
+    }
+
+    /**
+     * @returns: true iif the socket is still open
+     * */
+    pub fn isOpen(self)-> bool {
+        self._sockFd != 0 && !self._error
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ================================          BLOCKING SENDING          ================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Send the raw bytes of a scalar to the stream, blocking the thread until it is complete
+     * @params:
+     *    - val: the value to send
+     * @throws:
+     *    - TcpError: if the sending failed
+     * */
+    pub fn if isScalar!{T} sendBlocking {T} (mut self, val: T)
+        throws TcpError
+    {
+        self:.sendValue(val, Instant::now() + self._sendTimeout);
+    }
+
+    /**
+     * Send each field of a tuple to the stream, blocking the thread until it is complete
+     * @params:
+     *    - val: the value to send
+     * @throws:
+     *    - TcpError: if the sending failed
+     * */
+    pub fn if isTuple!{T} sendBlocking {T} (mut self, val: T)
+        throws TcpError
+    {
+        self:.sendValue(val, Instant::now() + self._sendTimeout);
+    }
+
+    /**
+     * Send a slice to the stream, blocking the thread until it is complete
+     * @params:
+     *    - val: the value to send
+     * @throws:
+     *    - TcpError: if the sending failed
+     *
+     * @info: Send the slice with metadatas to make it reconstructible on the other end without additional informations.
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * fn exchange (dmut stream: &TcpStream)
+     *    throws TcpError
+     * {
+     *    // With serialization
+     *    stream:.sendBlocking(copy [1, 2, 3, 4]);
+     *    println(stream:.receiveBlocking!{[i32]} ()); // [1, 2, 3, 4]
+     * }
+     * ```
+     * */
+    pub fn sendBlocking {T of [U], U} (mut self, val: T)
+        throws TcpError
+    {
+        self:.sendValue(val, Instant::now() + self._sendTimeout);
+    }
+
+    /**
+     * Send the bytes of a slice to the stream, blocking the thread until it is complete
+     * @params:
+     *    - val: the value to send
+     * @throws:
+     *    - TcpError: if the sending failed
+     *
+     * @info: Send only the bytes of the slice without metadatas to make it reconstructible.
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * fn exchange (dmut stream: &TcpStream)
+     *    throws TcpError
+     * {
+     *    // Without serialization
+     *    stream:.sendRawBlocking(copy [1, 2, 3, 4]);
+     *
+     *    let dmut result = copy [0 ; 4us];
+     *    stream:.receiveRawBlocking(alias result); // raw receive of the data in the slice
+     * }
+     * ```
+     * */
+    pub fn if isScalar!{U} sendRawBlocking {T of [U], U} (mut self, val: T)
+        throws TcpError
+    {
+        self:.innerSendRaw(cast!{*u8} (cast!{*void} (val.ptr)), cast!u32(val.len * cast!usize(U::size)), Instant::now() + self._sendTimeout);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===============================          BLOCKING RECEIVING          ===============================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Receive the raw bytes of a scalar from the stream, blocking the thread until it is complete
+     * @returns: the received value
+     * @throws:
+     *    - TcpError: if the receiving failed
+     * */
+    pub fn if isScalar!{T} receiveBlocking {T} (mut self)-> T
+        throws TcpError
+    {
+        self:.receiveValue!{T} (Instant::now() + self._recvTimeout)
+    }
+
+    /**
+     * Receive each field of a tuple from the stream, blocking the thread until it is complete
+     * @returns: the received value
+     * @throws:
+     *    - TcpError: if the receiving failed
+     * */
+    pub fn if isTuple!{T} receiveBlocking {T} (mut self)-> T
+        throws TcpError
+    {
+        self:.receiveValue!{T} (Instant::now() + self._recvTimeout)
+    }
+
+    /**
+     * Receive a slice sent with its length from the stream, blocking the thread until it is complete
+     * @params:
+     *    - limit: the limit of the slice that can be received(accepting anything <= 'limit')
+     * @throws:
+     *    - TcpError: if the receiving failed
+     *
+     * @info: Receive a slice sent with metadatas, reconstructible without additional informations.
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * fn exchange (dmut stream: &TcpStream)
+     *    throws TcpError
+     * {
+     *    // With serialization
+     *    stream:.sendBlocking(copy [1, 2, 3, 4]);
+     *
+     *    // Setting a receive limit of 8, refusing anything bigger to avoid big memory allocation from network requests
+     *    println(stream:.receiveBlocking!{[i32]} (limit-> 8us)); // [1, 2, 3, 4]
+     * }
+     * ```
+     * */
+    pub fn receiveBlocking {T of [U], U} (mut self, limit: usize = 1024)-> mut[mut U]
+        throws TcpError
+    {
+        self:.receiveValue!{T} (Instant::now() + self._recvTimeout, limit-> limit)
+    }
+
+    /**
+     * Raw receive of a pre allocated slice of data, blocking the thread until it is complete
+     * @params:
+     *    - result: the slice to fill
+     * @throws:
+     *    - TcpError: if the reception failed
+     *
+     * @info: Receive only the bytes of the slice
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * fn exchange (dmut stream: &TcpStream)
+     *    throws TcpError
+     * {
+     *    // Without serialization
+     *    stream:.sendRawBlocking(copy [1, 2, 3, 4]);
+     *
+     *    let dmut result = copy [0 ; 4us];
+     *    stream:.receiveRawBlocking(alias result); // raw receive of the data in a preallocated slice
+     * }
+     * ```
+     * */
+    pub fn if isScalar!{U} receiveRawBlocking {T of [U], U} (mut self, dmut result: T)
+        throws TcpError
+    {
+        self:.innerReceiveRaw(cast!{*u8} (cast!{*void} (result.ptr)), cast!u32(result.len * cast!usize(U::size)), Instant::now() + self._recvTimeout);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          ASYNC SENDING          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Send the raw bytes of a scalar to the stream, awaiting the reactor whenever the send buffer is full.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @params:
+     *    - val: the value to send
+     * @returns: a TcpError if the stream is closed, or the sending failed
+     * */
+    pub async if isScalar!{T} send {T} (mut self, val: T)-> void? {
+        let bytes = toWire(val);
+        await self:.sendAll(bytes.ptr, bytes.len)
+    }
+
+    /**
+     * Send each field of a tuple to the stream, awaiting the reactor whenever the send buffer is full.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @params:
+     *    - val: the value to send
+     * @returns: a TcpError if the stream is closed, or the sending failed
+     * */
+    pub async if isTuple!{T} send {T} (mut self, val: T)-> void? {
+        let bytes = toWire(val);
+        await self:.sendAll(bytes.ptr, bytes.len)
+    }
+
+    /**
+     * Send a slice to the stream, awaiting the reactor whenever the send buffer is full.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @params:
+     *    - val: the value to send
+     * @returns: a TcpError if the stream is closed, or the sending failed
+     *
+     * @info: Send the slice with metadatas, in the format of `sendBlocking`, which `receive` and `receiveBlocking` read.
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * async exchange (dmut stream: &TcpStream)-> [i32]? {
+     *    await stream:.send(copy [1, 2, 3, 4]);
+     *    await stream:.receive!{[i32]} () // parked until the peer answers
+     * }
+     * ```
+     * */
+    pub async send {T of [U], U} (mut self, val: T)-> void? {
+        let bytes = toWire(val);
+        await self:.sendAll(bytes.ptr, bytes.len)
+    }
+
+    /**
+     * Send the bytes of a slice to the stream, awaiting the reactor whenever the send buffer is full.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @params:
+     *    - val: the value to send
+     * @returns: a TcpError if the stream is closed, or the sending failed
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * async greet (dmut client: &TcpStream)-> void? {
+     *    let r = await client:.sendRaw("Hello !!\n"s8);
+     *    client:.dispose();
+     *    r
+     * }
+     * ```
+     * */
+    pub async if isScalar!{U} sendRaw {T of [U], U} (mut self, val: T)-> void? {
+        await self:.sendAll(cast!{*u8} (cast!{*void} (val.ptr)), val.len * U::size)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ================================          ASYNC RECEIVING          =================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Receive the raw bytes of a scalar from the stream, awaiting the reactor whenever nothing has arrived.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @returns: the received value, or a TcpError if the stream is closed, or the receiving failed
+     * */
+    pub async if isScalar!{T} receive {T} (mut self)-> T? {
+        await self:.receiveAsync!{T} ()
+    }
+
+    /**
+     * Receive each field of a tuple from the stream, awaiting the reactor whenever nothing has arrived.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @returns: the received value, or a TcpError if the stream is closed, or the receiving failed
+     * */
+    pub async if isTuple!{T} receive {T} (mut self)-> T? {
+        await self:.receiveAsync!{T} ()
+    }
+
+    /**
+     * Receive a slice sent with its length from the stream, awaiting the reactor whenever nothing has arrived.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @params:
+     *    - limit: the limit of the slice that can be received(accepting anything <= 'limit')
+     * @returns: the received slice, or a TcpError if the stream is closed, the receiving failed, or the slice is
+     *    longer than `limit`
+     * @example:
+     * ```
+     * use std::io;
+     * use std::net::tcp;
+     *
+     * async echo (dmut client: &TcpStream)-> void? {
+     *    let msg = await client:.receive!{[c8]} (limit-> 64us);
+     *    if let Ok(m) = msg {
+     *       return await client:.send(m);
+     *    }
+     *
+     *    println("failed: ", msg);
+     *    {}?
+     * }
+     * ```
+     * */
+    pub async receive {T of [U], U} (mut self, limit: usize = 1024)-> [U]? {
+        await self:.receiveAsync!{T} (limit-> limit)
+    }
+
+    /**
+     * Raw receive of a pre allocated slice of data, awaiting the reactor whenever nothing has arrived.
+     * The timeouts and the non-blocking mode of the stream do not apply.
+     * @params:
+     *    - result: the slice to fill
+     * @returns: a TcpError if the stream is closed, or the receiving failed
+     * */
+    pub async if isScalar!{U} receiveRaw {T of [U], U} (mut self, dmut result: T)-> void? {
+        await self:.recvAll(cast!{*u8} (cast!{*void} (result.ptr)), result.len * U::size)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CLOSING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Dispose the stream by closing the socket, deregistering it from the reactor first, so that an async awaiting it is woken
+     * */
+    pub fn dispose(mut self) {
+        let fd = self._sockFd;
+        if fd > 0 {
+            self._sockFd = 0;
+            self._addr = SockAddr(Ipv4::UNSPECIFIED, 0);
+            self._error = false;
+
+            // No SO_LINGER(on, 0) here : that forces an abortive close (RST, dropping any data
+            // still queued in the kernel send buffer), which truncated responses larger than a
+            // few TCP segments. A plain shutdown()+close() lets the kernel flush pending data.
+            // The shutdown comes before the deregistration: an async registering the socket in
+            // between is woken at once, the socket being readable and writable from then on.
+            socket::shutdown(fd, ShutdownCodes::SHUT_RDWR);
+            deregister(fd);
+            socket::close(fd);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          MISC          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    impl std::stream::Streamable {
+        pub over toStream(self, dmut stream: &std::stream::StringStream) {
+            stream:.write(self.__typeinfo__.name):.write(" (");
+            if self._sockFd == 0 || self._error {
+                stream:.write("CLOSED)");
+            } else {
+                stream:.write("OPEN-> ", self._addr, "/", self._sockFd, ")");
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          DTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    // __dtor(mut self) {
+    // self:.dispose();
+    // }
+
+    /**
+     * Connect the stream to `addr`, ipv4 or ipv6
+     * */
+    prv fn connectTo(mut self, addr: SockAddr, timeout: Duration)
+        throws TcpError
+    {
+        if let SockAddr(ip-> ip: &Ipv6Addr, port-> p) = addr {
+            self:.connectV6(ip, p, timeout);
+        }
+
+        else if let SockAddr(ip-> ip: &Ipv4Addr, port-> p) = addr {
+            self:.connectV4(ip, p, timeout);
+        }
+
+        else {
+            throw copy TcpError(TcpErrorCode::ADDR_TYPE, "unknown address type " ~ (addr.ip.__typeinfo__.name));
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          CONNECTION V4          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Connect the stream to an ipv4 address
+     * */
+    prv fn connectV4(mut self, addr: &Ipv4Addr, port: u16, timeout: Duration)
+        throws TcpError
+    {
+        errno(ErrnoValue::NONE);
+        self._sockFd = socket::socket(AddressFamily::AF_INET, SocketType::SOCK_STREAM, 0);
+
+
+        if self._sockFd <= 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::SOCKET_CREATION, "failed to create socket: (errno = " ~ errStr ~ ")");
+        }
+
+        let servaddr = c_addr::toC(addr, port);
+
+        self:.connectWithTimeout(cast!{*sockaddr} (&servaddr), cast!u32(sockaddr_in::size), timeout);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          CONNECTION V6          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Connect the stream to an ipv6 address
+     * */
+    prv fn connectV6(mut self, addr: &Ipv6Addr, port: u16, timeout: Duration)
+        throws TcpError
+    {
+        errno(ErrnoValue::NONE);
+        self._sockFd = socket::socket(AddressFamily::AF_INET6, SocketType::SOCK_STREAM, 0);
+
+
+        if self._sockFd <= 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::SOCKET_CREATION, "failed to create socket: (errno = " ~ errStr ~ ")");
+        }
+
+        let servaddr = c_addr::toC(addr, port);
+
+        self:.connectWithTimeout(cast!{*sockaddr} (&servaddr), cast!u32(sockaddr_in6::size), timeout);
+    }
+
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==============================          CONNECT WITH TIMEOUT          ==============================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+
+    prv fn connectWithTimeout(mut self, addr: *sockaddr, size: u32, timeout: Duration)
+        throws TcpError
+    {
+        self:.setONonBlock(true);
+
+        let mut res = socket::connect(self._sockFd, addr, size);
+        if res < 0 {
+            let mut err = errno();
+            if err == ErrnoValue::EINPROGRESS {
+                let mut dur = dur_t(timeout.getSec(), timeout.getUSec());
+                let mut myset = fd_set();
+
+                err = loop {
+                    _yrt_fd_zero(alias &myset);
+                    _yrt_fd_set(self._sockFd, &myset);
+
+                    res = select(cast!u32(self._sockFd + 1), null, cast!{*void} (&myset), null, cast!{*void} (&dur));
+                    if (res < 0) {
+                        let selErr = errno();
+                        if selErr == ErrnoValue::EINTR { continue; }
+                        break selErr;
+                    }
+
+                    else if res > 0 {
+                        let lon: u32 = i32::size;
+                        let mut valopt = ErrnoValue::NONE;
+                        if getsockopt(self._sockFd, SocketOptions::SOL_SOCKET, SocketOptions::SO_ERROR, cast!{*void} (&valopt), &lon) < 0 {
+                            break errno();
+                        }
+
+                        break valopt;
+                    }
+
+                    else {
+                        break ErrnoValue::ETIMEDOUT;
+                    }
+                };
+            }
+
+            if err != ErrnoValue::NONE {
+                socket::close(self._sockFd);
+                self._sockFd = 0;
+
+                let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+                throw copy TcpError(TcpErrorCode::SOCKET_CREATION, "failed to connect: (errno = " ~ errStr ~ ")");
+            }
+        }
+
+        // the socket was only made non blocking to wait on select above, and the stream handed to
+        // the caller is expected to block like any other
+        self:.setONonBlock(false);
+    }
+
+    /**
+     * Set or clear the O_NONBLOCK flag of the socket
+     * @returns: false if the system refused it
+     * */
+    prv fn setONonBlock(mut self, on: bool)-> bool {
+        let old = fcntl(self._sockFd, FileFlags::F_GETFL, 0u32);
+        let flags = if on { old | SocketFlag::O_NONBLOCK } else { old & !SocketFlag::O_NONBLOCK };
+
+        old != u32::max && fcntl(self._sockFd, FileFlags::F_SETFL, flags) != u32::max
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          INNER SENDING          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Send the bytes of `val` before `deadline`
+     * */
+    prv fn if isScalar!{T} sendValue {T} (mut self, val: T, deadline: Instant)
+        throws TcpError
+    {
+        self:.innerSendRaw(cast!{*u8} (cast!{*void} (&val)), cast!u32(T::size), deadline);
+    }
+
+    /**
+     * Send each field of `val` before `deadline`
+     * */
+    prv fn if isTuple!{T} sendValue {T} (mut self, val: T, deadline: Instant)
+        throws TcpError
+    {
+        for i in val {
+            self:.sendValue(i, deadline);
+        }
+    }
+
+    /**
+     * Send the length of `val`, then each of its elements, before `deadline`
+     * */
+    prv fn sendValue {T of [U], U} (mut self, val: T, deadline: Instant)
+        throws TcpError
+    {
+        self:.sendValue(val.len, deadline);
+        for i in val {
+            self:.sendValue(i, deadline);
+        }
+    }
+
+    /**
+     * Send `len` bytes from `val` before `deadline`
+     * */
+    prv fn innerSendRaw(mut self, val: *u8, len: u32, deadline: Instant)
+        throws TcpError
+    {
+        self.checkOpen();
+
+        let mut lenToSend = len;
+        let mut cur: *u8 = val;
+        while lenToSend != 0 {
+            let flags = self:.waitReady(PollEvent::POLLOUT, self._sendTimeout, deadline);
+
+            errno(ErrnoValue::NONE);
+            let sent = socket::send(self._sockFd, cast!{*void} (cur), lenToSend, flags | cast!i32(SocketFlag::MSG_NOSIGNAL));
+            if sent <= 0 {
+                self:.checkRetry("failed to send", self._sendTimeout);
+            } else {
+                lenToSend -= cast!u32(sent);
+                cur += cast!usize(sent);
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ================================          INNER RECEIVING          =================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Receive the bytes of a `T` before `deadline`
+     * */
+    prv fn if isScalar!{T} receiveValue {T} (mut self, deadline: Instant)-> T
+        throws TcpError
+    {
+        let mut t: T = T::init;
+        self:.innerReceiveRaw(cast!{*u8} (cast!{*void} (&t)), cast!u32(T::size), deadline);
+        t
+    }
+
+    /**
+     * Receive each field of a `T` before `deadline`
+     * */
+    prv fn if isTuple!{T} receiveValue {T} (mut self, deadline: Instant)-> T
+        throws TcpError
+    {
+        let dmut buffer: [u8 ; T::size] = [0u8 ; T::size];
+        let infos = __pragma!field_infos(T);
+        cte for i in 0 .. T::arity {
+            let f = self:.receiveValue!{__pragma!field_type(T, i)} (deadline);
+            etc::c::memory::memcpy(cast!{*void} (buffer.ptr + infos[i].offset), cast!{*void} (&f), typeof(f)::size);
+        }
+
+        unsafe {
+            return *(etc::runtime::memory::Runtime!{*u8, *T}::_yrt_unsafe_cast(buffer.ptr));
+        }
+    }
+
+    /**
+     * Receive the length of a slice, at most `limit`, then each of its elements, before `deadline`
+     * */
+    prv fn receiveValue {T of [U], U} (mut self, deadline: Instant, limit: usize = 1024)-> mut [mut U]
+        throws TcpError
+    {
+        let len = self:.receiveValue!{usize} (deadline);
+        if len > limit {
+            let a = std::conv::to!{[c8]} (limit);
+            let b = std::conv::to!{[c8]} (len);
+            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Slice reception too big: " ~ a ~ " < " ~ b);
+        }
+
+        let mut result: [mut U] = core::types::array::allocArray!{U} (len);
+        for i in 0us .. len {
+            result[i] = self:.receiveValue!{U} (deadline);
+        }
+
+        alias result
+    }
+
+    /**
+     * Receive `len` bytes into `val` before `deadline`
+     * */
+    prv fn innerReceiveRaw(mut self, val: *u8, len: u32, deadline: Instant)
+        throws TcpError
+    {
+        self.checkOpen();
+
+        let mut cur: *u8 = val;
+        let mut lenToRecv = len;
+        while lenToRecv > 0 {
+            let flags = self:.waitReady(PollEvent::POLLIN, self._recvTimeout, deadline);
+
+            errno(ErrnoValue::NONE);
+            let recv = socket::recv(self._sockFd, cast!{*void} (cur), lenToRecv, flags);
+            if recv == 0 {
+                self._error = true;
+                throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "connection closed by the peer after " ~ to!{[c8]} (len - lenToRecv) ~ "/" ~ to!{[c8]} (len) ~ " bytes");
+            } else if recv < 0 {
+                self:.checkRetry("failed to receive", self._recvTimeout);
+            } else {
+                cur += cast!usize(recv);
+                lenToRecv -= cast!u32(recv);
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          INNER ASYNC          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Receive the raw bytes of a `T`, awaiting the reactor
+     * */
+    prv async if isScalar!{T} receiveAsync {T} (mut self)-> T? {
+        let res = core::types::array::allocArray!{T} (1us);
+        let r = await self:.recvAll(cast!{*u8} (cast!{*void} (res.ptr)), T::size);
+        if let Err(e: &Exception) = r return failure!{T} (e);
+
+        res[0]?
+    }
+
+    /**
+     * Receive each field of a `T`, awaiting the reactor
+     * */
+    prv async if isTuple!{T} receiveAsync {T} (mut self)-> T? {
+        let buffer = core::types::array::allocArray!{u8} (T::size);
+        let infos = __pragma!field_infos(T);
+        cte for i in 0 .. T::arity {
+            let f = await self:.receiveAsync!{__pragma!field_type(T, i)} ();
+            if let Err(e: &Exception) = f return failure!{T} (e);
+            if let Ok(v) = f {
+                etc::c::memory::memcpy(cast!{*void} (buffer.ptr + infos[i].offset), cast!{*void} (&v), typeof(v)::size);
+            }
+        }
+
+        unsafe {
+            return (*(etc::runtime::memory::Runtime!{*u8, *T}::_yrt_unsafe_cast(buffer.ptr)))?;
+        }
+    }
+
+    /**
+     * Receive the length of a slice, at most `limit`, then each of its elements, awaiting the reactor
+     * */
+    prv async receiveAsync {T of [U], U} (mut self, limit: usize = 1024)-> [U]? {
+        let l = await self:.receiveAsync!{usize} ();
+        if let Err(e: &Exception) = l return failure!{[U]} (e);
+
+        let len = l ?? 0us;
+        if len > limit {
+            return failure!{[U]} (copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Slice reception too big: " ~ to!{[c8]} (limit) ~ " < " ~ to!{[c8]} (len)));
+        }
+
+        cte if isScalar!{U} {
+            let result = core::types::array::allocArray!{U} (len);
+            let r = await self:.recvAll(cast!{*u8} (cast!{*void} (result.ptr)), len * U::size);
+            if let Err(e: &Exception) = r return failure!{[U]} (e);
+
+            return result?;
+        } else {
+            let mut result: [U] = [];
+            for _ in 0us .. len {
+                let v = await self:.receiveAsync!{U} ();
+                if let Err(e: &Exception) = v return failure!{[U]} (e);
+                if let Ok(x) = v {
+                    result ~= [x];
+                }
+            }
+
+            return result?;
+        }
+    }
+
+    /**
+     * Send `len` bytes from `val`, awaiting the reactor whenever the send buffer is full
+     * */
+    prv async sendAll(mut self, val: *u8, len: usize)-> void? {
+        let mut done = 0us;
+        while done < len {
+            if !self.isOpen() return self.closedError();
+
+            let fd = self._sockFd;
+            let chunk = if len - done > MAX_TRANSFER { MAX_TRANSFER } else { len - done };
+
+            errno(ErrnoValue::NONE);
+            let sent = socket::send(fd, cast!{*void} (val + done), cast!u32(chunk), cast!i32(SocketFlag::MSG_DONTWAIT) | cast!i32(SocketFlag::MSG_NOSIGNAL));
+            if sent >= 0 {
+                done += cast!usize(sent);
+            } else {
+                let err = errno();
+                if err == ErrnoValue::EAGAIN {
+                    await writable(fd);
+                } else if err != ErrnoValue::EINTR {
+                    return self:.failed("failed to send", err);
+                }
+            }
+        }
+
+        {}?
+    }
+
+    /**
+     * Receive `len` bytes into `val`, awaiting the reactor whenever nothing has arrived
+     * */
+    prv async recvAll(mut self, val: *u8, len: usize)-> void? {
+        let mut done = 0us;
+        while done < len {
+            if !self.isOpen() return self.closedError();
+
+            let fd = self._sockFd;
+            let chunk = if len - done > MAX_TRANSFER { MAX_TRANSFER } else { len - done };
+
+            errno(ErrnoValue::NONE);
+            let got = socket::recv(fd, cast!{*void} (val + done), cast!u32(chunk), cast!i32(SocketFlag::MSG_DONTWAIT));
+            if got > 0 {
+                done += cast!usize(got);
+            } else if got == 0 {
+                self._error = true;
+                return errorOf(TcpErrorCode::SOCKET_CLOSED, "connection closed by the peer after " ~ to!{[c8]} (done) ~ "/" ~ to!{[c8]} (len) ~ " bytes");
+            } else {
+                let err = errno();
+                if err == ErrnoValue::EAGAIN {
+                    await readable(fd);
+                } else if err != ErrnoValue::EINTR {
+                    return self:.failed("failed to receive", err);
+                }
+            }
+        }
+
+        {}?
+    }
+
+    /**
+     * @returns: a SOCKET_CLOSED TcpError, the stream being closed or failed
+     * */
+    prv fn closedError(self)-> void? {
+        errorOf(TcpErrorCode::SOCKET_CLOSED, "Remote connection closed " ~ to!{[c8]} (self._sockFd))
+    }
+
+    /**
+     * Mark the stream as failed
+     * @returns: a SOCKET_CLOSED TcpError describing `err`
+     * */
+    prv fn failed(mut self, what: [c8], err: ErrnoValue)-> void? {
+        self._error = true;
+        errorOf(TcpErrorCode::SOCKET_CLOSED, self.describe(what, err))
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          WAITING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Throw a SOCKET_CLOSED TcpError if the stream is closed, or failed
+     * */
+    prv fn checkOpen(self)
+        throws TcpError
+    {
+        if self._sockFd == 0 || self._error {
+            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "Remote connection closed " ~ to!{[c8]} (self._sockFd));
+        }
+    }
+
+    /**
+     * @returns: true if a transfer waits at most `timeout`, instead of not at all or forever
+     * */
+    prv fn waits(self, timeout: Duration)-> bool {
+        !self._nonBlocking && timeout != Duration(0u64, 0u64)
+    }
+
+    /**
+     * Wait until the socket is ready for `event` or `deadline` passes, if a transfer waits at most `timeout`
+     * @returns: the flags of the transfer, that must not wait once the socket is ready
+     * */
+    prv fn waitReady(mut self, event: PollEvent, timeout: Duration, deadline: Instant)-> i32
+        throws TcpError
+    {
+        if !self.waits(timeout) { return 0; }
+
+        let ready = pollUntil(self._sockFd, event, deadline);
+        if ready == 0 {
+            throw copy TcpError(TcpErrorCode::WOULD_BLOCK, "timed out");
+        } else if ready < 0 {
+            self:.fail("failed to wait", errno());
+        }
+
+        cast!i32(SocketFlag::MSG_DONTWAIT)
+    }
+
+    /**
+     * Throw the error of a failed transfer, unless it is to be retried: interrupted, or woken up for nothing while waiting at most `timeout`
+     * */
+    prv fn checkRetry(mut self, what: [c8], timeout: Duration)
+        throws TcpError
+    {
+        let err = errno();
+        if err == ErrnoValue::EAGAIN && !self.waits(timeout) {
+            throw copy TcpError(TcpErrorCode::WOULD_BLOCK, "the transfer would block");
+        }
+
+        if err != ErrnoValue::EINTR && err != ErrnoValue::EAGAIN {
+            self:.fail(what, err);
+        }
+    }
+
+    /**
+     * Mark the stream as failed, and throw a SOCKET_CLOSED TcpError describing `err`
+     * */
+    prv fn fail(mut self, what: [c8], err: ErrnoValue)
+        throws TcpError
+    {
+        self._error = true;
+        throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, self.describe(what, err));
+    }
+
+    /**
+     * @returns: the message of a failed `what`, describing `err`
+     * */
+    prv fn describe(self, what: [c8], err: ErrnoValue)-> [c8] {
+        let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ "," ~ std::conv::to!{[c8]} (self._sockFd) ~ ")";
+        what ~ ": (errno = " ~ errStr ~ ")"
+    }
+}
+
+/**
+ * @returns: an option holding a TcpError
+ * */
+fn errorOf(code: TcpErrorCode, msg: [c8])-> void? {
+    { throw copy TcpError(code, msg); }?
+}
+
+/**
+ * @returns: the raw bytes of `val`, as `sendBlocking` sends them
+ * */
+fn if isScalar!{T} toWire {T} (val: T)-> [u8] {
+    let res = core::types::array::allocArray!{u8} (T::size);
+    etc::c::memory::memcpy(cast!{*void} (res.ptr), cast!{*void} (&val), T::size);
+    res
+}
+
+/**
+ * @returns: the bytes of each field of `val`, as `sendBlocking` sends them
+ * */
+fn if isTuple!{T} toWire {T} (val: T)-> [u8] {
+    let mut res: [u8] = [];
+    for i in val {
+        res ~= toWire(i);
+    }
+
+    res
+}
+
+/**
+ * @returns: the bytes of the length of `val`, then of each of its elements, as `sendBlocking` sends them
+ * */
+fn toWire {T of [U], U} (val: T)-> [u8] {
+    let mut res = toWire(val.len);
+    cte if isScalar!{U} {
+        let body = core::types::array::allocArray!{u8} (val.len * U::size);
+        etc::c::memory::memcpy(cast!{*void} (body.ptr), cast!{*void} (val.ptr), val.len * U::size);
+        res ~= body;
+    } else {
+        for i in val {
+            res ~= toWire(i);
+        }
+    }
+
+    res
+}

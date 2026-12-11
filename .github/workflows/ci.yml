@@ -1,9 +1,12 @@
 name: CI
 
-# Builds ./ymirc.test once, runs the suite in parallel shards, then merges what they produced back
-# into a single coverage report:
+# Builds brokkr through the three stages of the Dockerfile and the test executables with it, once,
+# then runs them: ymirc's suite in parallel shards merged back into a single coverage report,
+# brokkr's, and midgard's with the checks of its archives and of its doc examples:
 #
-#   build ---> shard (syntax, types, classes, control-flow, literals, lint, regressions) ---> coverage
+#   build -+-> shard (syntax, types, classes, control-flow, literals, lint, regressions) ---> coverage
+#          +-> brokkr
+#          +-> midgard (tests, nidhogg verify, symbols, examples)
 #
 # The shards are independent jobs: they queue one after another while the pool has a single
 # runner, and spread out on their own the day it has more. Either way each one has the machine to
@@ -32,19 +35,40 @@ concurrency:
 env:
   # Unique per run: the shards of two concurrent runs share one docker daemon, and a fixed tag
   # would have them silently testing each other's binary. Dropped again by the `cleanup` job.
-  IMAGE: ymirc-build:${{ github.run_id }}-${{ github.run_attempt }}
+  IMAGE: bootstrap-test:${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   # On a GitHub-hosted runner, so that a skipped run never occupies the self-hosted one. A PR that
-  # was pushed again or closed while this run was queued has nothing left to check here.
+  # was pushed again or closed while this run was queued has nothing left to check here. Also
+  # names the brokkr release the build starts from: the one the release of this commit would be
+  # built by, a pull request counting as merged, and nothing to release counting as a patch.
   gate:
     name: Still the PR's head
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       stale: ${{ steps.head.outputs.stale }}
+      stage0: ${{ steps.stage0.outputs.stage0 }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Name the stage 0 compiler
+        id: stage0
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          ARGS=(--patch-if-none)
+          if [ -n "$TITLE" ]; then ARGS+=(--pending "$TITLE"); fi
+          VERSION="$(bash .github/scripts/next-version.sh "${ARGS[@]}")"
+          STAGE0="$(bash .github/scripts/stage0-version.sh "$VERSION")"
+          echo "::notice::checked as ${VERSION}, built from brokkr ${STAGE0}"
+          echo "stage0=${STAGE0}" >> "$GITHUB_OUTPUT"
+
       - name: Compare with the PR's current head
         id: head
         if: github.event_name == 'pull_request'
@@ -61,7 +85,7 @@ jobs:
           fi
 
   build:
-    name: Build ymirc.test
+    name: Build
     needs: gate
     if: needs.gate.outputs.stale != 'true'
     runs-on: [self-hosted, linux, x64]
@@ -76,6 +100,7 @@ jobs:
       - uses: ./.github/actions/build-image
         with:
           tag: ${{ env.IMAGE }}
+          stage0: ${{ needs.gate.outputs.stage0 }}
           cache-to: "true"
 
       # A warning is reported rather than thrown in debug, which is how the image compiles, so
@@ -126,7 +151,7 @@ jobs:
 
   shard:
     name: ${{ matrix.shard }}
-    needs: build
+    needs: [gate, build]
     runs-on: [self-hosted, linux, x64]
     strategy:
       # One shard failing must not cancel the others: the point of the split is to see every area
@@ -220,6 +245,7 @@ jobs:
       - uses: ./.github/actions/build-image
         with:
           tag: ${{ env.IMAGE }}
+          stage0: ${{ needs.gate.outputs.stage0 }}
 
       - name: Run the ${{ matrix.shard }} tests
         env:
@@ -263,7 +289,7 @@ jobs:
 
   coverage:
     name: Coverage
-    needs: shard
+    needs: [gate, shard]
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v7
@@ -271,6 +297,7 @@ jobs:
       - uses: ./.github/actions/build-image
         with:
           tag: ${{ env.IMAGE }}
+          stage0: ${{ needs.gate.outputs.stage0 }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -321,12 +348,65 @@ jobs:
         if: always()
         run: bash .github/scripts/coverage-summary.sh coverage.txt "${{ steps.run_tests.outcome }}"
 
+  brokkr:
+    name: brokkr
+    needs: [gate, build]
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/build-image
+        with:
+          tag: ${{ env.IMAGE }}
+          stage0: ${{ needs.gate.outputs.stage0 }}
+
+      - name: Run the brokkr tests
+        run: docker run --rm "$IMAGE" ./bin/brokkr.test -sf
+
+  midgard:
+    name: midgard ${{ matrix.check }}
+    needs: [gate, build]
+    runs-on: [self-hosted, linux, x64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: tests
+            run: ./midgard_tests -sf -cov
+          # Cycles running about as often as the heap grows by a tenth: after each mark, every
+          # marked object, root and data segment pointing into an unmarked object aborts the run.
+          - check: nidhogg verify
+            run: NIDHOGG_VERIFY=1 NIDHOGG_GOGC=10 NIDHOGG_STATS=1 ./midgard_tests -sf -j 8
+          - check: symbols
+            run: bash .github/scripts/check-symbols.sh
+          - check: examples
+            run: GYC=brokkr midgard/dev/check-examples.sh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/build-image
+        with:
+          tag: ${{ env.IMAGE }}
+          stage0: ${{ needs.gate.outputs.stage0 }}
+
+      - name: Run the midgard ${{ matrix.check }}
+        id: run
+        env:
+          RUN: ${{ matrix.run }}
+        run: |
+          set -uo pipefail
+          docker run --rm "$IMAGE" bash -c "$RUN" 2>&1 | tee midgard.txt
+
+      - name: Publish coverage summary
+        if: always() && matrix.check == 'tests'
+        run: bash .github/scripts/coverage-summary.sh midgard.txt "${{ steps.run.outcome }}" midgard_tests
+
   cleanup:
     name: Cleanup
     # Whatever happened above, the run's image tag must go: it is unique per run, so leaving it
     # behind piles up one full image per CI run on the self-hosted machine. A gated run built none.
     if: always() && needs.build.result != 'skipped'
-    needs: [build, shard, coverage]
+    needs: [build, shard, coverage, brokkr, midgard]
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: Drop this run's image tag

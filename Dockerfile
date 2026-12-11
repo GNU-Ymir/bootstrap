@@ -1,104 +1,72 @@
 # syntax=docker/dockerfile:1
 
-# Nothing in the Ymir toolchain is built from source here, everything is downloaded as a
-# prebuilt release asset, but the stdlib sources, taken from a git tag:
-#   - `gyc`, the GCC-based Ymir compiler ymirc is compiled with (github.com/GNU-Ymir/gymir),
-#   - `gyllir`, the build tool driving it (github.com/GNU-Ymir/Gyllir),
-#   - the `midgard` standard library sources the test suite compiles against
-#     (github.com/GNU-Ymir/yruntime).
-# The build-args below have no default on purpose - YMIR_VERSION at the repo root is the single
-# source of truth, and every CI workflow computes them from it. To build locally:
+# brokkr is built in three stages, each one installing the .deb of the one before:
+#   stage0  the brokkr release STAGE0_VERSION, the last of the minor before the one being built
+#           (.github/scripts/stage0-version.sh), builds ymirc and brokkr: /deb/stage0, without a std
+#   stage1  that brokkr builds midgard: /deb/stage1, brokkr and midgard
+#   stage2  that one builds every target again: /deb/release, the .deb that is released
+# `test` installs the released .deb and builds the test executables of ymirc, brokkr and midgard
+# with it, which the CI runs.
+#
+# The build-args have no default on purpose - YMIR_VERSION at the repo root is the single source of
+# truth for the toolchain, and every CI workflow computes them from it. To build locally:
 #   . ./YMIR_VERSION
-#   GCC_MAJOR=$(echo "$GCC_VERSION" | cut -d. -f1)
-#   docker build \
-#     --build-arg GYC_RELEASE_TAG="$YMIR_BOOTSTRAP_VERSION" \
-#     --build-arg GYC_ASSET="gyc-${GCC_MAJOR}_${YMIR_BOOTSTRAP_VERSION}_amd64.deb" \
-#     --build-arg GYLLIR_RELEASE_TAG="${GYLLIR_VERSION}" \
-#     --build-arg GYLLIR_ASSET="gyllir_${GYLLIR_VERSION}_amd64.deb" \
-#     --build-arg MIDGARD_TAG="${MIDGARD_VERSION}" \
-#     .
-ARG GYC_RELEASE_TAG
-ARG GYC_ASSET
-ARG GYLLIR_RELEASE_TAG
-ARG GYLLIR_ASSET
-ARG MIDGARD_TAG
+#   docker build --build-arg GYLLIR_VERSION="$GYLLIR_VERSION" --build-arg LLVM_VERSION="$LLVM_VERSION" \
+#                --build-arg STAGE0_VERSION="$(.github/scripts/stage0-version.sh "$(.github/scripts/next-version.sh --patch-if-none)")" .
+ARG GYLLIR_VERSION
+ARG LLVM_VERSION
+ARG STAGE0_VERSION
 
 FROM ubuntu:26.04 AS toolchain
-ARG GYC_RELEASE_TAG
-ARG GYC_ASSET
-ARG GYLLIR_RELEASE_TAG
-ARG GYLLIR_ASSET
-ARG MIDGARD_TAG
+ARG GYLLIR_VERSION
+ARG LLVM_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN test -n "$GYC_RELEASE_TAG" && test -n "$GYC_ASSET" \
-    && test -n "$GYLLIR_RELEASE_TAG" && test -n "$GYLLIR_ASSET" \
-    && test -n "$MIDGARD_TAG" || \
-    (echo "GYC_RELEASE_TAG, GYC_ASSET, GYLLIR_RELEASE_TAG, GYLLIR_ASSET and MIDGARD_TAG build-args are required - see YMIR_VERSION" >&2 && exit 1)
+RUN test -n "$GYLLIR_VERSION" && test -n "$LLVM_VERSION" || \
+    (echo "GYLLIR_VERSION and LLVM_VERSION build-args are required - see YMIR_VERSION" >&2 && exit 1)
 
-# gmp/mpfr are the compile-time arbitrary-precision arithmetic libraries ymirc links against
-# (`libraries = ["gmp", "mpfr"]` in gyllir.toml). zip is only needed by the `package` stage
-# (bundling the golden .yil files below), but installed here since this layer is shared/cached.
+# What the brokkr .deb depends on, the LLVM and the gmp/mpfr it is built against, and what the
+# gyllir installing the stage 0 brokkr needs (curl, dpkg-deb).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git unzip zip libgmp-dev libmpfr-dev \
+        ca-certificates curl git binutils build-essential libgc-dev libdwarf-dev \
+        libgmp-dev libmpfr-dev "llvm-${LLVM_VERSION}-dev" \
     && rm -rf /var/lib/apt/lists/*
 
-# The gyc .deb depends on g++-<N>/gcc-<N>/libgc-dev/libdwarf-dev; `apt-get install ./file.deb`
-# resolves those from the archive instead of a manual dpkg -i + apt --fix-broken dance.
-RUN curl -fsSL -o /tmp/gyc.deb \
-        "https://github.com/GNU-Ymir/gymir/releases/download/${GYC_RELEASE_TAG}/${GYC_ASSET}" \
-    && curl -fsSL -o /tmp/gyllir.deb \
-        "https://github.com/GNU-Ymir/Gyllir/releases/download/${GYLLIR_RELEASE_TAG}/${GYLLIR_ASSET}" \
+RUN curl -fsSL -o /tmp/gyllir.deb \
+        "https://github.com/GNU-Ymir/Gyllir/releases/download/${GYLLIR_VERSION}/gyllir_${GYLLIR_VERSION}_amd64.deb" \
     && apt-get update \
-    && apt-get install -y --no-install-recommends /tmp/gyc.deb /tmp/gyllir.deb \
-    && rm -f /tmp/gyc.deb /tmp/gyllir.deb \
+    && apt-get install -y --no-install-recommends /tmp/gyllir.deb \
+    && rm -f /tmp/gyllir.deb \
     && rm -rf /var/lib/apt/lists/*
 
-RUN gyc --version && command -v gyllir
+RUN gyllir --version
 
-# The stdlib sources the *test suite* needs: every test_resources/*.yr compiled through ymirc
-# loads the external package from <prefix>/include/ymir/<version> (see
-# ymirc::global::state), i.e. the `midgard/` directory of the yruntime tree at MIDGARD_TAG.
-# Staged version-agnostically here so the download stays cached; the build stage below links
-# it under the exact version ymirc asks for.
-RUN mkdir -p /tmp/midgard-src /opt/ymir-stdlib \
-    && curl -fsSL "https://github.com/GNU-Ymir/yruntime/archive/refs/tags/${MIDGARD_TAG}.tar.gz" \
-       | tar -xz -C /tmp/midgard-src --strip-components=1 \
-    && cp -r /tmp/midgard-src/midgard/. /opt/ymir-stdlib/ \
-    && rm -rf /tmp/midgard-src
-
-# Compiles libymirc.a (debug) and, with `test --dry`, the ./ymirc.test unittest executable
-# without running it - the `test` stage below (and the CI workflow, which needs to tee the
-# output) are what actually run it.
-FROM toolchain AS build
+FROM toolchain AS stage0
+ARG STAGE0_VERSION
+RUN test -n "$STAGE0_VERSION" || (echo "the STAGE0_VERSION build-arg is required" >&2 && exit 1)
 WORKDIR /bootstrap
 COPY . .
+RUN printf '[compiler]\nversion = "%s"\n' "$STAGE0_VERSION" > gyllir.toml.override \
+    && gyllir build brokkr --release \
+    && tools/make-deb.sh /deb/stage0
 
-# Read from YMIR_VERSION rather than from the MIDGARD_VERSION constant it is rewritten into:
-# tools/set-version.sh does that rewrite as a pre-build command, so common.yr still carries the
-# previous value here and linking from it would install the stdlib under the wrong version.
-RUN YMIR_STDLIB_VERSION="$(sed -nE 's/^MIDGARD_VERSION=([0-9]+\.[0-9]+).*/\1/p' YMIR_VERSION)" \
-    && test -n "$YMIR_STDLIB_VERSION" || \
-       (echo "could not read MIDGARD_VERSION from YMIR_VERSION" >&2 && exit 1) \
-    && mkdir -p /usr/include/ymir \
-    && ln -sfn /opt/ymir-stdlib "/usr/include/ymir/${YMIR_STDLIB_VERSION}"
+# Every later stage builds with the brokkr the stage before installed.
+FROM stage0 AS stage1
+RUN dpkg -i /deb/stage0/*.deb \
+    && printf '[compiler]\nbin = "brokkr"\n' > gyllir.toml.override \
+    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "$t" || exit 1; done \
+    && tools/make-deb.sh /deb/stage1 --with-midgard
+
+FROM stage1 AS stage2
+RUN dpkg -i /deb/stage1/*.deb \
+    && rm -rf .target \
+    && gyllir build brokkr --release \
+    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "$t" || exit 1; done \
+    && tools/make-deb.sh /deb/release --with-midgard
 
 # The compiler output is kept in the image rather than only in the build log: a warning is
 # non-fatal in debug, which is how this stage compiles, so CI has to read them back afterwards -
 # and it must still see them when this layer comes from the cache and prints nothing.
-RUN bash -o pipefail -c 'gyllir test --dry --build-jobs 12 2>&1 | tee build.log'
-
-FROM build AS test
-RUN ./ymirc.test -sf
-
-# Depends on `test` (not `build`) so a release artifact can never be produced from a tree whose
-# tests fail. `gyllir build --release` rewrites ./libymirc.a in place, hence the debug copy
-# being stashed first.
-#
-# Also bundles the .yil files produced by the release build under .target/release/yils/ into a
-# zip. These are build output (the expanded-YIL dumps for every module of the compiler itself),
-# and let downstream consumers build ymirc without needing the Ymir source.
-FROM test AS package
-RUN gyllir build --release --j 12 \
-    && cp libymirc.a /libymirc_release.a \
-    && find .target/ymirc/release/yils -name '*.yil' -print | zip -q -j /ymirc_yil.zip -@
+FROM stage2 AS test
+RUN dpkg -i /deb/release/*.deb \
+    && bash -o pipefail -c '{ gyllir test ymirc --dry && gyllir test brokkr --dry && gyllir build midgard_tests; } 2>&1 | tee build.log'

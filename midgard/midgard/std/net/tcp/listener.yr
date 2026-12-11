@@ -1,0 +1,439 @@
+/**
+ * This module implements the class 'TcpListener', to create a basic TCP server
+ * and accept clients remote connections.
+ *
+ * @Authors: Emile Cadorel
+ * @Licence: GPLv3
+ */
+
+in listener;
+
+use etc::c::{files, socket};
+use etc::runtime::errno;
+
+use std::concurrency;
+use std::option;
+use std::net::tcp::tcp_error;
+
+/**
+ * A listener accepting the tcp connections made to the address it binds.
+ * Its listening socket never blocks: `accept` is an async awaiting the reactor while no connection is pending, and
+ * `acceptBlocking` waits with poll, so that several threads can accept on the same listener.
+ * */
+@final
+pub class TcpListener {
+
+    // The socket on which the listener listens
+    let mut _sockFd: i32 = 0;
+
+    // The address bounded by the listener
+    let mut _addr: SockAddr;
+
+    // True if accepting ipv4 connections
+    let mut _isV4: bool = false;
+
+    /**
+     * Create a tcp listener
+     * @params:
+     *    - addr: the address to bind, defining the remote addresses that are accepted by the listener
+     *    - backlog: the maximum length to which the queue of pending connections may grow
+     * @example:
+     * ```
+     * use std::net::tcp;
+     * use std::conv;
+     * use std::net;
+     *
+     * fn serve ()
+     *    throws TcpError, CastFailure
+     * {
+     *    let dmut server = copy TcpListener(SockAddr(("0.0.0.0"s8).to!{&IpAddr} (), 8080u16));
+     *    loop {
+     *       let dmut client = server:.acceptBlocking();
+     *       client:.sendRawBlocking("Hello !\n"s8);
+     *       client:.dispose();
+     *    }
+     * }
+     * ```
+     * */
+    pub self (addr: SockAddr, backlog: u32 = 10)
+        with _addr = addr
+        throws TcpError
+    {
+        if let SockAddr(ip-> ip: &Ipv6Addr, port-> p) = addr {
+            self._isV4 = false;
+            self:.bindV6(ip, p, backlog);
+        }
+
+        else if let SockAddr(ip-> ip: &Ipv4Addr, port-> p) = addr {
+            self._isV4 = true;
+            self:.bindV4(ip, p, backlog);
+        }
+
+        else {
+            throw copy TcpError(TcpErrorCode::ADDR_TYPE, "unknown address type " ~ (addr.ip.__typeinfo__.name));
+        }
+
+        // a pending connection can be taken by another thread between a readiness and the accept
+        setNonBlocking(self._sockFd, true);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the address bound by the listener
+     * */
+    @field
+    pub fn addr(self)-> SockAddr {
+        self._addr
+    }
+
+    /**
+     * @returns: the handle of the tcp listener
+     * @warning: for low level management only
+     * */
+    pub fn getHandle(self)-> i32 {
+        self._sockFd
+    }
+
+    /**
+     * @returns: true until the listener is disposed
+     * */
+    pub fn isOpen(self)-> bool {
+        self._sockFd > 0
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          ACCEPT          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Wait for a new client connection, blocking the thread
+     * @returns: the TcpStream used to communicate with the client, in blocking mode
+     * @throws:
+     *    - TcpError: if the listener is closed (SOCKET_CLOSED), or the accept fails (ACCEPT)
+     * @example:
+     * ```
+     * use std::net::tcp;
+     * use std::conv;
+     * use std::net;
+     *
+     * pub fn greets_client(dmut client: &TcpStream)
+     *    throws TcpError
+     * {
+     *    // Communicate with the client
+     *    client:.sendRawBlocking("Hello !!\n"s8);
+     * }
+     *
+     * fn serve ()
+     *    throws TcpError, CastFailure
+     * {
+     *    let dmut server = copy TcpListener(SockAddr(("127.0.0.1"s8).to!{&IpAddr} (), 4000u16));
+     *    loop {
+     *       let dmut client = server:.acceptBlocking(); // blocks until a client is connected
+     *       println("New client connected: ", client);
+     *       greets_client(alias client);
+     *
+     *       client:.dispose();
+     *    }
+     * }
+     * ```
+     * */
+    pub fn acceptBlocking(mut self)-> dmut &stream::TcpStream
+        throws TcpError
+    {
+        while self.isOpen() {
+            let dmut client = self:.tryAccept();
+            if let Ok(dmut c) = alias client {
+                return alias c;
+            }
+
+            let fds = pollfd_t(self._sockFd, PollEvent::POLLIN);
+            while socket::poll(&fds, 1us, u32::max) < 0 && errno() == ErrnoValue::EINTR {}
+        }
+
+        throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "the listener is closed");
+    }
+
+    /**
+     * Wait for a new client connection, awaiting the reactor while none is pending.
+     * Disposing the listener completes a pending accept with a SOCKET_CLOSED TcpError.
+     * One async accept at a time awaits a listener, the reactor keeping a single waker per descriptor: serve the
+     * clients concurrently from one accepting loop rather than from concurrent accepts.
+     * @returns: the TcpStream used to communicate with the client, in blocking mode, or a TcpError if the listener is
+     *    closed (SOCKET_CLOSED), or the accept fails (ACCEPT)
+     * @example:
+     * ```
+     * use std::net::tcp;
+     *
+     * async serve (dmut server: &TcpListener)-> void? {
+     *    loop {
+     *       let dmut client = alias (await server:.accept()); // parked until a client is connected
+     *       if let Ok(dmut c) = alias client {
+     *          await c:.sendRaw("Hello !\n"s8);
+     *          c:.dispose();
+     *       } else {
+     *          break;
+     *       }
+     *    }
+     *
+     *    {}?
+     * }
+     * ```
+     * */
+    pub async accept(mut self)-> dmut (&stream::TcpStream)? {
+        while self.isOpen() {
+            {
+                let dmut client = self:.tryAccept();
+                if client.hasValue {
+                    return alias client;
+                }
+            } catch {
+                err: &TcpError => {
+                    return failure!{&stream::TcpStream} (err);
+                }
+            }
+
+            await readable(self._sockFd);
+        }
+
+        failure!{&stream::TcpStream} (copy TcpError(TcpErrorCode::SOCKET_CLOSED, "the listener is closed"))
+    }
+
+    /**
+     * Accept a pending connection without waiting, again when a signal interrupts it
+     * @returns: the connected client, in blocking mode, none if no connection is pending
+     * */
+    prv fn tryAccept(mut self)-> dmut (&stream::TcpStream)?
+        throws TcpError
+    {
+        if self._isV4 {
+            return self:.tryAccept!{sockaddr_in} ();
+        }
+
+        self:.tryAccept!{sockaddr_in6} ()
+    }
+
+    /**
+     * Accept a pending connection whose address is an `A`, without waiting
+     * @returns: the connected client, in blocking mode, none if no connection is pending
+     * */
+    prv fn tryAccept {A} (mut self)-> dmut (&stream::TcpStream)?
+        throws TcpError
+    {
+        let mut client = A();
+        let mut len = A::size;
+
+        let mut sock = 0;
+        let mut err = ErrnoValue::EINTR;
+        while sock <= 0 && err == ErrnoValue::EINTR {
+            errno(ErrnoValue::NONE);
+            sock = socket::accept(self._sockFd, alias &client, alias &len);
+            err = errno();
+        }
+
+        if sock > 0 {
+            setNonBlocking(sock, false);
+            return (copy stream::TcpStream(sock, self.readClientAddr(client)))?;
+        }
+
+        if err == ErrnoValue::EAGAIN {
+            return none;
+        }
+
+        if !self.isOpen() {
+            throw copy TcpError(TcpErrorCode::SOCKET_CLOSED, "the listener is closed");
+        }
+
+        let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+        throw copy TcpError(TcpErrorCode::ACCEPT, "failed to accept client: (errno = " ~ errStr ~ ")");
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CLOSING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Close the listening socket, deregistering it from the reactor first, so that an accept waiting on it, async or
+     * blocking, from any thread, completes with a SOCKET_CLOSED TcpError. The streams it accepted stay open.
+     * */
+    pub fn dispose(mut self) {
+        let fd = self._sockFd;
+        if fd > 0 {
+            self._sockFd = 0;
+
+            // the shutdown wakes the accepts waiting on the socket, an async registering it before the close included
+            socket::shutdown(fd, ShutdownCodes::SHUT_RDWR);
+            deregister(fd);
+            socket::close(fd);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ================================          ADDRESS READING          =================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read the client address from the accepted sockaddr_in structure
+     * @returns: the ipv4 address of the client
+     * */
+    prv fn readClientAddr(self, addr: sockaddr_in)-> SockAddr
+        throws TcpError
+    {
+        if (addr.sin_family != AddressFamily::AF_INET) {
+            throw copy TcpError(TcpErrorCode::ADDR_TYPE, "malformed client address");
+        }
+
+        c_addr::fromC(addr)
+    }
+
+    /**
+     * Read the client address from the accepted sockaddr_in structure
+     * @returns: the ipv6 address of the client
+     * */
+    prv fn readClientAddr(self, addr: sockaddr_in6)-> SockAddr
+        throws TcpError
+    {
+        if addr.sin6_family != AddressFamily::AF_INET6 {
+            throw copy TcpError(TcpErrorCode::ADDR_TYPE, "malformed client address");
+        }
+
+        c_addr::fromC(addr)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          BIND V4          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Bind an ipv4 address and start listening on it
+     * */
+    prv fn bindV4(mut self, addr: &Ipv4Addr, port: u16, backlog: u32)
+        throws TcpError
+    {
+        errno(ErrnoValue::NONE);
+        self._sockFd = socket::socket(AddressFamily::AF_INET, SocketType::SOCK_STREAM, 0);
+        if self._sockFd <= 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::SOCKET_CREATION, "failed to create socket: (errno = " ~ errStr ~ ")");
+        }
+
+        // Without this, a restart (e.g. after SIGINT) fails to rebind the same port while a
+        // previous connection accepted on it is still in TIME_WAIT
+        let mut reuse: i32 = 1;
+        socket::setsockopt(self._sockFd, socket::SOL_SOCKET, socket::SocketOptions::SO_REUSEADDR,
+                            cast!{*void} (&reuse), cast!u32(i32::size));
+
+        let mut servaddr = c_addr::toC(addr, port);
+
+        if socket::bind(self._sockFd, &servaddr, cast!u32(sockaddr_in::size)) != 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::BIND, "failed to bind: (errno = " ~ errStr ~ ")");
+        }
+
+        if socket::listen(self._sockFd, cast!i32(backlog)) != 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::BIND, "failed to listen: (errno = " ~ errStr ~ ")");
+        }
+
+        if port == 0 {
+            let mut len = sockaddr_in::size;
+            let r = socket::getsockname(self._sockFd, alias &servaddr, alias &len);
+            if r == 0 {
+                self._addr = SockAddr(addr, ntohs(servaddr.sin_port));
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          BIND V6          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Bind an ipv6 address and start listening on it
+     * */
+    prv fn bindV6(mut self, addr: &Ipv6Addr, port: u16, backlog: u32)
+        throws TcpError
+    {
+        errno(ErrnoValue::NONE);
+        self._sockFd = socket::socket(AddressFamily::AF_INET6, SocketType::SOCK_STREAM, 0);
+        if self._sockFd <= 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::SOCKET_CREATION, "failed to create socket: (errno = " ~ errStr ~ ")");
+        }
+
+        // Without this, a restart (e.g. after SIGINT) fails to rebind the same port while a
+        // previous connection accepted on it is still in TIME_WAIT
+        let mut reuse: i32 = 1;
+        socket::setsockopt(self._sockFd, socket::SOL_SOCKET, socket::SocketOptions::SO_REUSEADDR,
+                            cast!{*void} (&reuse), cast!u32(i32::size));
+
+        let mut servaddr = c_addr::toC(addr, port);
+
+        if socket::bind(self._sockFd, &servaddr, cast!u32(sockaddr_in6::size)) != 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::BIND, "failed to bind: (errno = " ~ errStr ~ ")");
+        }
+
+        if socket::listen(self._sockFd, cast!i32(backlog)) != 0 {
+            let err = errno();
+            let errStr = strerrno(err) ~ " (" ~ std::conv::to!{[c8]} (cast!i32 (err)) ~ ")";
+
+            throw copy TcpError(TcpErrorCode::BIND, "failed to listen: (errno = " ~ errStr ~ ")");
+        }
+
+        if port == 0 {
+            let mut len = sockaddr_in6::size;
+            let r = socket::getsockname(self._sockFd, alias &servaddr, alias &len);
+            if r == 0 {
+                self._addr = SockAddr(addr, ntohs(servaddr.sin6_port));
+            }
+        }
+    }
+
+}
+
+/**
+ * Set or clear the O_NONBLOCK flag of `fd`
+ * */
+fn setNonBlocking(fd: i32, on: bool) {
+    let old = fcntl(fd, FileFlags::F_GETFL, 0u32);
+    if old != u32::max {
+        fcntl(fd, FileFlags::F_SETFL, if on { old | SocketFlag::O_NONBLOCK } else { old & !SocketFlag::O_NONBLOCK });
+    }
+}

@@ -1,0 +1,309 @@
+/**
+ * The entry points of the collector: the allocations and the write barriers compiled code and
+ * the runtime call, the finalizers, the roots and the threads the runtime registers, and the
+ * control of the collector.
+ */
+in api;
+
+use core::nidhogg::{cycle, mark, state, sys, thread};
+
+/**
+ * @params:
+ *    - size: the size of the object
+ *    - flags: 1 if the object holds no pointer, so that it is never scanned
+ * @returns: a new zeroed object of `size` bytes
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_alloc (size: usize, flags: u8)-> usize {
+    allocate (size, flags)
+}
+
+/**
+ * The write barrier of a store of the pointer `val` into the slot `slot`, shading the pointer it
+ * overwrites and the one it stores, for code making the store itself. A handshake that parked the
+ * thread once the shading was done may have started a marking the shading was not part of: the
+ * shading is done again. The stores of _yrt_nh_store_ptr leave no such gap
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_wb (slot: usize, val: usize) {
+    loop {
+        let ts = enterBusy ();
+        if (marking ()) {
+            _yrt_i_nh_shade_pair (ld (slot), val);
+        }
+
+        if (!leaveBusy (ts)) break;
+    }
+}
+
+/**
+ * The write barrier of a store of the `size` bytes at `src` into the ones at `dst`, shading what
+ * both point to, again if a handshake parked the thread once it was done (see _yrt_nh_wb)
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_wb_range (dst: usize, src: usize, size: usize) {
+    loop {
+        let ts = enterBusy ();
+        if (marking ()) {
+            _yrt_i_nh_shade_ranges (dst, src, size);
+        }
+
+        if (!leaveBusy (ts)) break;
+    }
+}
+
+/**
+ * Shade the pointer `old` a store overwrites and the one `val` it stores, the thread being busy
+ * and the collector marking (see _yrt_nh_store_ptr)
+ * */
+@nogc
+pub extern (C) fn _yrt_i_nh_shade_pair (old: usize, val: usize) {
+    shadeFromThread (old);
+    shadeFromThread (val);
+}
+
+/**
+ * Shade what the `size` bytes at `dst` and the ones at `src` (unless it is 0) point to, the thread
+ * being busy and the collector marking (see _yrt_nh_store)
+ * */
+@nogc
+pub extern (C) fn _yrt_i_nh_shade_ranges (dst: usize, src: usize, size: usize) {
+    scanRangeFromThread (dst, dst + size);
+    if (src != 0us) {
+        scanRangeFromThread (src, src + size);
+    }
+}
+
+/**
+ * Store the `size` bytes at `src` (zeros if it is 0) into the ones at `dst` through the write
+ * barrier, from a thread unknown to the collector
+ * */
+@nogc
+pub extern (C) fn _yrt_i_nh_store_foreign (dst: usize, src: usize, size: usize) {
+    let ts = enterBusy ();
+    if (marking ()) {
+        _yrt_i_nh_shade_ranges (dst, src, size);
+    }
+
+    if (src != 0us) {
+        memmove (dst, src, size);
+    } else {
+        memset (dst, 0, size);
+    }
+
+    leaveBusy (ts);
+}
+
+/**
+ * Shade what the `size` bytes at `src` point to, before they are copied into a new object
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_shade_range (src: usize, size: usize) {
+    _yrt_nh_wb_range (src, 0us, size);
+}
+
+/**
+ * Register the finalizer `fn_` of the object `obj`, called with it once it is unreachable
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_register_finalizer (obj: usize, fn_: usize) {
+    registerFinalizer (obj, fn_);
+}
+
+/**
+ * Register the memory [lo, hi), which the collector does not allocate, as a root
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_add_roots (lo: usize, hi: usize) {
+    let dmut g = G ();
+    _yrt_i_nh_mutex_lock ((*g).rootsLock);
+    pushPair (cast!usize (&((*g).roots)), cast!usize (&((*g).nroots)), cast!usize (&((*g).capRoots)), lo, hi);
+    _yrt_i_nh_mutex_unlock ((*g).rootsLock);
+}
+
+/**
+ * Forget the root [lo, hi)
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_remove_roots (lo: usize, hi: usize) {
+    let dmut g = G ();
+    _yrt_i_nh_mutex_lock ((*g).rootsLock);
+    for i in 0us .. (*g).nroots {
+        if (ld ((*g).roots + i * 16us) == lo && ld ((*g).roots + i * 16us + 8us) == hi) {
+            (*g).nroots = (*g).nroots - 1us;
+            st ((*g).roots + i * 16us, ld ((*g).roots + (*g).nroots * 16us));
+            st ((*g).roots + i * 16us + 8us, ld ((*g).roots + (*g).nroots * 16us + 8us));
+            break;
+        }
+    }
+
+    _yrt_i_nh_mutex_unlock ((*g).rootsLock);
+}
+
+/**
+ * Make the calling thread known to the collector, before it reads any pointer
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_register_thread () {
+    register ();
+}
+
+/**
+ * Run a whole cycle, and wait until it is over
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_collect () {
+    collect ();
+}
+
+/**
+ * Wait until the finalizers queued have run
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_wait_finalizers () {
+    waitFinalizers ();
+}
+
+/**
+ * @returns: the bytes the last completed cycle found reachable, 0 before the first one ends. A
+ * thread holding a span while the cycle swept leaves its unreachable objects counted
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_live_bytes ()-> u64 {
+    let g = G ();
+    _yrt_i_nh_load64 (cast!usize (&((*g).heapMarked)))
+}
+
+/**
+ * @returns: the bytes allocated since the program started, exact while no other thread allocates
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_allocated ()-> u64 {
+    let g = G ();
+    _yrt_i_nh_mutex_lock ((*g).threadsLock);
+    let mut total = _yrt_i_nh_load64 (cast!usize (&((*g).statAllocated)));
+    let mut ts = ld ((*g).threads);
+    while (ts != 0us) {
+        total = total + _yrt_i_nh_load64 (cast!usize (&((*thread (ts)).allocated)));
+        ts = (*thread (ts)).next;
+    }
+
+    _yrt_i_nh_mutex_unlock ((*g).threadsLock);
+    total
+}
+
+/**
+ * Run a last cycle and the finalizers it queues, the program exiting
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_exit () {
+    let dmut g = G ();
+    if ((*g).forked == 0u8 && (*g).disabled == 0u64 && _yrt_i_nh_load64 (cast!usize (&((*g).started))) != 0u64) {
+        collect ();
+        waitFinalizers ();
+    }
+
+    printStats ();
+}
+
+/**
+ * Leave the calling thread, which crashed and prints its trace before it aborts, out of the
+ * collector: it allocates from the C allocator, and never parks in a handshake
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_crash () {
+    let dmut g = G ();
+    _yrt_i_nh_store64 (cast!usize (&((*g).crashed)), _yrt_i_nh_thread_self ());
+}
+
+/**
+ * Prevent the cycles from starting, until _yrt_nh_enable is called as many times
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_disable () {
+    let dmut g = G ();
+    _yrt_i_nh_mutex_lock ((*g).lock);
+    (*g).disabled = (*g).disabled + 1u64;
+    _yrt_i_nh_mutex_unlock ((*g).lock);
+}
+
+/**
+ * Let the cycles start again
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_enable () {
+    let dmut g = G ();
+    _yrt_i_nh_mutex_lock ((*g).lock);
+    if ((*g).disabled != 0u64) {
+        (*g).disabled = (*g).disabled - 1u64;
+    }
+
+    _yrt_i_nh_cond_broadcast ((*g).cond);
+    _yrt_i_nh_mutex_unlock ((*g).lock);
+}
+
+/**
+ * @returns: 1 iif the cycles can start
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_is_enabled ()-> u8 {
+    cast!u8 ((*G ()).disabled == 0u64)
+}
+
+/**
+ * Take every lock of the collector before a fork, in the order they nest, so that none is held by
+ * another thread. Once the lock of the threads is held no round can park the thread, which then
+ * counts as allocating, so that no round parks it to take one of the others either.
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_atfork_prepare () {
+    let g = G ();
+    let dmut t = thread (register ());
+    _yrt_i_nh_mutex_lock ((*g).rootsLock);
+    _yrt_i_nh_mutex_lock ((*g).finLock);
+    _yrt_i_nh_mutex_lock ((*g).threadsLock);
+
+    (*t).inAlloc = 1u8;
+    for k in 0us .. NLISTS {
+        _yrt_i_nh_mutex_lock (ld ((*g).listLocks + k * 8us));
+    }
+
+    _yrt_i_nh_mutex_lock ((*g).heapLock);
+    _yrt_i_nh_mutex_lock ((*g).workLock);
+    _yrt_i_nh_mutex_lock ((*g).lock);
+}
+
+/**
+ * Release the locks taken before a fork, in the parent
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_atfork_parent () {
+    let g = G ();
+    _yrt_i_nh_mutex_unlock ((*g).lock);
+    _yrt_i_nh_mutex_unlock ((*g).workLock);
+    _yrt_i_nh_mutex_unlock ((*g).heapLock);
+    for k in 0us .. NLISTS {
+        _yrt_i_nh_mutex_unlock (ld ((*g).listLocks + k * 8us));
+    }
+
+    let dmut t = thread (_yrt_i_nh_get_self ());
+    (*t).inAlloc = 0u8;
+
+    _yrt_i_nh_mutex_unlock ((*g).threadsLock);
+    _yrt_i_nh_mutex_unlock ((*g).finLock);
+    _yrt_i_nh_mutex_unlock ((*g).rootsLock);
+}
+
+/**
+ * Release the locks taken before a fork, in the child, which collects no more: it only has the
+ * thread that forked, and is about to exec
+ * */
+@nogc
+pub extern (C) fn _yrt_nh_atfork_child () {
+    let dmut g = G ();
+    _yrt_nh_atfork_parent ();
+    (*g).forked = 1u8;
+    (*g).collecting = 0u8;
+    (*g).disabled = (*g).disabled + 1u64;
+    _yrt_i_nh_store8 (cast!usize (&_yrt_nh_marking), 0u8);
+}

@@ -1,0 +1,352 @@
+/**
+ * This module implements the `SubProcess` class, that is used to spawn sub processes.
+ * Waiting for a subprocess and reading or writing its pipes are asyncs, driven by the reactor; their blocking forms
+ * carry a `Blocking` suffix. A subprocess filling its stdout pipe stops until it is read, so read it before, or
+ * while, waiting for it.
+ * @Authors: Emile Cadorel
+ * @License: GPLv3
+ * <hr>
+ * @example:
+ * ```
+ * use std::io;
+ * use std::concurrency;
+ * use std::fs;
+ *
+ * async run (dmut proc: &SubProcess)-> [u8]? {
+ *     let out = await proc.stdout:.readAll (); // up to the end of file, when the subprocess closes it
+ *     let code = await proc:.wait ();
+ *     println ("exit code ", code);
+ *     out
+ * }
+ *
+ * // Spawn a sub process that run the ls command in the directory /path/to/print
+ * let dmut proc = copy SubProcess ("ls"s8, copy ["-la"s8], cwd-> Path ("/path/to/print"));
+ *
+ * // Start the subprocess
+ * proc:.start ()?; // might throw FsError
+ *
+ * println (run (alias proc).run ());
+ * ```
+ */
+
+in process;
+
+use core::concurrency;
+
+use core::exception::io;
+
+use etc::c::{process, socket};
+use etc::runtime::{gc, threads};
+
+use std::concurrency::{reactor, utils};
+use std::fs;
+use std::option;
+
+// the option of waitpid returning at once if the process is still running
+def WNOHANG = 1;
+
+@final
+pub class SubProcess {
+
+    // The command to launch
+    let _cmd: [c8] = "";
+
+    // The list of argument passed to the command line
+    let _args: [[c8]] = [];
+
+    // The path of the execution of the command
+    let _cwd: Path = Path(".");
+
+    // The pid of the spawned command
+    let mut _pid: u32 = 0;
+
+    // The exit code of the command, once it was waited for
+    let mut _code: i32 = -1;
+    let mut _reaped: bool = false;
+
+    let dmut _stdin: (&IOPipe)? = none;
+    let dmut _stdout: (&IOPipe)? = none;
+    let dmut _stderr: (&IOPipe)? = none;
+
+    /**
+     * Run a process in parallel of this process execution
+     * @params:
+     *    - cmd: the command to launch
+     *    - args: the list of argument passed to the command
+     *    - cwd: the path location of the execution
+     * */
+    pub self (cmd: [c8], args: [[c8]], cwd: Path = Path("."))
+        with _cmd = cmd
+        , _args = args
+        , _cwd = cwd
+    {}
+
+    /**
+     * Start the subprocess
+     * @params:
+     *    - redirect: iif true redirect stdin/out/err
+     * @throws:
+     *    - IOError: if the creation of the pipes fails
+     *    - FsError: if the cwd path does not exist
+     * @info: does nothing if the process is already started
+     * */
+    pub fn start(mut self, redirect: bool = true)-> dmut &SubProcess
+        throws FsError
+    {
+        if (self._pid != 0) return alias self;
+
+        if !std::fs::isDir(self._cwd) throw copy FsError(FsErrorCode::PARENT_DONT_EXIST, self._cwd.toStr());
+
+        if (redirect) {
+            self._stdin = (copy IOPipe::new())?;
+            self._stdout = (copy IOPipe::new())?;
+            self._stderr = (copy IOPipe::new())?;
+        }
+
+        let cmds: [*c8] = [std::conv::toStringZ(self._cmd)] ~ copy [std::conv::toStringZ(a) for a in self._args];
+        let cwd = std::conv::toStringZ(self._cwd.toStr());
+
+        self._pid = threads::_yrt_fork();
+        if (self._pid == 0) self:.child(cmds, cwd);
+
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin.ipipe:.dispose();
+            stdin.opipe:.setNonBlocking();
+        }
+
+        if let Ok(dmut stdout) = alias self._stdout {
+            stdout.opipe:.dispose();
+            stdout.ipipe:.setNonBlocking();
+        }
+
+        if let Ok(dmut stderr) = alias self._stderr {
+            stderr.opipe:.dispose();
+            stderr.ipipe:.setNonBlocking();
+        }
+
+        alias self
+    }
+
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          SYNC          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Wait for the subprocess to be finished, blocking the thread. Its stdin is closed first.
+     * @returns: the exit code of the subprocess, `128 + n` if the signal `n` killed it (the way a
+     *    shell reports it), -1 if it could not be waited for
+     * */
+    pub fn waitBlocking(mut self)-> i32 {
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin:.dispose();
+        }
+
+        self:.reap(0);
+        self._code
+    }
+
+    /**
+     * Wait for the subprocess to be finished, awaiting the reactor on a pidfd of the subprocess. Its stdin is closed
+     * first.
+     * @returns: the exit code of the subprocess (see `waitBlocking`), or an IOError if it cannot be watched (Linux
+     *    before 5.3)
+     * @example:
+     * ```
+     * use std::io;
+     * use std::concurrency;
+     *
+     * let dmut proc = copy SubProcess ("sh"s8, copy ["-c"s8, "exit 3"s8]);
+     * proc:.start (redirect-> false)?;
+     * println (proc:.wait ().run ()); // Ok(3)
+     * ```
+     * */
+    pub async wait(mut self)-> i32? {
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin:.dispose();
+        }
+
+        if (self:.reap(WNOHANG)) return self._code?;
+
+        let fd = _yrt_pidfd_open(self._pid);
+        if (fd < 0) {
+            if (self:.reap(WNOHANG)) return self._code?;
+            return failure!{i32} (copy IOError());
+        }
+
+        while (!self:.reap(WNOHANG)) {
+            await readable(fd);
+        }
+
+        deregister(fd);
+        socket::close(fd);
+        self._code?
+    }
+
+    /**
+     * @returns: true if the subprocess is finished, its exit code being kept for wait
+     * */
+    pub fn isFinished(mut self)-> bool {
+        self:.reap(WNOHANG)
+    }
+
+    /**
+     * Collect the subprocess if it is finished, and keep its exit code
+     * @params:
+     *    - flags: the options of waitpid
+     * @returns: true iif it is finished, or cannot be waited for
+     * */
+    prv fn reap(mut self, flags: i32)-> bool {
+        if (self._reaped || self._pid == 0) return true;
+
+        let mut status: i32 = 0;
+        let r = process::waitpid(self._pid, &status, flags);
+        if (r == 0) return false;
+
+        self._reaped = true;
+        if (r > 0) {
+            self._code = exitCode(status);
+        }
+
+        true
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PIPES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the output pipe of the process
+     * */
+    @field
+    pub fn stdout(mut self)-> dmut(&IPipe) {
+        if let Ok(dmut stdout) = alias self._stdout {
+            return alias stdout.ipipe;
+        }
+
+        copy IPipe()
+    }
+
+    /**
+     * @returns: the error output pipe of the process
+     * */
+    @field
+    pub fn stderr(mut self)-> dmut(&IPipe) {
+        if let Ok(dmut stderr) = alias self._stderr {
+            return alias stderr.ipipe;
+        }
+
+        copy IPipe()
+    }
+
+    /**
+     * @returns: the input pipe of the process
+     * */
+    @field
+    pub fn stdin(mut self)-> dmut(&OPipe) {
+        if let Ok(dmut stdin) = alias self._stdin {
+            return alias stdin.opipe;
+        }
+
+        copy OPipe()
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CLEANING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub fn kill(mut self) {
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin:.dispose();
+            process::kill(self._pid, 9);
+        }
+    }
+
+    /**
+     * Close the openned pipes, and kill the subprocess if it is running
+     * */
+    __dtor(mut self) {
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin:.dispose();
+            self._stdin = none;
+        }
+
+        if let Ok(dmut stdout) = alias self._stdout {
+            stdout:.dispose();
+            self._stdout = none;
+        }
+
+        if let Ok(dmut stderr) = alias self._stderr {
+            stderr:.dispose();
+            self._stderr = none;
+        }
+
+        self._pid = 0;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          CHILD PROC          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Main function of the child process
+     * */
+    prv fn child(mut self, cmd: [*c8], cwd: *c8) {
+        _yrt_disable_GC();
+        self:.configurePipeRedirections();
+
+        env::chdir(cwd);
+        let out = execvp(cmd[0], cmd.ptr);
+        if (out == -1) {
+            _yrt_exit(-1);
+        }
+
+        _yrt_exit(0);
+    }
+
+    /**
+     * Configure the pipes redirection of the child process, closing the pipes without the reactor, whose lock a thread
+     * of the parent may have held at the fork
+     * */
+    prv fn configurePipeRedirections(mut self) {
+        if let Ok(dmut stderr) = alias self._stderr {
+            stderr.opipe:.setAsStderr();
+            closeInChild(alias stderr);
+        }
+
+        if let Ok(dmut stdout) = alias self._stdout {
+            stdout.opipe:.setAsStdout();
+            closeInChild(alias stdout);
+        }
+
+        if let Ok(dmut stdin) = alias self._stdin {
+            stdin.ipipe:.setAsStdin();
+            closeInChild(alias stdin);
+        }
+    }
+
+}
+
+/**
+ * Close both ends of `p` in the child process
+ * */
+fn closeInChild(dmut p: &IOPipe) {
+    socket::close(p.ipipe.getHandle());
+    socket::close(p.opipe.getHandle());
+}

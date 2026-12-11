@@ -12,10 +12,11 @@
 # Usage:
 #   changelog.sh [--since <ref>] [--to <ref>]   # the changelog itself
 #   changelog.sh [--to <ref>] --print-base      # just the resolved base tag (empty if none)
+#   changelog.sh [--to <ref>] --print-bump      # the release the range makes: minor (a feature or a
+#                                               # breaking change), patch (fixes only), or nothing
 #
 # With no --since, the base is the most recent `<major>.<minor>.<patch>` tag reachable from --to
-# (`preview` and `cxx` are not matched), so this works for both release.yml - where the tag being
-# created does not exist yet - and release-preview.yml, whose own rolling tag is skipped.
+# (`preview` and `cxx` are not matched): release.yml calls it before creating the tag it releases.
 #
 # @warning: needs the full history, so the workflow must check out with `fetch-depth: 0`.
 set -euo pipefail
@@ -24,12 +25,14 @@ TO="HEAD"
 FROM=""
 FROM_SET=0
 PRINT_BASE=0
+PRINT_BUMP=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --since) FROM="${2-}"; FROM_SET=1; shift 2 ;;
     --to) TO="${2-}"; shift 2 ;;
     --print-base) PRINT_BASE=1; shift ;;
+    --print-bump) PRINT_BUMP=1; shift ;;
     *) echo "changelog.sh: unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -55,7 +58,7 @@ fi
 # recover the PR title - which of the two holds it depends on the merge shape, see below - hence
 # \037 (unit separator) between the fields and \036 (record separator) between commits: neither
 # can appear in a commit message.
-git log --first-parent --merges --pretty=format:'%h%x1f%s%x1f%b%x1e' "$RANGE" | awk '
+git log --first-parent --merges --pretty=format:'%h%x1f%s%x1f%b%x1e' "$RANGE" | awk -v bump="$PRINT_BUMP" '
 function trim(s) {
   gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
   return s
@@ -178,6 +181,12 @@ BEGIN {
 }
 
 END {
+  if (bump) {
+    if (("breaking" in body) || ("feat" in body)) print "minor"
+    else if ("fix" in body) print "patch"
+    exit
+  }
+
   if (count == 0) {
     if (skipped > 0) {
       print "_No pull request with a conforming title in this range._"

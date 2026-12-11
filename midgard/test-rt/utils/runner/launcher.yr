@@ -1,0 +1,540 @@
+/**
+ * @Authors: Emile Cadorel
+ * @License: GPLv3
+ */
+
+in launcher;
+
+use utils::runner::{parameterized_test, test_duration, test_outcome, helpers};
+
+use core::exception::assertion;
+use utils::{args, colors, filters, progress};
+use utils::coverage::{conv, format, load, store, tree};
+use std::io;
+use std::log;
+use std::concurrency;
+use std::algorithm::sorting;
+use std::config;
+use std::fs;
+use std::time;
+
+@{final}
+pub class UnittestLauncher {
+
+    // The list of test registered in the launcher These delegates are cheated
+    // by the compiler as they don't respect the non throwing convention, as
+    // they throw when they fail. It is the standard accepted way, as it is only
+    // for internal usage. A delegate, so a parameterized case carries its parameter set.
+    let dmut _tests: [[c8] => dg ()-> void] = copy [];
+
+    // The parameterized tests, by name, their cases are produced while the run goes on
+    let dmut _paramTests: [[c8] => ParameterizedTest] = copy [];
+
+    // True iff what a test prints is captured, and only shown if it fails
+    let mut _capture: bool = true;
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          CTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub self () {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          REGISTRATION          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Register a test in the unittest map
+     * @params:
+     *    - name: the name of the test to register
+     *    - func: the function to execute for the test
+     *
+     * */
+    pub fn register(mut self, name: [c8], func: fn ()-> void) {
+        self._tests[stripNul(name)] = copy || => { func(); };
+    }
+
+    /**
+     * Register a parameterized test in the launcher
+     *
+     * @warning: `provider` is stored, never called -- registration runs from a package
+     *           constructor, before the runtime is initialised.
+     *
+     * @params:
+     *    - name: the name of the test to register
+     *    - provider: the frame returning the generator of parameter sets
+     *    - test: the frame to execute once per parameter set
+     * */
+    pub fn registerParameterized(mut self, name: [c8], provider: fn ()-> (*void, *void), test: fn (*void)-> void) {
+        let n = stripNul(name);
+        self._paramTests[n] = ParameterizedTest(name-> n, provider-> provider, test-> test);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          USAGE          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Run the tests
+
+     * @params:
+     *    - args: the list of parameters passed to the program
+     *
+     * @returns:
+     *     true iff all test successfully passed
+     * */
+    pub fn run(mut self, args: [[c8]])-> bool {
+        let testArgs = TestRunnerArgument(args);
+
+        _yrt_force_debug();
+        setSink(copy StreamSink::stdout());
+        setLevel("test-rt", if testArgs.hasNoCapture { Level::DEBUG } else { Level::INFO });
+        self._capture = !testArgs.hasNoCapture;
+
+        let dmut already: [[c8] => bool] = copy [];
+        let dmut durations: [[c8] => u64] = copy [];
+
+        let toLaunch = self.selectTests(testArgs, ref already);
+
+        if testArgs.hasList {
+            self.listTests(toLaunch);
+            return true;
+        }
+
+        self.resetCoverageUnlessResuming(testArgs.hasResume);
+
+        let parallel = testArgs.jobs > 1 && self.caseBound(toLaunch) > 1us;
+        let workers = if parallel { normalizeJobs(testArgs.jobs, self.caseBound(toLaunch)) } else { 1us };
+        let open = self.countParameterized(toLaunch);
+        let dmut progress = copy Progress(total-> toLaunch.len - open, open-> open, workers-> workers, bar-> self._capture);
+        let dmut outcomes = copy MailBox!{TestOutcome} ();
+
+        if parallel {
+            self.runParallel(toLaunch, testArgs, workers, alias progress, alias outcomes, ref already);
+        } else {
+            self.runList(toLaunch, testArgs, alias progress, alias outcomes, ref already);
+        }
+
+        progress:.finish();
+        let failures = self.collect(alias outcomes, ref already, ref durations);
+        let failed = failures.len != 0us;
+
+        self.reportFailures(failures);
+        progress.summary();
+
+        TestFilters::dumpSuccessFile(already);
+        self.storeCoverage();
+
+        if testArgs.hasDurations {
+            self.reportDurations(durations);
+        }
+
+        // only when a report was actually asked for: `reportCoverage` parses and merges every
+        // coverage file on disk, and `CoverageFormat::report` then prints nothing without one of
+        // these two flags -- the whole merge is dead work on a plain run
+        if !failed && (testArgs.hasCoverage || testArgs.hasCallTree) {
+            self.reportCoverage(testArgs);
+        }
+
+        return !failed;
+    }
+
+    /**
+     * @returns: the sorted names of the tests passing the filters of `testArgs`, a parameterized
+     *           test being kept when any of its cases may pass them(see `forEachCase`)
+     *
+     * @params:
+     *    - testArgs: the parsed arguments of this run
+     *    - already: filled with the success/failure of the tests of the previous run
+     * */
+    fn selectTests(self, testArgs: TestRunnerArgument, ref dmut already: [[c8] => bool])-> [[c8]] {
+        let mut toLaunch: [mut [c8]] = [];
+        toLaunch ~= TestFilters::filterList(copy [name for name, _ in self._tests],
+                                            hasFilters-> testArgs.hasFilter,
+                                            filter-> testArgs.filter,
+                                            resume-> testArgs.hasResume,
+                                            already-> ref already);
+
+        for name, _ in self._paramTests {
+            if !testArgs.hasFilter || TestFilters::mayPassCaseFilter(name, testArgs.filter) {
+                toLaunch ~= [name];
+            }
+        }
+
+        return sort(alias toLaunch);
+    }
+
+    /**
+     * @returns: the number of cases `tests` may run, `usize::max` if one of them is parameterized
+     * */
+    fn caseBound(self, tests: [[c8]])-> usize {
+        for test in tests {
+            if test in self._paramTests {
+                return usize::max;
+            }
+        }
+
+        return tests.len;
+    }
+
+    /**
+     * @returns: the number of parameterized tests among `tests`
+     * */
+    fn countParameterized(self, tests: [[c8]])-> usize {
+        let mut count = 0us;
+        for test in tests {
+            if test in self._paramTests {
+                count += 1us;
+            }
+        }
+
+        return count;
+    }
+
+    /**
+     * Print the name of every test of `tests`, one per line, as `-f` accepts it(see `displayName`),
+     * a parameterized test as `<test>[*]` -- its cases are not known before it runs
+     *
+     * @params:
+     *    - tests: the names of the tests that would be run
+     * */
+    fn listTests(self, tests: [[c8]]) {
+        for test in tests {
+            if test in self._paramTests {
+                println(displayName(test), "[*]");
+            } else {
+                println(displayName(test));
+            }
+        }
+    }
+
+    /**
+     * Call `launch` with the name and body of every case of `tests` to run, in order, until it
+     * returns false
+     *
+     * A parameterized test is a case `<test>[<k>]` per parameter set its generator yields, the
+     * k-th one, resumed as the cases are launched -- the filters and `--resume` are applied to
+     * each case as it comes(see `TestFilters::select`). A generator must yield the same sets in
+     * the same order on every run, or `[k]` filters and `--resume` select another case than the
+     * one they named.
+     *
+     * @params:
+     *    - tests: the names of the tests to run(see `selectTests`)
+     *    - testArgs: the parsed arguments of this run
+     *    - progress: told about each case of a parameterized test, and when its generator is exhausted
+     *    - already: the success/failure of the tests, a selected case marked as not passed yet
+     *    - launch: called with the name and body of each case
+     * */
+    fn forEachCase(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, ref dmut already: [[c8] => bool], launch: dg ([c8], dg ()-> void)-> bool) {
+        for test in tests {
+            if let Ok(p) = self._paramTests[test] {
+                let (closure, func) = p.provider();
+                let body = p.test;
+                let mut set: *void = null;
+                let mut k = 0us;
+
+                while _yrt_next_parameter_set(closure, func, ref set) {
+                    let name = test ~ "[" ~ conv::to![c8](k) ~ "]";
+                    let s = set;
+                    k += 1us;
+
+                    if TestFilters::select(name, hasFilters-> testArgs.hasFilter, filter-> testArgs.filter,
+                                           resume-> testArgs.hasResume, already-> ref already) {
+                        progress:.found();
+                        if !launch(name, copy || => { body(s); }) return;
+                    }
+                }
+
+                progress:.exhausted();
+            } else if let Ok(f) = self._tests[test] {
+                if !launch(test, f) return;
+            }
+        }
+    }
+
+    /**
+     * Run every case of `tests` sequentially, in this thread, sending the outcome of each one to
+     * `outcomes`
+     *
+     * @params:
+     *    - tests: the names of the tests to run
+     *    - testArgs: the parsed arguments of this run
+     *    - progress: told about each test that starts and completes
+     *    - outcomes: receives the outcome of each test
+     *    - already: the success/failure of the tests of the previous run
+     * */
+    fn runList(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, ref dmut already: [[c8] => bool]) {
+        let hasStopFirst = testArgs.hasStopFirst;
+
+        self.forEachCase(tests, testArgs, alias progress, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
+            let worker = progress:.started(displayName(test));
+            let outcome = self.runOne(test, f);
+            outcomes:.send(outcome);
+            progress:.completed(worker, outcome.ok);
+
+            outcome.ok || !hasStopFirst
+        });
+    }
+
+    /**
+     * Run a single test, in the calling thread
+     *
+     * This is the one place a test is actually executed: the sequential path calls it in a loop
+     * (see `runList`), the parallel path calls it once per task(see `runParallel`).
+     *
+     * @params:
+     *    - test: the name of the test
+     *    - func: the body of the test
+     *
+     * @returns: the outcome of the test, what it printed being kept if it failed
+     * */
+    fn runOne(self, test: [c8], func: dg ()-> void)-> TestOutcome {
+        let name = displayName(test);
+        let start = Instant::now();
+        let mut error: (&Exception)? = none;
+
+        __LOG__.debug("run ", name);
+        if self._capture { _yrt_capture_begin(); }
+
+        {
+            self.runTest(func);
+        } catch {
+            err: &Exception => {
+                error = err?;
+            }
+        }
+
+        let output = if self._capture { _yrt_capture_end() } else { "" };
+        let micros = (Instant::now() - start).allMicros;
+
+        if !error.hasValue {
+            __LOG__.debug("passed ", name);
+            return TestOutcome(test, micros);
+        }
+
+        __LOG__.debug("failed ", name);
+        return TestOutcome(test, micros, output-> output, error-> error);
+    }
+
+    /**
+     * Run the cases of `toLaunch` on a `TaskPool` of `workers` threads, one task per case,
+     * the generators of the parameterized tests being resumed on this thread as they are submitted
+     *
+     * @info: a test that crashes the process(e.g. a segfault) takes the whole run down with it,
+     *        its trace naming the faulty thread
+     *
+     * @params:
+     *    - toLaunch: the names of the tests to run
+     *    - testArgs: the parsed arguments of this run
+     *    - workers: the number of threads running the tests(see `normalizeJobs`)
+     *    - progress: told about each test that starts and completes
+     *    - outcomes: receives the outcome of each test
+     *    - already: the success/failure of the tests of the previous run
+     * */
+    fn runParallel(self, toLaunch: [[c8]], testArgs: TestRunnerArgument, workers: usize, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, ref dmut already: [[c8] => bool]) {
+        let dmut pool = copy TaskPool(nbThreads-> cast!u32(workers));
+        let dmut stopped = copy [false];
+        let hasStopFirst = testArgs.hasStopFirst;
+
+        self.forEachCase(toLaunch, testArgs, alias progress, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
+            self.submitOne(alias pool, alias progress, alias outcomes, alias stopped, hasStopFirst, test, f);
+            !stopped[0]
+        });
+
+        pool:.join();
+        pool:.dispose();
+    }
+
+    /**
+     * Submit to `pool` a task running the test `test`(see `runOne`), unless `stopped[0]` is set
+     * by the time it starts, and sending its outcome to `outcomes`
+     *
+     * @params:
+     *    - pool: the pool running the tests
+     *    - progress: told about the test when it starts and completes
+     *    - outcomes: receives the outcome of the test
+     *    - stopped: set once a test failed if `hasStopFirst`
+     *    - hasStopFirst: true iff execution must stop at the first failure
+     *    - test: the name of the test
+     *    - func: the body of the test
+     * */
+    fn submitOne(self, dmut pool: &TaskPool, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut stopped: [bool], hasStopFirst: bool, test: [c8], func: dg ()-> void) {
+        pool:.submit((copy async || => {
+            if (stopped[0]) return;
+
+            let worker = progress:.started(displayName(test));
+            let outcome = self.runOne(test, func);
+            outcomes:.send(outcome);
+            progress:.completed(worker, outcome.ok);
+            if (!outcome.ok && hasStopFirst) stopped[0] = true;
+        })());
+    }
+
+    /**
+     * Record the outcomes received by `outcomes` into `already` and `durations`
+     *
+     * @params:
+     *    - outcomes: the outcome of each test that ran
+     *    - already: the map to record each test's success/failure into
+     *    - durations: the map to record each test's execution time(in microseconds) into
+     *
+     * @returns: the outcomes of the tests that failed, sorted by name
+     * */
+    fn collect(self, dmut outcomes: &MailBox!{TestOutcome}, ref dmut already: [[c8] => bool], ref dmut durations: [[c8] => u64])-> [TestOutcome] {
+        let dmut failures: [TestOutcome] = [];
+        while let Ok(outcome) = outcomes:.receive() {
+            already[outcome.name] = outcome.ok;
+            durations[outcome.name] = outcome.micros;
+            if !outcome.ok {
+                failures ~= [outcome];
+            }
+        }
+
+        return sort(alias failures, |a, b| => { a.name < b.name });
+    }
+
+    /**
+     * Print why each test of `failures` failed, and what it printed
+     *
+     * @params:
+     *    - failures: the outcomes of the tests that failed
+     * */
+    fn reportFailures(self, failures: [TestOutcome]) {
+        for failure in failures {
+            let name = displayName(failure.name);
+            if let Ok(err) = failure.error {
+                __LOG__.error("failed ", name, "\n", err);
+            }
+
+            if failure.output.len != 0us {
+                println(Colors::YELLOW, "---- output of ", name, " ----", Colors::RESET);
+                print(failure.output);
+                if failure.output[$-1] != '\n' { println(); }
+            }
+        }
+    }
+
+    /**
+     * Print the slowest tests of the run(see `--durations`)
+     *
+     * @info: this is a report and nothing else -- durations are never fed back into the way work
+     *        is scheduled
+     *
+     * @params:
+     *    - durations: how long each test took, in microseconds
+     * */
+    fn reportDurations(self, durations: [[c8] => u64]) {
+        let dmut entries: [TestDuration] = [];
+        for name, micros in durations {
+            entries ~= [TestDuration(name-> name, micros-> micros)];
+        }
+
+        if (entries.len != 0us) {
+            let slowest = sorting::sort(alias entries, |a, b| => { a.micros > b.micros });
+            let count = if slowest.len < SLOWEST_COUNT { slowest.len } else { SLOWEST_COUNT };
+
+            println("====================================");
+            println('[', Colors::BLUE, "SLOWEST", Colors::RESET, "] : ", count, '/', slowest.len);
+
+            for i in 0us .. count {
+                println("  ", micros(slowest[i].micros), " : ", displayName(slowest[i].name));
+            }
+        }
+    }
+
+    /**
+     * Delete every coverage file left over from previous runs(see `CoverageStore::PID_FILE_PREFIX`),
+     * unless `--resume` was passed, in which case this run's coverage must be merged with theirs.
+     * The merged report of the previous run(see `CoverageStore::REPORT_FILE`) is deleted either way.
+     *
+     * @params:
+     *    - hasResume: true iff the flag resume was found in argument parser
+     * */
+    fn resetCoverageUnlessResuming(self, hasResume: bool) {
+        CoverageStore::removeReport();
+        if !hasResume {
+            CoverageStore::removePidFiles(CoverageLoad::listPidFiles());
+        }
+    }
+
+    /**
+     * Export this process's coverage tree to its own coverage file(see `CoverageStore::storePid`),
+     * so it can be merged with the coverage of other runs when the report is printed
+     *
+     * @info: the coverage of every thread of this process is folded together here(see
+     *        `tree::mergedTree`), so what a `TaskPool` worker or an actor loop executed is not
+     *        lost with the thread that ran it
+     * */
+    fn storeCoverage(self) {
+        {
+            CoverageStore::storePid(tree::mergedTree());
+        } catch {
+            err => { __LOG__.error("failed to store the coverage\n", err); }
+        }
+    }
+
+    /**
+     * Print the coverage/call-tree report, merged from every coverage file found on disk(this
+     * run's, plus any left over from a previous `--resume` run), and export it to
+     * `CoverageStore::REPORT_FILE`
+     *
+     * @params:
+     *    - testArgs: the parsed arguments of this run
+     * */
+    fn reportCoverage(self, testArgs: TestRunnerArgument) {
+        let report = CoverageConv::fromConfigs(CoverageLoad::loadAll(CoverageLoad::listPidFiles()));
+        {
+            CoverageStore::storeReport(report);
+        } catch {
+            err => { __LOG__.error("failed to store the coverage report\n", err); }
+        }
+
+        CoverageFormat::report(report, testArgs.hasCoverage, testArgs.hasCallTree, withMissing-> testArgs.hasMissing);
+    }
+
+    /**
+     * Run a unittest
+     *
+     * @params:
+     *     - func: the function of the unit test
+     *
+     * @throws:
+     *    - the exception thrown by the test if it fails
+     * */
+    fn runTest(self, func: dg ()-> void)
+        throws Exception
+    {
+        self.fake_throw(true);
+        func();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PRIVATE          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Some cheating util, to make the compiler accept the try/catch block, when the actual throwing part is the unittes.
+     *
+     * */
+    fn fake_throw(self, b: bool)
+        throws AssertError
+    {
+        assert(b);
+    }
+}
