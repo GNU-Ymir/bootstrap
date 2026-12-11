@@ -5,9 +5,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `ymirc` is the frontend of the Ymir language compiler, self-hosted: it is written in Ymir
-and compiled by the `gyc` GCC-based Ymir compiler. It parses Ymir source, performs semantic
-validation, and lowers the result to an intermediate language (YIL) for a backend compiler
-(GCC). This repo is the bootstrap frontend only — no backend/codegen lives here.
+and compiled by `brokkr`. It parses Ymir source, performs semantic validation, and lowers the
+result to an intermediate language (YIL). This repository also holds `brokkr/`, the compiler
+lowering that YIL through LLVM (its own `brokkr/CLAUDE.md`), and `midgard/`, the standard library
+(`midgard/CLAUDE.md`), released together as one .deb; see `README.md` for the targets and the
+three stages a release is built in.
 
 ## Issue tracking (Plane)
 
@@ -58,14 +60,15 @@ compilation**, so the run belongs before the final `gyllir test`, not after.
 
 ## Build / run / test
 
-Build system is `gyllir` (config in `gyllir.toml`, compiler path points at a local `gyc` build).
+Build system is `gyllir` (config in `gyllir.toml`, built with the `brokkr` on `PATH`). The
+commands below name the `ymirc` target; `brokkr` and the midgard targets are the others.
 
-- `gyllir build` → `libymirc.a`. **This project is `type = "library"`** (see `gyllir.toml`), so
-  it does *not* link a runnable compiler. Any `./ymirc` binary sitting in the repo root is a
+- `gyllir build ymirc` → `libymirc.a`. **The `ymirc` target is a library**, so it does *not*
+  link a runnable compiler. Any `./ymirc` binary sitting in the repo root is a
   leftover from an older layout and is almost certainly stale — do not use it to check
   behavior. To run the compiler over a `.yr` snippet, write a test (see below), or use the
   ymir-dev preview gyc to also run it (see *Execution tests*).
-- `gyllir test` → builds `./ymirc.test` and runs it. `gyllir test --dry` builds the binary
+- `gyllir test ymirc` → builds `./ymirc.test` and runs it. `gyllir test ymirc --dry` builds the binary
   without running it, which is what you want before invoking `./ymirc.test` yourself.
   Results are cached in `.ymir_test_success`.
 - `gyllir build --release` / `gyllir test --release` for release-mode builds.

@@ -1,7 +1,8 @@
-# ymirc
+# Ymir
 
-Ymirc is the frontend of the Ymir language compiler. It is written in Ymir (self-hosted), and
-is meant to be used with a backend compiler (such as GCC) to produce final executables.
+The Ymir compiler, self-hosted: `ymirc`, the frontend (this directory's `src/`), `brokkr`, the
+compiler that lowers what `ymirc` produces through LLVM (`brokkr/`), and `midgard`, the standard
+library they ship with (`midgard/`). They are released together, as one `brokkr_<version>_amd64.deb`.
 
 ## Frontend
 
@@ -21,52 +22,43 @@ The frontend pipeline has three stages:
 
 All three stages are driven by the `Parser` class (`src/ymirc/parser.yr`).
 
-This repository builds as a **library** (`type = "library"` in `gyllir.toml`): `ymirc` is not
-itself a standalone compiler executable, but a frontend meant to be linked into a driver that
-pairs it with a backend to produce a working `ymir` compiler. `src/main.yr` is just a
-placeholder entry point with no real `main`, kept around so the project can also be built as an
-executable locally for manual smoke-testing (see below) — that mode is not how the project is
-packaged or consumed.
+`gyllir.toml` declares one target per artifact:
+
+| target | artifact |
+|---|---|
+| `ymirc` | `libymirc.a`, the frontend library, which other packages (ymir-lsp) depend on with `link-targets = ["ymirc"]` |
+| `brokkr` | `bin/brokkr`, the compiler |
+| `gymidgard_release`, `gymidgard_debug`, `gymidgard_tests` | `libgymidgard_*.a`, the runtime of midgard |
+| `midgard_tests` | midgard's test suite |
 
 ## Requirements
 
-- A working Ymir toolchain, including the [`gyc`](https://github.com/GNU-Ymir) GCC-based
-  backend compiler, used to compile this project itself.
-- The [`gyllir`](https://github.com/GNU-Ymir) build tool.
-- `gmp` and `mpfr` development libraries (used for compile-time arbitrary-precision
-  arithmetic).
-
-The path to your local `gyc` binary is configured in `gyllir.toml`.
+- A `brokkr` on `PATH`, the compiler a package is built with when it pins none.
+- The [`gyllir`](https://github.com/GNU-Ymir/Gyllir) build tool.
+- `gmp`, `mpfr` and `llvm-21` development libraries.
 
 ## Building
 
 ```sh
-gyllir build
+gyllir build ymirc                      # libymirc.a
+gyllir build brokkr --release           # bin/brokkr, ymirc included
+gyllir build gymidgard_release          # midgard, with -nostdinc: a brokkr of these sources builds it
+tools/make-deb.sh <dir> --with-midgard  # <dir>/brokkr_<version>_amd64.deb from what the lines above built
 ```
 
-This compiles the `ymirc` library.
-
-## Manual smoke-testing
-
-For local, ad-hoc testing, `gyllir.toml`'s `type` can be switched to `"executable"` and
-`src/main.yr` filled in with a real `main` that drives a `Parser` over a given file — this
-produces a `./ymirc` binary you can run directly:
-
-```sh
-./ymirc path/to/file.yr
-```
-
-which runs the file through the full pipeline and prints, in order, the parsed syntax tree, the
-validated semantic generators, and the expanded YIL nodes. This is a convenience for manual
-debugging only; don't rely on `type = "executable"` or a working `src/main.yr` being the
-project's normal, committed state — the actual correctness checks are the self-tests below.
+A release is built in three stages (`Dockerfile`): the last release of the minor before the one
+being built (`.github/scripts/stage0-version.sh`) builds brokkr, which builds midgard, and that pair
+builds everything again. The version comes from the pull requests merged since the last tag
+(`.github/scripts/next-version.sh`): a minor for a `[feat]` or a `[breaking]`, a patch for `[fix]`
+only. `release.yml` runs on a commit whose CI passed, pushes the `chore: release <version>` commit
+and its tag, and publishes the .deb.
 
 ## Testing
 
 The project has an extensive self-test suite comparing compiler output against golden files.
 
 ```sh
-gyllir test
+gyllir test ymirc
 ```
 
 This builds and runs `ymirc.test`. To run a subset of tests, or otherwise interact with the
@@ -107,6 +99,9 @@ src/ymirc/
 test/            self-test suite sources
 test_resources/  inputs and golden output files used by the self-tests
 docs/errors/     one page per diagnostic code, indexed by docs/errors/README.md
+brokkr/          the LLVM compiler, its sources (src/) and unit tests (test/)
+midgard/         the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
+packaging/       the control file of the .deb
 ```
 
 ## Diagnostics
