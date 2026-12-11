@@ -9,7 +9,7 @@
 # Usage:
 #   tools/yr-optimize-imports.sh [FILE...]
 #
-# With no FILE, every .yr file under src/ and test/ that the current branch
+# With no FILE, every .yr file under ymirc/src/ and ymirc/test/ that the branch
 # changed against the default branch, which is what to run before committing.
 #
 # test_resources/ is never rewritten, even when named explicitly: those files
@@ -37,7 +37,7 @@ if [ $# -eq 0 ]; then
     # both the committed and the not yet committed changes, since this runs
     # before a commit; sort -u because a file can appear in both lists
     set -- $( { git diff --name-only "$DEFAULT_BRANCH"...HEAD; git status --porcelain | cut -c4-; } \
-                  | grep -E '^(src|test)/.*\.yr$' | sort -u)
+                  | grep -E '^ymirc/(src|test)/.*\.yr$' | sort -u)
 fi
 
 FILES=""

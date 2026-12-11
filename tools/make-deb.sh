@@ -1,8 +1,8 @@
 #!/bin/sh
 #
 # Packages the build of this tree into <out-dir>/brokkr_<version>_amd64.deb and prints its path:
-# bin/brokkr as /usr/bin/brokkr and, with --with-midgard, the libgymidgard_*.a archives as
-# /usr/lib/libgymidgard-<kind>_<major.minor>.a and midgard/midgard as /usr/include/ymir/<major.minor>.
+# brokkr/bin/brokkr as /usr/bin/brokkr and, with --with-midgard, the midgard/libgymidgard_*.a
+# archives as /usr/lib/libgymidgard-<kind>_<major.minor>.a and midgard/midgard as /usr/include/ymir/<major.minor>.
 #
 #   usage: tools/make-deb.sh <out-dir> [--with-midgard]
 set -eu
@@ -15,17 +15,17 @@ LLVM=$(sed -nE 's/^LLVM_VERSION=([0-9]+).*/\1/p' YMIR_VERSION)
 
 test -n "$VERSION" || { echo "make-deb: could not read 'version' from gyllir.toml" >&2; exit 1; }
 test -n "$LLVM" || { echo "make-deb: could not read LLVM_VERSION from YMIR_VERSION" >&2; exit 1; }
-test -x bin/brokkr || { echo "make-deb: no bin/brokkr, build the brokkr target first" >&2; exit 1; }
+test -x brokkr/bin/brokkr || { echo "make-deb: no brokkr/bin/brokkr, build the brokkr target first" >&2; exit 1; }
 
 PKG=$(mktemp -d)
 trap 'rm -rf "$PKG"' EXIT
 
-install -D -m 0755 bin/brokkr "$PKG/usr/bin/brokkr"
+install -D -m 0755 brokkr/bin/brokkr "$PKG/usr/bin/brokkr"
 
 if [ "$MIDGARD" = "--with-midgard" ]; then
     for kind in debug release tests; do
-        test -f "libgymidgard_${kind}.a" || { echo "make-deb: no libgymidgard_${kind}.a, build the midgard targets first" >&2; exit 1; }
-        install -D -m 0644 "libgymidgard_${kind}.a" "$PKG/usr/lib/libgymidgard-${kind}_${SHORT}.a"
+        test -f "midgard/libgymidgard_${kind}.a" || { echo "make-deb: no midgard/libgymidgard_${kind}.a, build the midgard targets first" >&2; exit 1; }
+        install -D -m 0644 "midgard/libgymidgard_${kind}.a" "$PKG/usr/lib/libgymidgard-${kind}_${SHORT}.a"
     done
     mkdir -p "$PKG/usr/include/ymir/$SHORT"
     cp -r midgard/midgard/. "$PKG/usr/include/ymir/$SHORT/"

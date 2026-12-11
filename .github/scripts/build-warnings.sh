@@ -37,6 +37,16 @@ sed -e 's/\x1b\[[0-9;]*m//g' "$log" > "$plain"
 list="$(mktemp)"
 count=0
 
+# The compiler runs from the folder of the package it builds, and names a file from there: the
+# annotation needs it from the root of the repository.
+locate() {
+    local p
+    for p in "" ymirc/ midgard/; do
+        if [ -f "$p$1" ]; then echo "$p$1"; return; fi
+    done
+    echo "$1"
+}
+
 # A warning the compiler emitted without a location still counts and is still annotated - on the
 # workflow file, as GitHub places a file-less annotation - rather than being dropped for want of
 # somewhere to sit.
@@ -44,6 +54,7 @@ emit() {
     local code="$1" message="$2" file="$3" line="$4" col="$5"
 
     count=$((count + 1))
+    if [ -n "$file" ]; then file="$(locate "$file")"; fi
     if [ -n "$file" ]; then
         printf '::warning file=%s,line=%s,col=%s,title=%s::%s\n' "$file" "$line" "$col" "$code" "$message"
         printf '| `%s` | `%s`:%s | %s |\n' "$code" "$file" "$line" "$message" >> "$list"

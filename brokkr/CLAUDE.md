@@ -5,21 +5,21 @@ repository.
 
 ## What this is
 
-`brokkr`, the LLVM back end of Ymir, written in Ymir on top of the `ymirc` frontend library (a
-gyllir dependency on GNU-Ymir/bootstrap, pinned by `gyllir.lock`). It lowers the YIL `ymirc`
+`brokkr`, the LLVM back end of Ymir, written in Ymir on top of the `ymirc` frontend library (the
+`brokkr` target of the root `gyllir.toml` links its `ymirc` path target, the package `../ymirc/`). It lowers the YIL `ymirc`
 produces into LLVM IR through the LLVM C API (`src/brokkr/llvm.yr`), as gymir
 (`../gymir/binding/binding/generator/visitor.yr`) lowers it into GCC trees: that visitor is the
 reference for what each YIL node means. See `README.md` for the build.
 
 ## Issue tracking (Plane)
 
-Project **Bifrost** (key `BIFRO`), workspace `ymir-bootstrap`. Use the plane MCP tools.
+Project **YMI** of the repository (see the root `CLAUDE.md`), module `brokkr`. The open items of
+the former Bifrost project (`BIFRO`) moved there; a `BIFRO-` key of an older commit or PR names
+the cancelled original, whose comment gives its `YMI-` key.
 
 ## Pull request titles
 
-PR titles must read `[BIFRO-XXX][kind] Log`, `[kind]` being optional. The Plane sync
-(`.github/workflows/plane-sync.yml`) attaches a PR to the work item of the leading `[BIFRO-XXX]`
-tag of its title, and of nothing else: a PR without it is never mirrored onto Plane.
+As for the whole repository: `[YMI-XXX][kind] Log`, see the root `CLAUDE.md`.
 
 ## Policy
 

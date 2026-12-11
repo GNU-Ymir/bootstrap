@@ -1,6 +1,6 @@
 # Ymir
 
-The Ymir compiler, self-hosted: `ymirc`, the frontend (this directory's `src/`), `brokkr`, the
+The Ymir compiler, self-hosted: `ymirc`, the frontend (`ymirc/`), `brokkr`, the
 compiler that lowers what `ymirc` produces through LLVM (`brokkr/`), and `midgard`, the standard
 library they ship with (`midgard/`). They are released together, as one `brokkr_<version>_amd64.deb`.
 
@@ -20,16 +20,22 @@ The frontend pipeline has three stages:
    control-flow normalization, destructor scheduling, and type finalization
    (`ymirc::lint`).
 
-All three stages are driven by the `Parser` class (`src/ymirc/parser.yr`).
+All three stages are driven by the `Parser` class (`ymirc/src/ymirc/parser.yr`).
 
-`gyllir.toml` declares one target per artifact:
+`ymirc/` and `midgard/` are packages with a `gyllir.toml` of their own, which the `gyllir.toml` of
+the root declares as path targets, each building its artifacts in its folder. The root declares
+`brokkr` itself, linking the `ymirc` path target:
 
 | target | artifact |
 |---|---|
-| `ymirc` | `libymirc.a`, the frontend library, which other packages (ymir-lsp) depend on with `link-targets = ["ymirc"]` |
-| `brokkr` | `bin/brokkr`, the compiler |
-| `gymidgard_release`, `gymidgard_debug`, `gymidgard_tests` | `libgymidgard_*.a`, the runtime of midgard |
-| `midgard_tests` | midgard's test suite |
+| `ymirc` | `ymirc/libymirc.a`, the frontend library, which other packages (ymir-lsp) depend on with `link-targets = ["ymirc"]` |
+| `brokkr` | `brokkr/bin/brokkr`, the compiler |
+| `midgard.gymidgard_release`, `midgard.gymidgard_debug`, `midgard.gymidgard_tests` | `midgard/libgymidgard_*.a`, the runtime of midgard |
+| `midgard.midgard_tests` | midgard's test suite |
+
+A command run from the root builds every package with the compiler of the root (its `gyllir.toml`
+and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; one run from
+`ymirc/` or `midgard/` builds that package alone.
 
 ## Requirements
 
@@ -40,9 +46,9 @@ All three stages are driven by the `Parser` class (`src/ymirc/parser.yr`).
 ## Building
 
 ```sh
-gyllir build ymirc                      # libymirc.a
-gyllir build brokkr --release           # bin/brokkr, ymirc included
-gyllir build gymidgard_release          # midgard, with -nostdinc: a brokkr of these sources builds it
+gyllir build ymirc                        # ymirc/libymirc.a
+gyllir build brokkr --release             # brokkr/bin/brokkr, ymirc included
+gyllir build midgard.gymidgard_release    # midgard, with -nostdinc: a brokkr of these sources builds it
 tools/make-deb.sh <dir> --with-midgard  # <dir>/brokkr_<version>_amd64.deb from what the lines above built
 ```
 
@@ -61,8 +67,8 @@ The project has an extensive self-test suite comparing compiler output against g
 gyllir test ymirc
 ```
 
-This builds and runs `ymirc.test`. To run a subset of tests, or otherwise interact with the
-test binary directly:
+This builds and runs `ymirc/ymirc.test`, from `ymirc/`, where it reads its `test_resources/`. To
+run a subset of tests, or otherwise interact with the test binary directly, from `ymirc/`:
 
 ```sh
 ./ymirc.test --filter <substring>   # run only tests matching a substring
@@ -70,7 +76,7 @@ test binary directly:
 ./ymirc.test --stop-first           # stop at the first failure
 ```
 
-Each test category lives in `test/<category>.yr` (registered in `test/__test__.yr`) and drives
+Each test category lives in `ymirc/test/<category>.yr` (registered in `test/__test__.yr`) and drives
 one or more `.yr` files under `test_resources/<category>/`. A test compiles its source file and
 compares the result against golden files sharing the same basename:
 
@@ -81,7 +87,7 @@ compares the result against golden files sharing the same basename:
 ## Project layout
 
 ```
-src/ymirc/
+ymirc/src/ymirc/
 ├── lexing/     tokenizing of source files
 ├── syntax/     parsing into the syntax tree (declarations, expressions, visitors)
 ├── semantic/   symbol declaration, validation, and typed generators
@@ -96,12 +102,13 @@ src/ymirc/
 ├── global/     process-wide compiler state
 └── utils/      bigint/bigfloat, formatting, logging helpers
 
-test/            self-test suite sources
-test_resources/  inputs and golden output files used by the self-tests
-docs/errors/     one page per diagnostic code, indexed by docs/errors/README.md
-brokkr/          the LLVM compiler, its sources (src/) and unit tests (test/)
-midgard/         the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
-packaging/       the control file of the .deb
+ymirc/test/            self-test suite sources
+ymirc/test_resources/  inputs and golden output files used by the self-tests
+ymirc/docs/errors/     one page per diagnostic code, indexed by ymirc/docs/errors/README.md
+brokkr/                the LLVM compiler, its sources (src/) and unit tests (test/)
+midgard/               the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
+packaging/             the control file of the .deb
+tools/                 the scripts of the repository (set-version, make-deb, gc-stats, ...)
 ```
 
 ## Diagnostics
@@ -115,6 +122,6 @@ Error[E4020] : class A has no method named foo
 
 The code is allocated once and never reused or renumbered, and it names the stage that
 raised it (`E1xxx` lexing, `E2xxx` parsing, `E3xxx` declaration, `E4xxx` validation,
-`E5xxx` lowering). [`docs/errors/`](docs/errors/README.md) has one page per code: what
+`E5xxx` lowering). [`ymirc/docs/errors/`](ymirc/docs/errors/README.md) has one page per code: what
 it means, an example, and how to fix it. The messages themselves live in one catalogue
-per stage (`src/ymirc/*/errors.yr`), where each entry pairs its code with its text.
+per stage (`ymirc/src/ymirc/*/errors.yr`), where each entry pairs its code with its text.

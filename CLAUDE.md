@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `ymirc` is the frontend of the Ymir language compiler, self-hosted: it is written in Ymir
-and compiled by `brokkr`. It parses Ymir source, performs semantic validation, and lowers the
-result to an intermediate language (YIL). This repository also holds `brokkr/`, the compiler
+and compiled by `brokkr`, in the package `ymirc/`. It parses Ymir source, performs semantic
+validation, and lowers the result to an intermediate language (YIL). This repository also holds `brokkr/`, the compiler
 lowering that YIL through LLVM (its own `brokkr/CLAUDE.md`), and `midgard/`, the standard library
 (`midgard/CLAUDE.md`), released together as one .deb; see `README.md` for the targets and the
 three stages a release is built in.
@@ -48,7 +48,7 @@ Commit policy:
 - commit message are just one line long
 
 Before committing, run `tools/yr-optimize-imports.sh`: it rewrites the `use` block of every
-`.yr` file under `src/` and `test/` the branch changed into its canonical form — nested groups
+`.yr` file under `ymirc/src/` and `ymirc/test/` the branch changed into its canonical form — nested groups
 merged, duplicates dropped, roots sorted with `std` last. With no argument it finds those files
 itself, it is idempotent, and it rewrites nothing when a file is already tidy (so it never bumps
 an mtime and never makes `gyllir` recompile an untouched tree). It never touches
@@ -60,34 +60,42 @@ compilation**, so the run belongs before the final `gyllir test`, not after.
 
 ## Build / run / test
 
-Build system is `gyllir` (config in `gyllir.toml`, built with the `brokkr` on `PATH`). The
-commands below name the `ymirc` target; `brokkr` and the midgard targets are the others.
+Build system is `gyllir` (1.18 or later, built with the `brokkr` on `PATH`). The root
+`gyllir.toml` declares `ymirc` and `midgard` as path targets, the packages of `ymirc/` and
+`midgard/` with a `gyllir.toml` of their own, and `brokkr` linking `ymirc`. Run the commands from
+the root, where they share its compiler and `.deps/`; they name the `ymirc` target, `brokkr`,
+`midgard` and `midgard.<target>` being the others. Each package keeps its `.target/` and its
+artifacts in its own folder.
 
-- `gyllir build ymirc` → `libymirc.a`. **The `ymirc` target is a library**, so it does *not*
-  link a runnable compiler. Any `./ymirc` binary sitting in the repo root is a
+- `gyllir build ymirc` → `ymirc/libymirc.a`. **The `ymirc` target is a library**, so it does *not*
+  link a runnable compiler. Any `ymirc`, `ymirc.test` or `libymirc.a` sitting in the repo root is a
   leftover from an older layout and is almost certainly stale — do not use it to check
   behavior. To run the compiler over a `.yr` snippet, write a test (see below), or use the
   ymir-dev preview gyc to also run it (see *Execution tests*).
-- `gyllir test ymirc` → builds `./ymirc.test` and runs it. `gyllir test ymirc --dry` builds the binary
-  without running it, which is what you want before invoking `./ymirc.test` yourself.
-  Results are cached in `.ymir_test_success`.
+- `gyllir test ymirc` → builds `ymirc/ymirc.test` and runs it from `ymirc/`. `gyllir test ymirc
+  --dry` builds the binary without running it, which is what you want before invoking
+  `./ymirc.test` yourself, from `ymirc/`. Results are cached in `ymirc/.ymir_test_success`. The
+  build jobs of `gyllir test` are `--build-jobs N`, its `-j` is the one of the test runner.
 - `gyllir build --release` / `gyllir test --release` for release-mode builds.
 
 ### Measuring allocation
 
 `perf` is unusable here (`perf_event_paranoid = 4`), so perf work is measured with the Boehm GC's
 own counters: `tools/gc-stats.sh [--release] [-j N] [--gyc COMPILER] [-C DIR] [-t TARGET] [REV]`
-makes a full build of a gyllir project (this one by default, `-C ../midgard -t gymidgard_release`
-for another) at a revision (the working tree by default) in a scratch directory, leaving
-`.target/` alone, and prints the collections, bytes allocated, GC time against user CPU, and peak
+makes a full build of a gyllir project (this one by default, `-C DIR` for another, `-t
+midgard.gymidgard_release` for midgard alone) at a revision (the working tree by default) in a
+scratch directory, leaving the `.target/` alone, and prints the collections, bytes allocated, GC time against user CPU, and peak
 heap. What it measures is the frontend of the compiler, not the one of the tree: a frontend change
 is measured by rebuilding the ymir-dev preview (`uv run preview --no-midgard`) on each side of it
 and passing `--gyc ymirc`, with the same project, REV and `-j` both times.
 
 ### Running tests
 
+`ymirc.test` runs from `ymirc/`, which its test cases are read relative to: the paths of this
+section and the next ones (`src/`, `test/`, `test_resources/`) are relative to it.
+
 ```
-./ymirc.test -f "integration::<module>::*"
+cd ymirc && ./ymirc.test -f "integration::<module>::*"
 ```
 
 - The filter matches the **test module path**, not the resource directory, and the trailing
@@ -237,7 +245,7 @@ To exercise the compiler on an ad-hoc snippet (there is no runnable binary to do
    }
    ```
 3. Add `mod ::tmpcheck;` to `test/integration.yr`.
-4. `gyllir test --dry` then `./ymirc.test -f "integration::tmpcheck::*" 2>err.txt`. **Check the
+4. `gyllir test ymirc --dry` then `./ymirc.test -f "integration::tmpcheck::*" 2>err.txt`. **Check the
    build really succeeded**: a compile error in the new module is printed near the top of the
    `gyllir` output, which then keeps going and leaves the previous `ymirc.test` in place — the
    filter matches nothing, prints nothing and exits 0, which looks exactly like a passing run.
@@ -249,7 +257,7 @@ different return types and assign the result to a typed variable — so a "compi
 you which one was selected.
 
 Afterwards, delete `test_resources/tmpcheck/` and `test/integration/tmpcheck.yr`, revert the
-`mod ::tmpcheck;` line, and re-run `gyllir test --dry` so the built binary no longer references
+`mod ::tmpcheck;` line, and re-run `gyllir test ymirc --dry` so the built binary no longer references
 the removed module. Verify with `git status` that nothing temporary is left behind.
 
 ### Execution tests (ymir-dev)
@@ -278,14 +286,14 @@ not rely on what it printed before.
 
 ## Architecture: the pipeline
 
-The whole frontend is orchestrated by `Parser` (`src/ymirc/parser.yr`), in three stages:
+The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in three stages:
 
-1. **Syntax** (`src/ymirc/lexing`, `src/ymirc/syntax`): lexes and parses a root module into a
+1. **Syntax** (`ymirc/src/ymirc/lexing`, `ymirc/src/ymirc/syntax`): lexes and parses a root module into a
    `Declaration` tree (`syntax/declaration`) built from `Expression` nodes
    (`syntax/expression`); `syntax/visitor` drives the actual recursive-descent parsing per
    construct (function, class, enum, trait, etc.).
 
-2. **Validation** (`src/ymirc/semantic`): the largest part of the codebase.
+2. **Validation** (`ymirc/src/ymirc/semantic`): the largest part of the codebase.
    - `semantic/declarator`: declares symbols from the syntax tree into the symbol table.
    - `semantic/symbol`: symbol table entities (modules, classes, enums, templates, etc.).
    - `semantic/validator`: the semantic checker — turns syntax `Expression`s into typed
@@ -303,7 +311,7 @@ The whole frontend is orchestrated by `Parser` (`src/ymirc/parser.yr`), in three
      expressions during validation.
    - `semantic/template_`: template (generics) instantiation and resolution.
 
-3. **Expansion / lowering** (`src/ymirc/lint`): lowers semantic generators into `YILNode`s
+3. **Expansion / lowering** (`ymirc/src/ymirc/lint`): lowers semantic generators into `YILNode`s
    (`lint/node`) — desugaring operators, normalizing control flow, scheduling destructors,
    finalizing types (`lint/expander`, `lint/optimizer`), and optionally serializing YIL
    (`lint/serialize`). After the optimizer, at every `-O`, `lint/lowering` checks that the
@@ -314,13 +322,13 @@ The whole frontend is orchestrated by `Parser` (`src/ymirc/parser.yr`), in three
    what is exported and compiled.
 
    
-Cross-cutting: `src/ymirc/errors` (the `ErrorMsg` type and its pretty-printing/formatting —
+Cross-cutting: `ymirc/src/ymirc/errors` (the `ErrorMsg` type and its pretty-printing/formatting —
 this is what both compiler diagnostics and `.err` golden files render through),
-`src/ymirc/global` (process-wide compiler state, versions, include dirs, debug/dump flags —
+`ymirc/src/ymirc/global` (process-wide compiler state, versions, include dirs, debug/dump flags —
 `global::state::resetToDefault()` is called between test compiles to reset this; a
 `ymirc::session::Session` keeps the state of a workspace instead, installed for the length of a
 `Parser::inSession` compile, with the syntax trees it already read and the token cancelling it),
-`src/ymirc/utils` (bigint/bigfloat, string/formatting helpers, logging), `src/ymirc/query` (the
+`ymirc/src/ymirc/utils` (bigint/bigfloat, string/formatting helpers, logging), `ymirc/src/ymirc/query` (the
 queries of a language server — hover, definition, references, outline, completion — answered from
 the semantic index `semantic::index` a `Parser(..., index-> true)` records during validation).
 
@@ -330,7 +338,7 @@ Scope guards (`exit`/`success`/`failure` blocks) and `throw`/try-catch interact 
 a `throw` is only illegal inside a scope-guard body if it can actually escape that body
 uncaught. A `throw` inside a nested block that has its own `catch` handling all thrown types
 does not count as crossing the guard, even though it's lexically inside one — see
-`ValueValidation::validateTryBlock` in `src/ymirc/semantic/validator/value/validate.yr` and the
+`ValueValidation::validateTryBlock` in `ymirc/src/ymirc/semantic/validator/value/validate.yr` and the
 `THROW_SCOPE_GUARD`/`THROW_SCOPE_GUARD_RETHROW` errors in `validator/errors.yr` for the
 distinction. `ValidationContext`'s `_inScopeGuard` flag is per function-frame, not per block, so
 this had to be explicitly suspended/restored around caught try-bodies.

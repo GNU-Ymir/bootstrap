@@ -1,6 +1,6 @@
 #! /bin/sh
 #
-# Rewrites the version placeholders in src/ymirc/global/common.yr from the
+# Rewrites the version placeholders in ymirc/src/ymirc/global/common.yr from the
 # repo's own version sources, so they never have to be hand-edited in sync:
 #
 #   - __YMIR_VERSION__ <- gyllir.toml's own `version` (this release)
@@ -30,7 +30,7 @@ rewrite() {
     rm -f "$tmp"
 }
 
-rewrite src/ymirc/global/common.yr \
+rewrite ymirc/src/ymirc/global/common.yr \
     -e "s/^pub lazy __YMIR_VERSION__ = \"[^\"]*\";/pub lazy __YMIR_VERSION__ = \"$SHORT\";/" \
     -e "s/^pub lazy MIDGARD_VERSION = \"[^\"]*\";/pub lazy MIDGARD_VERSION = \"$SHORT\";/"
 
