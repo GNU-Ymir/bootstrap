@@ -42,7 +42,7 @@ Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, 
 host's by default), `-v`; `brokkr --help` lists them.
 
 The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
-`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints the `Ymir version` line gyllir reads; midgard is released with brokkr, under its version.
+`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints `brokkr <version> (<commit> <date>)`, the versions `BROKKR_COMMIT` and `BROKKR_COMMIT_DATE` the brokkr target of `gyllir.toml` sets, which `tools/set-version.sh` rewrites (`-dirty` when a tracked file differs from the commit, no parenthesis when they are empty); midgard is released with brokkr, under its version, which gyllir reads from that line.
 
 `-funittest` compiles the `__test` frames and the test main of the frontend, with the code coverage instrumentation it adds
 unless `-fno-coverage` is given, which `libgymidgard-tests` reads: `gyllir test` runs the tests of midgard with a `brokkr` compiler,
