@@ -8,7 +8,8 @@
 #     released with it, and looked up under include/ymir/<major.minor>
 #
 # Both are truncated to major.minor, the directory/lib-name convention of the
-# .deb. Run automatically as a pre-build command, see gyllir.toml.
+# .deb. brokkr's VERSION is the whole version, and gyllir.toml gets the commit and the date of
+# the tree (see stamp below). Run automatically as a pre-build command, see gyllir.toml.
 set -e
 
 VERSION=$(sed -nE '/^\[/q; s/^version = "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' gyllir.toml)
@@ -36,3 +37,26 @@ rewrite ymirc/src/ymirc/global/common.yr \
 
 rewrite brokkr/src/brokkr/driver/arguments.yr \
     -e "s/^pub lazy VERSION = \"[^\"]*\";/pub lazy VERSION = \"$VERSION\";/"
+
+# The short commit and the UTC commit date of the checkout, the versions BROKKR_COMMIT and
+# BROKKR_COMMIT_DATE of the brokkr target in gyllir.toml, which --version prints. The commit is
+# suffixed with -dirty when a tracked file differs from it, those two lines aside. Outside a
+# checkout of its own (a copy of the sources, the docker context) they are left as they are.
+stamp() {
+    [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ] || return 0
+
+    commit=$(git rev-parse --short=9 HEAD)
+    date=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d HEAD)
+    stamped='/^BROKKR_COMMIT(_DATE)? = /d'
+    git update-index -q --refresh >/dev/null 2>&1 || true
+    if ! git diff-index --quiet HEAD -- . ':(exclude)gyllir.toml' \
+        || [ "$(git show HEAD:gyllir.toml | sed -E "$stamped")" != "$(sed -E "$stamped" gyllir.toml)" ]; then
+        commit="$commit-dirty"
+    fi
+
+    rewrite gyllir.toml \
+        -e "s/^BROKKR_COMMIT = \"[^\"]*\"/BROKKR_COMMIT = \"$commit\"/" \
+        -e "s/^BROKKR_COMMIT_DATE = \"[^\"]*\"/BROKKR_COMMIT_DATE = \"$date\"/"
+}
+
+stamp
