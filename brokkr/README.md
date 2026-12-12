@@ -62,6 +62,7 @@ Each package exports through its root module only what the others use, one class
 | `brokkr::codegen::frame` | lowers the body of a frame into an LLVM function |
 | `brokkr::codegen::region` | a try part being lowered: its landing pad and its finally part |
 | `brokkr::codegen::constant` | lowers a YIL value into an LLVM constant, the initializer of a global |
+| `brokkr::codegen::debug` | the debug info of the module: its compile unit, the subprograms, locations, variables and types |
 | `brokkr::error` | `BackendError`, a failure of LLVM or of the link |
 | `brokkr::llvm` | the declarations of the LLVM C API |
 
@@ -74,6 +75,13 @@ accesses and literals, and the constants and global variables (weak, thread loca
 
 `try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
 the exceptions cross the frames of brokkr and of gyc alike.
+
+`-g` builds the DWARF 5 of the module with a DIBuilder (`brokkr::codegen::debug`) from the locations of the YIL, read
+from the source or from the location table of the `.yil` files: a compile unit named after the first input, a subprogram per
+frame named as its symbol is, a line per instruction and call, and the parameters and variables with their types, a tuple
+being the struct `tuple_<uid>` of its fields, as gyc emits them. The `.debug_aranges` section, where the stack traces of
+midgard look for the compile unit of an address, is emitted, and the producer is named `clang LLVM (brokkr)`, as rustc
+names it, gdb skipping the prologue of an LLVM function by its line table only.
 
 Package constructors are registered in `llvm.global_ctors` with the priority gyc gives them (65535), in the order of
 their frames, and the `clz` / `ctz` builtins (and their `l`, `ll` and `__builtin_` forms) are the `llvm.ctlz` and

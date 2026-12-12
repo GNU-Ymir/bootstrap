@@ -1,0 +1,291 @@
+in debug;
+
+use brokkr::llvm;
+
+use ymirc::lexing::word;
+use ymirc::lint::node::{_, global::_, instr::_, type::_};
+
+use std::{conv, env, format, fs};
+
+/**
+ * True once LLVM was asked for the .debug_aranges section, an option it reads once per process
+ */
+lazy dmut __ARANGES__: [bool] = copy [false];
+
+/**
+ * The DWARF of a module, built by a DIBuilder from the locations of its YIL: the compile unit, the
+ * subprograms of the frames, the types and the variables. Every method does nothing until it is started.
+ */
+pub class DebugInfo {
+
+    prv {
+        let _target: &Target;
+
+        let mut _ctx: LLVMContextRef = null;
+
+        // Null while the module has no debug info
+        let mut _builder: LLVMDIBuilderRef = null;
+
+        let mut _unit: LLVMMetadataRef = null;
+
+        // The directory of the relative file names
+        let mut _dir: [c8] = "";
+
+        let mut _optimized: bool = false;
+
+        // The types of the tuples, by YIL uid
+        let mut _tuples: [usize => mut LLVMMetadataRef] = copy [];
+    }
+
+    pub self (tgt: &Target)
+        with _target = tgt
+    {}
+
+    /**
+     * Build the debug info of `m`, whose compile unit is the file `name`, in DWARF 5 as gyc emits it. The
+     * producer is named as rustc names it, gdb skipping the prologue of an LLVM function by its line table only.
+     */
+    pub fn start(mut self, ctx: LLVMContextRef, m: LLVMModuleRef, name: [c8], optimized: bool) {
+        emitAranges();
+        self._ctx = ctx;
+        self._dir = currentDir().toStr();
+        self._optimized = optimized;
+        self._builder = LLVMCreateDIBuilder(m);
+        addFlag(ctx, m, "Dwarf Version", 5u64);
+        addFlag(ctx, m, "Debug Info Version", cast!u64(LLVMDebugMetadataVersion()));
+
+        let producer = "clang LLVM (brokkr)";
+        let flags = "-g";
+        self._unit = LLVMDIBuilderCreateCompileUnit(self._builder, DwarfLanguage::C, self.file(name), producer.ptr, producer.len,
+                                                    toBool(optimized), flags.ptr, flags.len, 0u32, null, 0us,
+                                                    DwarfEmission::FULL, 0u32, 0i32, 0i32, null, 0us, null, 0us);
+    }
+
+    /**
+     * @returns: true if the module has debug info
+     */
+    pub fn enabled(self)-> bool {
+        self._builder != null
+    }
+
+    /**
+     * Resolve the debug info of the module, which can then be verified and emitted
+     */
+    pub fn finalize(mut self) {
+        if self._builder == null {
+            return;
+        }
+
+        LLVMDIBuilderFinalize(self._builder);
+        LLVMDisposeDIBuilder(self._builder);
+        self._builder = null;
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ============================    SCOPES AND LOCATIONS    ========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the file `filename`, an absolute path being split into its directory and its name
+     */
+    pub fn file(self, filename: [c8])-> LLVMMetadataRef {
+        let path = Path(filename);
+        let (dir, name) = if path.isAbsolute() { (path.parent().toStr(), path.file()) } else { (self._dir, filename) };
+        LLVMDIBuilderCreateFile(self._builder, name.ptr, name.len, dir.ptr, dir.len)
+    }
+
+    /**
+     * @returns: the subprogram of a frame, named as its symbol is, at the line of its declaration
+     */
+    pub fn subprogram(mut self, dmut gen: &Generator, frame: &YILFrame)-> LLVMMetadataRef {
+        let file = self.file(frame.loc.filename);
+        let mut types: [LLVMMetadataRef] = copy [self:.type(alias gen, frame.retType)];
+        for p in frame.params {
+            types ~= [self:.type(alias gen, p.type)];
+        }
+
+        let fnType = LLVMDIBuilderCreateSubroutineType(self._builder, file, types.ptr, cast!u32(types.len), DIFlag::ZERO);
+        let line = cast!u32(frame.loc.line);
+        let scopeLine = if frame.body.loc.line != 0u64 { cast!u32(frame.body.loc.line) } else { line };
+        LLVMDIBuilderCreateFunction(self._builder, file, frame.name.ptr, frame.name.len, null, 0us, file, line, fnType,
+                                    toBool(frame.isGlobalCtor), 1i32, scopeLine, DIFlag::PROTOTYPED, toBool(self._optimized))
+    }
+
+    /**
+     * @returns: the scope of the code of the file `filename` in the subprogram `sp` declared in `spFile`
+     */
+    pub fn scope(self, sp: LLVMMetadataRef, spFile: [c8], filename: [c8])-> LLVMMetadataRef {
+        if filename == spFile {
+            return sp;
+        }
+
+        LLVMDIBuilderCreateLexicalBlockFile(self._builder, sp, self.file(filename), 0u32)
+    }
+
+    /**
+     * @returns: the debug location of `loc` in `scope`
+     */
+    pub fn location(self, loc: &Word, scope: LLVMMetadataRef)-> LLVMMetadataRef {
+        LLVMDIBuilderCreateDebugLocation(self._ctx, cast!u32(loc.line), cast!u32(loc.col), scope, null)
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================       VARIABLES       ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the variable of a declaration, the `argNo`th parameter of its frame unless 0, artificial when
+     *     the expansion made it, null when it has no type
+     */
+    pub fn variable(mut self, dmut gen: &Generator, decl: &YILVarDecl, scope: LLVMMetadataRef, argNo: u32)-> LLVMMetadataRef {
+        let type = self:.type(alias gen, decl.type);
+        if type == null {
+            return null;
+        }
+
+        let name = if decl.name.len != 0us { decl.name } else { format("YI_{}", decl.id) };
+        let file = self.file(decl.loc.filename);
+        let line = cast!u32(decl.loc.line);
+        let flags = if decl.isTemp { DIFlag::ARTIFICIAL } else { DIFlag::ZERO };
+        if argNo != 0u32 {
+            return LLVMDIBuilderCreateParameterVariable(self._builder, scope, name.ptr, name.len, argNo, file, line, type, 1i32, flags);
+        }
+
+        LLVMDIBuilderCreateAutoVariable(self._builder, scope, name.ptr, name.len, file, line, type, 1i32, flags, 0u32)
+    }
+
+    /**
+     * Declare that the variable `var` lives at the address `storage`, before the instruction `before`
+     */
+    pub fn declare(self, storage: LLVMValueRef, var: LLVMMetadataRef, loc: LLVMMetadataRef, before: LLVMValueRef) {
+        let expr = LLVMDIBuilderCreateExpression(self._builder, null, 0us);
+        LLVMDIBuilderInsertDeclareRecordBefore(self._builder, storage, var, expr, loc, before);
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
+     * ===============================         TYPES          =========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the debug type of a YIL type, null for void
+     */
+    pub fn type(mut self, dmut gen: &Generator, t: &YILType)-> LLVMMetadataRef {
+        match t {
+            i: &YILInt => {
+                let encoding = if i.signed { DwarfEncoding::SIGNED } else if i.size == 1u32 { DwarfEncoding::UNSIGNED_CHAR } else { DwarfEncoding::UNSIGNED };
+                return self.basic(format("{}{}", if i.signed { "i" } else { "u" }, i.size * 8u32), cast!u64(i.size) * 8u64, encoding);
+            }
+            f: &YILFloat => {
+                return self.basic(format("f{}", f.size * 8u32), self._target.sizeOf(gen:.lowerType(t)) * 8u64, DwarfEncoding::FLOAT);
+            }
+            p: &YILPointer => {
+                let pointee = self:.type(alias gen, p.inner);
+                return LLVMDIBuilderCreatePointerType(self._builder, pointee, cast!u64(self._target.pointerBits()), 0u32, 0u32, null, 0us);
+            }
+            a: &YILArray => { return self:.array(alias gen, a); }
+            u: &YILTuple => { return self:.tuple(alias gen, u); }
+            _ => { return null; }
+        }
+    }
+
+    fn basic(self, name: [c8], bits: u64, encoding: u32)-> LLVMMetadataRef {
+        LLVMDIBuilderCreateBasicType(self._builder, name.ptr, name.len, bits, encoding, DIFlag::ZERO)
+    }
+
+    /**
+     * @returns: the array type of `a`, of bytes for the empty array of void
+     */
+    fn array(mut self, dmut gen: &Generator, a: &YILArray)-> LLVMMetadataRef {
+        let inner = match a.inner {
+            YILVoid() => { self.basic("u8", 8u64, DwarfEncoding::UNSIGNED_CHAR) }
+            _ => { self:.type(alias gen, a.inner) }
+        };
+
+        let lowered = gen:.lowerType(a);
+        let ranges = copy [LLVMDIBuilderGetOrCreateSubrange(self._builder, 0i64, cast!i64(a.len))];
+        LLVMDIBuilderCreateArrayType(self._builder, self._target.sizeOf(lowered) * 8u64, self._target.alignOf(lowered) * 8u32, inner, ranges.ptr, 1u32)
+    }
+
+    /**
+     * @returns: the struct, or the union, `tuple_<uid>` of a tuple, declared before its fields so a tuple can point to itself
+     */
+    fn tuple(mut self, dmut gen: &Generator, t: &YILTuple)-> LLVMMetadataRef {
+        if let Ok(known) = self._tuples[t.uid] {
+            return known;
+        }
+
+        let name = format("tuple_{}", t.uid);
+        let lowered = gen:.lowerType(t);
+        let bits = self._target.sizeOf(lowered) * 8u64;
+        let align = self._target.alignOf(lowered) * 8u32;
+        let tag = if t.isUnion { DwarfTag::UNION } else { DwarfTag::STRUCTURE };
+        let temp = LLVMDIBuilderCreateReplaceableCompositeType(self._builder, tag, name.ptr, name.len, self._unit, null, 0u32, 0u32,
+                                                               bits, align, DIFlag::ZERO, null, 0us);
+        self._tuples[t.uid] = temp;
+
+        let mut members: [LLVMMetadataRef] = [];
+        for i in 0us .. t.inners.len {
+            members ~= [self:.member(alias gen, temp, t, lowered, i)];
+        }
+
+        let res = if t.isUnion {
+            LLVMDIBuilderCreateUnionType(self._builder, self._unit, name.ptr, name.len, null, 0u32, bits, align, DIFlag::ZERO,
+                                         members.ptr, cast!u32(members.len), 0u32, null, 0us)
+        } else {
+            LLVMDIBuilderCreateStructType(self._builder, self._unit, name.ptr, name.len, null, 0u32, bits, align, DIFlag::ZERO, null,
+                                          members.ptr, cast!u32(members.len), 0u32, null, null, 0us)
+        };
+
+        LLVMMetadataReplaceAllUsesWith(temp, res);
+        self._tuples[t.uid] = res;
+        res
+    }
+
+    /**
+     * @returns: the `i`th field of the tuple `t` lowered to `lowered`, named `_<i>` when the tuple does not name it
+     */
+    fn member(mut self, dmut gen: &Generator, scope: LLVMMetadataRef, t: &YILTuple, lowered: LLVMTypeRef, i: usize)-> LLVMMetadataRef {
+        let name = if i < t.fieldNames.len && t.fieldNames[i].len != 0us { t.fieldNames[i] } else { format("_{}", i) };
+        let bits = self._target.sizeOf(gen:.lowerElement(t.inners[i])) * 8u64;
+        let offset = if t.isUnion { 0u64 } else { self._target.offsetOf(lowered, i) * 8u64 };
+        LLVMDIBuilderCreateMemberType(self._builder, scope, name.ptr, name.len, null, 0u32, bits, 0u32, offset, DIFlag::ZERO,
+                                      self:.type(alias gen, t.inners[i]))
+    }
+}
+
+/**
+ * Add the integer flag `key` to the module `m`, linking two modules that disagree on it being a warning
+ */
+fn addFlag(ctx: LLVMContextRef, m: LLVMModuleRef, key: [c8], value: u64) {
+    let v = LLVMValueAsMetadata(LLVMConstInt(LLVMIntTypeInContext(ctx, 32u32), value, 0i32));
+    LLVMAddModuleFlag(m, ModuleFlag::WARNING, key.ptr, key.len, v);
+}
+
+/**
+ * Have LLVM emit the .debug_aranges section, where midgard looks for the compile unit of an address
+ */
+fn emitAranges() {
+    if __ARANGES__[0] {
+        return;
+    }
+
+    __ARANGES__[0] = true;
+    let args = copy ["brokkr".toStringZ(), "-generate-arange-section".toStringZ()];
+    LLVMParseCommandLineOptions(2i32, args.ptr, null);
+}
+
+fn toBool(b: bool)-> LLVMBool {
+    if b { 1i32 } else { 0i32 }
+}

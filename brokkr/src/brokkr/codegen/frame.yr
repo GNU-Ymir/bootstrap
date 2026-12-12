@@ -3,7 +3,7 @@ in frame;
 use brokkr::llvm;
 use brokkr::codegen::{arg_info, region, signature};
 
-use ymirc::lexing::keys;
+use ymirc::lexing::{keys, word};
 use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
 
 use std::{conv, format};
@@ -55,6 +55,18 @@ pub class FrameGenerator {
         let mut _resume: LLVMBasicBlockRef = null;
 
         let mut _hasPersonality: bool = false;
+
+        // The branch ending the entry block, before which the variables are declared to the debug info
+        let mut _entryBr: LLVMValueRef = null;
+
+        // The subprogram of the function, null without debug info
+        let mut _sp: LLVMMetadataRef = null;
+
+        // The file the frame is declared in
+        let mut _spFile: [c8] = "";
+
+        // The variables given their debug info, by YIL id, a finally part being lowered once per way out of its try part
+        let mut _described: [usize => mut bool] = copy [];
     }
 
     /**
@@ -81,29 +93,36 @@ pub class FrameGenerator {
         let entry = LLVMAppendBasicBlockInContext(ctx, self._fn, "entry".toStringZ());
         let body = LLVMAppendBasicBlockInContext(ctx, self._fn, "body".toStringZ());
         LLVMPositionBuilderAtEnd(self._slots, entry);
-        LLVMPositionBuilderBefore(self._slots, LLVMBuildBr(self._slots, body));
+        self._entryBr = LLVMBuildBr(self._slots, body);
+        LLVMPositionBuilderBefore(self._slots, self._entryBr);
         LLVMPositionBuilderAtEnd(self._builder, body);
+        self:.startDebug(frame);
 
         for i, p in frame.params {
             let info = self._sig.args[i];
             let t = self._gen:.lowerType(p.type);
-            if info.kind == ArgKind::MEMORY {
-                self._vars[p.id] = LLVMGetParam(self._fn, info.first);
-                self._varTypes[p.id] = t;
+            let storage = if info.kind == ArgKind::MEMORY {
+                LLVMGetParam(self._fn, info.first)
             } else if info.kind == ArgKind::COERCE {
                 let slot = self.slot(self._abi.combine(info.pieces), p.name);
                 self.storePieces(slot, info);
-                self._vars[p.id] = slot;
-                self._varTypes[p.id] = t;
+                slot
             } else {
                 let slot = self.slot(t, p.name);
                 if info.kind == ArgKind::DIRECT {
                     LLVMBuildStore(self._builder, LLVMGetParam(self._fn, info.first), slot);
                 }
 
-                self._vars[p.id] = slot;
-                self._varTypes[p.id] = t;
-            }
+                slot
+            };
+
+            self._vars[p.id] = storage;
+            self._varTypes[p.id] = t;
+            self:.describe(p, storage, cast!u32(i) + 1u32);
+        }
+
+        if self._sp != null {
+            LLVMSetCurrentDebugLocation2(self._builder, self._gen.debug.location(frame.loc, self._sp));
         }
 
         self:.instr(frame.body);
@@ -122,6 +141,7 @@ pub class FrameGenerator {
      */
 
     fn instr(mut self, i: &YILInstr) {
+        self:.locate(i.loc);
         match i {
             a: &YILAffect => { self:.affect(a); }
             b: &YILBlock => {
@@ -134,11 +154,14 @@ pub class FrameGenerator {
                 let cond = self.toBool(self:.value(c.cond));
                 let then = self:.jumpTarget(c.then);
                 let else_ = self:.jumpTarget(c.else_);
+                self:.locate(c.loc);
                 LLVMBuildCondBr(self._builder, cond, then, else_);
                 self:.startBlock("dead");
             }
             g: &YILGoto => {
-                LLVMBuildBr(self._builder, self:.jumpTarget(g.label));
+                let target = self:.jumpTarget(g.label);
+                self:.locate(g.loc);
+                LLVMBuildBr(self._builder, target);
                 self:.startBlock("dead");
             }
             l: &YILLabel => {
@@ -154,8 +177,10 @@ pub class FrameGenerator {
             t: &YILTryFinally => { self:.tryFinally(t); }
             v: &YILVarDecl => {
                 let t = self._gen:.lowerType(v.type);
-                self._vars[v.id] = self.slot(t, v.name);
+                let slot = self.slot(t, v.name);
+                self._vars[v.id] = slot;
                 self._varTypes[v.id] = t;
+                self:.describe(v, slot, 0u32);
             }
             _ => { self._gen:.unsupport(i.__typeinfo__.name); }
         }
@@ -187,6 +212,7 @@ pub class FrameGenerator {
         };
 
         self:.runCleanups(0us);
+        self:.locate(r.loc);
 
         let info = self._sig.ret;
         if res == null || info.kind == ArgKind::IGNORE {
@@ -247,6 +273,81 @@ pub class FrameGenerator {
     /**
      * ================================================================================
      * ================================================================================
+     * ===============================      DEBUG INFO       ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Give the function the subprogram of the frame, when the module has debug info. The parameters are
+     * stored with no location, so that the prologue a debugger skips ends after them.
+     */
+    fn startDebug(mut self, frame: &YILFrame) {
+        if !self._gen.debug.enabled() {
+            return;
+        }
+
+        self._sp = self._gen.debug:.subprogram(alias self._gen, frame);
+        self._spFile = frame.loc.filename;
+        LLVMSetSubprogram(self._fn, self._sp);
+    }
+
+    /**
+     * Give the instructions built from now on the location of `loc`, when it has a line
+     * @returns: the location they had, null without debug info
+     */
+    fn locate(mut self, loc: &Word)-> LLVMMetadataRef {
+        if self._sp == null {
+            return null;
+        }
+
+        let outer = LLVMGetCurrentDebugLocation2(self._builder);
+        if loc.line != 0u64 {
+            LLVMSetCurrentDebugLocation2(self._builder, self._gen.debug.location(loc, self.scope(loc)));
+        }
+
+        outer
+    }
+
+    /**
+     * Give the instructions built from now on the location `loc` returned by `locate`
+     */
+    fn relocate(self, loc: LLVMMetadataRef) {
+        if loc != null {
+            LLVMSetCurrentDebugLocation2(self._builder, loc);
+        }
+    }
+
+    /**
+     * @returns: the scope of the code at `loc`, in the subprogram of the function
+     */
+    fn scope(self, loc: &Word)-> LLVMMetadataRef {
+        self._gen.debug.scope(self._sp, self._spFile, loc.filename)
+    }
+
+    /**
+     * Declare the variable `v` living at `storage` to the debug info, the `argNo`th parameter of the frame unless 0
+     */
+    fn describe(mut self, v: &YILVarDecl, storage: LLVMValueRef, argNo: u32) {
+        if self._sp == null {
+            return;
+        }
+
+        if let Ok(_) = self._described[v.id] {
+            return;
+        }
+
+        self._described[v.id] = true;
+        let scope = self.scope(v.loc);
+        let var = self._gen.debug:.variable(alias self._gen, v, scope, argNo);
+        if var != null {
+            self._gen.debug.declare(storage, var, self._gen.debug.location(v.loc, scope), self._entryBr);
+        }
+    }
+
+    /**
+     * ================================================================================
+     * ================================================================================
      * ===============================        VALUES         ==========================
      * ================================================================================
      * ================================================================================
@@ -262,8 +363,18 @@ pub class FrameGenerator {
             b: &YILBinaryValue => { return self:.binary(b); }
             u: &YILUnaryValue => { return self:.unary(u); }
             c: &YILCastValue => { return self:.convert(self:.value(c.value), c.value.type, c.type); }
-            c: &YILNameCallValue => { return self:.nameCall(c); }
-            c: &YILPtrCallValue => { return self:.ptrCall(c); }
+            c: &YILNameCallValue => {
+                let outer = self:.locate(c.loc);
+                let res = self:.nameCall(c);
+                self.relocate(outer);
+                return res;
+            }
+            c: &YILPtrCallValue => {
+                let outer = self:.locate(c.loc);
+                let res = self:.ptrCall(c);
+                self.relocate(outer);
+                return res;
+            }
             a: &YILAddrValue => { return self:.address(a.value); }
             t: &YILTupleValue => { return self:.tupleValue(t); }
             a: &YILArrayValue => { return self:.arrayValue(a); }
