@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # Packages the build of this tree into <out-dir>/brokkr_<version>_amd64.deb and prints its path:
-# brokkr/bin/brokkr as /usr/bin/brokkr and, with --with-midgard, the midgard/libgymidgard_*.a
+# brokkr/bin/brokkr as /usr/bin/brokkr, its bash completion, and, with --with-midgard, the midgard/libgymidgard_*.a
 # archives as /usr/lib/libgymidgard-<kind>_<major.minor>.a and midgard/midgard as /usr/include/ymir/<major.minor>.
 #
 #   usage: tools/make-deb.sh <out-dir> [--with-midgard]
@@ -21,6 +21,7 @@ PKG=$(mktemp -d)
 trap 'rm -rf "$PKG"' EXIT
 
 install -D -m 0755 brokkr/bin/brokkr "$PKG/usr/bin/brokkr"
+install -D -m 0644 packaging/brokkr.bash-completion "$PKG/usr/share/bash-completion/completions/brokkr"
 
 if [ "$MIDGARD" = "--with-midgard" ]; then
     for kind in debug release tests; do

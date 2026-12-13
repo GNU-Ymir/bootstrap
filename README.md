@@ -107,7 +107,7 @@ ymirc/test_resources/  inputs and golden output files used by the self-tests
 ymirc/docs/errors/     one page per diagnostic code, indexed by ymirc/docs/errors/README.md
 brokkr/                the LLVM compiler, its sources (src/) and unit tests (test/)
 midgard/               the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
-packaging/             the control file of the .deb
+packaging/             the control file of the .deb and the bash completion of brokkr
 tools/                 the scripts of the repository (set-version, make-deb, gc-stats, ...)
 ```
 
