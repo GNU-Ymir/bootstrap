@@ -42,13 +42,19 @@ RUN curl -fsSL -o /tmp/gyllir.deb \
 
 RUN gyllir --version
 
+# The commit brokkr --version prints and its date, the context having no .git: written into
+# gyllir.toml.override by tools/set-version.sh after each stage writes its [compiler] there.
 FROM toolchain AS stage0
 ARG STAGE0_COMPILER
+ARG BROKKR_COMMIT
+ARG BROKKR_COMMIT_DATE
+ENV BROKKR_COMMIT=$BROKKR_COMMIT BROKKR_COMMIT_DATE=$BROKKR_COMMIT_DATE
 RUN test -n "$STAGE0_COMPILER" || (echo "the STAGE0_COMPILER build-arg is required" >&2 && exit 1)
 WORKDIR /bootstrap
 COPY . .
 RUN set -- $STAGE0_COMPILER \
     && printf '[compiler]\nname = "%s"\nversion = "%s"\n' "$1" "$2" > gyllir.toml.override \
+    && sh tools/set-version.sh \
     && gyllir build brokkr --release \
     && tools/make-deb.sh /deb/stage0
 
@@ -56,6 +62,7 @@ RUN set -- $STAGE0_COMPILER \
 FROM stage0 AS stage1
 RUN dpkg -i /deb/stage0/*.deb \
     && printf '[compiler]\nbin = "brokkr"\n' > gyllir.toml.override \
+    && sh tools/set-version.sh \
     && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-deb.sh /deb/stage1 --with-midgard
 

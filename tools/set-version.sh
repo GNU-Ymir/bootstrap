@@ -8,8 +8,8 @@
 #     released with it, and looked up under include/ymir/<major.minor>
 #
 # Both are truncated to major.minor, the directory/lib-name convention of the
-# .deb. brokkr's VERSION is the whole version, and gyllir.toml gets the commit and the date of
-# the tree (see stamp below). Run automatically as a pre-build command, see gyllir.toml.
+# .deb. brokkr's VERSION is the whole version, and gyllir.toml.override gets the commit and the
+# date of the tree (see below). Run automatically as a pre-build command, see gyllir.toml.
 set -e
 
 VERSION=$(sed -nE '/^\[/q; s/^version = "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' gyllir.toml)
@@ -38,25 +38,39 @@ rewrite ymirc/src/ymirc/global/common.yr \
 rewrite brokkr/src/brokkr/driver/arguments.yr \
     -e "s/^pub lazy VERSION = \"[^\"]*\";/pub lazy VERSION = \"$VERSION\";/"
 
-# The short commit and the UTC commit date of the checkout, the versions BROKKR_COMMIT and
-# BROKKR_COMMIT_DATE of the brokkr target in gyllir.toml, which --version prints. The commit is
-# suffixed with -dirty when a tracked file differs from it, those two lines aside. Outside a
-# checkout of its own (a copy of the sources, the docker context) they are left as they are.
-stamp() {
-    [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ] || return 0
-
+# The short commit (-dirty when a tracked file differs from it) and the UTC date of the checkout,
+# the versions BROKKR_COMMIT and BROKKR_COMMIT_DATE --version prints, written into the untracked
+# gyllir.toml.override, the rest of it kept. Outside a checkout (the docker context) they are taken
+# from the environment variables of the same name, and nothing is written when those are empty.
+commit=${BROKKR_COMMIT-}
+date=${BROKKR_COMMIT_DATE-}
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ]; then
     commit=$(git rev-parse --short=9 HEAD)
     date=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d HEAD)
-    stamped='/^BROKKR_COMMIT(_DATE)? = /d'
     git update-index -q --refresh >/dev/null 2>&1 || true
-    if ! git diff-index --quiet HEAD -- . ':(exclude)gyllir.toml' \
-        || [ "$(git show HEAD:gyllir.toml | sed -E "$stamped")" != "$(sed -E "$stamped" gyllir.toml)" ]; then
-        commit="$commit-dirty"
-    fi
+    git diff-index --quiet HEAD -- . || commit="$commit-dirty"
+fi
 
-    rewrite gyllir.toml \
-        -e "s/^BROKKR_COMMIT = \"[^\"]*\"/BROKKR_COMMIT = \"$commit\"/" \
-        -e "s/^BROKKR_COMMIT_DATE = \"[^\"]*\"/BROKKR_COMMIT_DATE = \"$date\"/"
-}
+# --print writes the stamp as the build-args of the Dockerfile instead, the context having no .git
+if [ "${1-}" = "--print" ]; then
+    printf 'BROKKR_COMMIT=%s\nBROKKR_COMMIT_DATE=%s\n' "$commit" "$date"
+    exit 0
+fi
 
-stamp
+[ -n "$commit" ] || exit 0
+
+OVERRIDE=gyllir.toml.override
+tmp=$(mktemp "${OVERRIDE}.XXXXXX")
+[ -f "$OVERRIDE" ] && cat "$OVERRIDE" > "$tmp"
+awk -v commit="$commit" -v date="$date" '
+    /^[[:space:]]*\[/ { skip = ($0 ~ /^[[:space:]]*\[[[:space:]]*targets\.brokkr\.version[[:space:]]*\]/) }
+    !skip { kept[n++] = $0 }
+    END {
+        while (n > 0 && kept[n - 1] ~ /^[[:space:]]*$/) n--
+        for (i = 0; i < n; i++) print kept[i]
+        if (n > 0) print ""
+        print "[targets.brokkr.version]"
+        printf "BROKKR_COMMIT = \"%s\"\nBROKKR_COMMIT_DATE = \"%s\"\n", commit, date
+    }' "$tmp" > "$tmp.new"
+cmp -s "$tmp.new" "$OVERRIDE" || cat "$tmp.new" > "$OVERRIDE"
+rm -f "$tmp" "$tmp.new"
