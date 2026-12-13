@@ -96,18 +96,35 @@ static uint8_t threaded_resume (void * frame, void * out, _yrt_delegate_t waker)
 
 static _yrt_future_t spawn_sleeping (uint32_t micros);
 
-// Spawns a future finishing 20ms later at its first resume, pending until it finished, then
-// completed with its value
+// Returns 7 once its gate is open, or after 5 seconds
+static void opened_value (void * closure, void * ret) {
+  atomic_uint * open = closure;
+  for (uint32_t i = 0 ; i < 5000 && !atomic_load (open) ; i++) {
+    usleep (1000);
+  }
+
+  *((int32_t*) ret) = 7;
+}
+
+// Spawns at its first resume a future finishing once its waker is registered, pending until it
+// finished, then completed with its value
 static uint8_t awaiting_resume (void * frame, void * out, _yrt_delegate_t waker) {
   test_frame_t * f = frame;
   f-> resumes += 1;
   if (f-> resumes == 1) {
-    _yrt_future_t future = spawn_sleeping (20000);
+    atomic_uint * open = _yrt_i_gc_alloc_atomic (sizeof (atomic_uint));
+    atomic_init (open, 0);
+    _yrt_i_gc_store_ptr (&f-> shared, open);
+
+    _yrt_lazy_closure_t closure = { open, &opened_value };
+    _yrt_future_t future = _yrt_spawn_future (closure, sizeof (int32_t));
     f-> hasFuture = 1;
     _yrt_i_gc_store (&f-> future, &future, sizeof (future));
   }
 
-  if (!_yrt_future_await (f-> future, waker)) return 1;
+  uint8_t finished = _yrt_future_await (f-> future, waker);
+  if (f-> resumes == 1) atomic_store ((atomic_uint*) f-> shared, 1);
+  if (!finished) return 1;
 
   *((int32_t*) out) = *((int32_t*) _yrt_wait_future (f-> future));
   return 0;
