@@ -97,6 +97,8 @@ deliberately carry no code, and have no page here.
 | [E2025](E2025.md) | `IMPL_FOR_IN_TYPE` | an impl inside a type cannot name a type with for |
 | [E2026](E2026.md) | `POSTFIX_KEYWORD_DOT_AND` | a postfix <> follows a ., not a :. |
 | [E2027](E2027.md) | `POSTFIX_KEYWORD_CALL` | a postfix <> is a keyword, not a member, it cannot be called |
+| [E2028](E2028.md) | `KEYWORD_IDENTIFIER` | <> is a keyword, not an identifier |
+| [E2029](E2029.md) | `OPTION_CTOR_EMPTY` | <> builds an option from the value it holds, but none is given |
 
 ## E3xxx -- declaration
 
