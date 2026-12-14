@@ -37,6 +37,14 @@ brokkr a.yil b.yil -fyil clean        # the same files in clean/, one definition
 of a kind). With `-fyil`, they are instead written again into its directory holding only the definitions kept, so that
 blocks of them can be compiled apart and merged with `ld -r`: the clean phase of `gyllir`.
 
+```sh
+brokkr main.yr -O1 -fdump-ymir
+```
+
+writes, as gyc does, the text of what the frontend makes of `main.yr` next to it: the declarations before and after
+validation (`main.yr.ydump-decls.1`, `.2`), the semantic generators (`.ydump-sem`), the expanded YIL (`.ydump-yil`),
+the YIL after each optimization pass (`.ydump-yil.<n>.<pass>`) and once optimized (`.ydump-yil-opt`).
+
 Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
@@ -47,7 +55,9 @@ The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-ipre
 `-funittest` compiles the `__test` frames and the test main of the frontend, with the code coverage instrumentation it adds
 unless `-fno-coverage` is given, which `libgymidgard-tests` reads: `gyllir test` runs the tests of midgard with a `brokkr` compiler,
 with and without `-cov`, and reports the coverage gyc does. Executables are linked `-no-pie` as gyc's are, which the coverage
-symbols lookup of midgard relies on, and C sources (`gyllir` compiles the ones of a package with its compiler) are handed to `cc`.
+symbols lookup of midgard relies on. A command line of C sources (`gyllir` compiles the ones of a package with its compiler) is handed whole
+to `cc`; the C sources along Ymir ones are compiled by `cc` with `-O`, `-g`, `-I` and `-fPIC` (`brokkr x.yr lib.c -o x`), into objects linked
+where they are written, or with `-c` and `-S` into the basename of each source, `-o` being refused then as gcc does.
 
 ## Layout
 
@@ -56,7 +66,7 @@ Each package exports through its root module only what the others use, one class
 | module | role |
 |---|---|
 | `main.yr` | creates the `BrokkrManager` of the command line, and runs it |
-| `brokkr::driver` | the `BrokkrManager` running a compilation, a link or `cc`, the `BrokkrArgumentParser` reading the command line of gyc into `BrokkrOptions`, and the `Linker` of the object files with midgard |
+| `brokkr::driver` | the `BrokkrManager` running a compilation, a link or `cc`, the `BrokkrArgumentParser` reading the command line of gyc into `BrokkrOptions`, the `CCompiler` of the C sources along Ymir ones, and the `Linker` of the object files with midgard |
 | `brokkr::frontend` | sets the ymirc state for the target, and parses a file into YIL |
 | `brokkr::codegen` | the `Generator` lowering the YIL nodes and types into an LLVM module, the `Target` machine and its data layout, and the `Abi` passing tuples and arrays to functions |
 | `brokkr::codegen::frame` | lowers the body of a frame into an LLVM function |
