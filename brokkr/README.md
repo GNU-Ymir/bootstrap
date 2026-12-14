@@ -37,6 +37,14 @@ brokkr a.yil b.yil -fyil clean        # the same files in clean/, one definition
 of a kind). With `-fyil`, they are instead written again into its directory holding only the definitions kept, so that
 blocks of them can be compiled apart and merged with `ld -r`: the clean phase of `gyllir`.
 
+```sh
+brokkr main.yr -O1 -fdump-ymir
+```
+
+writes, as gyc does, the text of what the frontend makes of `main.yr` next to it: the declarations before and after
+validation (`main.yr.ydump-decls.1`, `.2`), the semantic generators (`.ydump-sem`), the expanded YIL (`.ydump-yil`),
+the YIL after each optimization pass (`.ydump-yil.<n>.<pass>`) and once optimized (`.ydump-yil-opt`).
+
 Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
