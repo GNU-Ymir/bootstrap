@@ -14,18 +14,18 @@ static void call_waker (_yrt_delegate_t waker) {
 
 // A waker counting its calls and posting a semaphore at each of them
 typedef struct counting_waker_t {
-  sem_t sem;
+  _yrt_sem_t sem;
   atomic_uint calls;
 } counting_waker_t;
 
 static void counting_wake (void * closure) {
   counting_waker_t * w = closure;
   atomic_fetch_add (&w-> calls, 1);
-  sem_post (&w-> sem);
+  _yrt_thread_sem_post (&w-> sem);
 }
 
 static _yrt_delegate_t counting_waker (counting_waker_t * w) {
-  sem_init (&w-> sem, 0, 0);
+  _yrt_thread_sem_init (&w-> sem, 0, 0);
   atomic_init (&w-> calls, 0);
 
   _yrt_delegate_t waker;
@@ -265,13 +265,13 @@ static uint8_t shared_resume (void * frame, void * out, _yrt_delegate_t waker) {
 typedef struct async_driver_t {
   _yrt_delegate_t handle;
   int32_t out;
-  sem_t done;
+  _yrt_sem_t done;
 } async_driver_t;
 
 static void * drive_async (void * data) {
   async_driver_t * d = data;
   _yrt_async_run (d-> handle, &d-> out);
-  sem_post (&d-> done);
+  _yrt_thread_sem_post (&d-> done);
 
   return NULL;
 }
@@ -292,7 +292,7 @@ uint32_t _yrt_test_future_await_shared () {
     _yrt_i_gc_store_ptr (&((test_frame_t*) handle.closure)-> shared, shared);
 
     drivers [i] = _yrt_i_gc_alloc (sizeof (async_driver_t));
-    sem_init (&drivers [i]-> done, 0, 0);
+    _yrt_thread_sem_init (&drivers [i]-> done, 0, 0);
     _yrt_i_gc_store (&drivers [i]-> handle, &handle, sizeof (handle));
     _yrt_i_thread_create (&threads [i], NULL, &drive_async, drivers [i]);
   }

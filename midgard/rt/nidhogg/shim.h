@@ -118,7 +118,7 @@ void     _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi);
 
 /**
  * Write the bounds of the static TLS block of the main executable in the calling thread, empty if
- * the executable has none
+ * the executable has none, or on macOS, where every block is allocated on demand
  * */
 void     _yrt_i_nh_tls_bounds (uint64_t * lo, uint64_t * hi);
 
@@ -134,15 +134,16 @@ void     _yrt_i_nh_set_thread_key (void * state);
 void     _yrt_i_nh_spawn (uint8_t which);
 
 /**
- * Install the handler of the handshake signal, which calls _yrt_i_nh_handshake
+ * Install the handler of the handshake signal, SIGPWR or SIGURG on macOS, which calls
+ * _yrt_i_nh_handshake
  * */
 void     _yrt_i_nh_install_handshake (void);
 
 /**
  * Copy the registers a thread was interrupted with, from the context 'ctx' its handshake signal
- * handler was given, into 'regs': the general ones, and the x87, vector and mask registers that are
- * not in their initial state
- * @returns: the number of words written, at most 'cap', 0 off Linux on x86_64
+ * handler was given, into 'regs': the general ones, and on x86_64 Linux the x87, vector and mask
+ * registers that are not in their initial state, on aarch64 macOS the SIMD ones
+ * @returns: the number of words written, at most 'cap', 0 off x86_64 Linux and aarch64 macOS
  * */
 uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap);
 
@@ -183,19 +184,21 @@ int      _yrt_i_nh_signal (uint64_t thread);
 
 /**
  * Call _yrt_i_nh_add_data_segment for every writable segment of every loaded object, and list the
- * TLS modules of the shared objects among them
+ * TLS modules among them whose block is not the static one: those of the shared objects, or of
+ * every image on macOS
  * */
 void     _yrt_i_nh_data_segments (void);
 
 /**
- * @returns: the thread pointer of the calling thread
+ * @returns: the thread pointer of the calling thread, the base of its thread specific data on macOS
  * */
 uint64_t _yrt_i_nh_thread_pointer (void);
 
 /**
- * Write in 'ranges' the bounds of the TLS blocks of shared objects the thread of thread pointer
- * 'tp' has allocated, read from its dynamic thread vector, without taking any lock
- * @returns: the number of (lo, hi) pairs written, at most 'cap', 0 off glibc on x86_64
+ * Write in 'ranges' the bounds of the TLS blocks of the modules _yrt_i_nh_data_segments listed that
+ * the thread of thread pointer 'tp' has allocated, read from its dynamic thread vector, or on macOS
+ * from the slots of their pthread keys, without taking any lock
+ * @returns: the number of (lo, hi) pairs written, at most 'cap', 0 off glibc on x86_64 and macOS
  * */
 uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap);
 

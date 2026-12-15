@@ -8,8 +8,6 @@ extern int __YRT_DEBUG__;
 extern int __YRT_FORCE_DEBUG__;
 extern int __YRT_TEST_CODE__;
 
-#ifdef __linux__
-
 /**
  * Find a filename in the PATH env
  * @params:
@@ -19,8 +17,6 @@ extern int __YRT_TEST_CODE__;
  *    - resolved: the path to the file resolved
  */
 char* _yrt_i_resolve_path (const char* filename, char* resolved, int size);
-
-#endif
 
 /**
  * Retreive the current stack trace

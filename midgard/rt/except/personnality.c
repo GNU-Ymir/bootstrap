@@ -64,10 +64,12 @@ _Unwind_Ptr _yrt_i_exc_base_of_encoded_value (uint8_t encoding, struct _Unwind_C
     case DW_EH_PE_pcrel:
     case DW_EH_PE_aligned:
         return 0;
+#if !defined (__APPLE__) // the libunwind of macOS has neither base, no Mach-O encoding needs one
     case DW_EH_PE_textrel:
         return _Unwind_GetTextRelBase (context);
     case DW_EH_PE_datarel:
         return _Unwind_GetDataRelBase (context);
+#endif
     case DW_EH_PE_funcrel:
         return _Unwind_GetRegionStart (context);
     default :
@@ -218,7 +220,7 @@ int32_t _yrt_i_exc_action_table_lookup (_Unwind_Action actions,
 
             const char* tp = TType - ARFilter * encodedSize;
 
-            _Unwind_Ptr entry = _yrt_i_exc_read_encoded_value_with_base (TTypeEncoding, TTypeBase, &tp);
+            (void) _yrt_i_exc_read_encoded_value_with_base (TTypeEncoding, TTypeBase, &tp);
             *saw_handler = 1;
 
             return ARFilter;
@@ -253,7 +255,7 @@ _Unwind_Reason_Code _yrt_i_exc_scan_lsda (const char* lsda,
     } else LPStart = start;
 
     uint8_t TTypeEncoding = *p++;
-    const uint8_t* TType = NULL;
+    const char* TType = NULL;
 
     if (TTypeEncoding != DW_EH_PE_omit) {
         _Unwind_Internal_Ptr TTBase = _yrt_i_exc_read_uleb128 (&p);
@@ -272,7 +274,7 @@ _Unwind_Reason_Code _yrt_i_exc_scan_lsda (const char* lsda,
 
     uint8_t saw_cleanup = 0;
     uint8_t saw_handler = 0;
-    const uint8_t * actionRecord = NULL;
+    const char * actionRecord = NULL;
 
     while (p < actionTable) {
         _Unwind_Internal_Ptr CSStart = _yrt_i_exc_read_encoded_value (NULL, CSEncoding, &p);

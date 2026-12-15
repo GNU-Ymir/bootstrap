@@ -1,9 +1,8 @@
 #include "future.h"
 #include <rt/utils/gc.h>
-#include <threads.h>
 #include <rt/except/panic.h>
 
-thread_local _yrt_thread_t _yrt_i_self_id;
+__thread _yrt_thread_t _yrt_i_self_id;
 
 _yrt_future_t _yrt_spawn_future (_yrt_lazy_closure_t closure, uint32_t valueSize) {
     _yrt_future_t result;

@@ -33,6 +33,14 @@ does not write. A thread parking out of the handler (`_yrt_i_nh_park`) has pushe
 address it parked at. An object is *reachable*
 when a chain of pointers leads to it from a root.
 
+**On macOS.** The handshake signal is `SIGURG`, macOS having no `SIGPWR`, and the futexes are the
+words `__ulock_wait` and `__ulock_wake` compare and wake: the wait sleeps only while the word holds
+the value it was given and the wake wakes every sleeper, which is all §2 asks of a futex. dyld
+allocates the TLS block of every image on demand, the executable's included: the static block is
+empty, and `copyThread` copies the block of each image the thread allocated, found in the slot of
+the image's pthread key in the thread specific data (`_yrt_i_nh_dynamic_tls`). The writable
+segments are those of every image dyld loaded.
+
 **Colors during the marking of cycle *N*.** An object is *white* while unmarked, *grey* while marked
 and in a set of objects to scan (the mark stack of the collector, a grey buffer of a thread, a
 buffer handed over in `work`, a record of the copies), *black* while marked and not grey. An object

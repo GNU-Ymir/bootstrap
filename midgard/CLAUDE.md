@@ -325,16 +325,18 @@ release note, and anything gymir calls has to be changed there in the same breat
 
 Níðhöggr replaced Boehm: a concurrent, non-moving tri-color mark and sweep collector, close to
 Go's, that never stops all the threads at once. It marks while the program runs, interrupts a few
-threads at a time through a handshake (`SIGPWR`: the thread does the task of the round itself in
+threads at a time through a handshake (`SIGPWR`, `SIGURG` on macOS: the thread does the task of the round itself in
 the handler, `doTask`, copying its stack, registers, TLS blocks and grey objects into a record of the
 copies the collector scans once the round let the threads go, or handing the spans of its cache back,
 and goes on; the stack from the interrupted stack pointer less the red zone, the registers from the
 context of the signal (`_yrt_i_nh_save_regs`), never the frame of the signal itself, whose parts the
-kernel does not write hold stale words of older frames (MID-192); it parks on a futex for the collector to do it only when the copies, 64MiB reserved, have no
+kernel does not write hold stale words of older frames (MID-192); it parks on a futex (the `__ulock` calls on macOS) for the collector to do it only when the copies, 64MiB reserved, have no
 room for it; a thread local stores no barrier, so its TLS blocks go with its stack: the static one of
 the executable, and those of the shared objects, read from glibc's dynamic thread vector through
 the thread pointer (`_yrt_i_nh_dynamic_tls`, x86_64 only) for the modules `_yrt_i_nh_data_segments`
-lists at every cycle; a thread caught in a barrier or an assist does it once it is done, from `leaveBusy`; a
+lists at every cycle (on macOS, where dyld allocates the block of every image on demand, the static
+one included, from the slot of the pthread key of each image in the thread specific data, whose base
+is the thread pointer `TPIDRRO_EL0`); a thread caught in a barrier or an assist does it once it is done, from `leaveBusy`; a
 round signals `WINDOW` threads ahead and serves them in the order they park, since a thread in a
 barrier can wait for a lock a parked one holds). A pause is therefore the time a thread takes to
 copy its own stack, microseconds, not the time the collector takes to get a processor. It relies
@@ -357,7 +359,7 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
 - It is written in Ymir, every function `@nogc` (no barrier, no coverage hook, no GC allocation,
   no call to a non-`@nogc` function — the frontend checks it), its memory coming from `calloc` and
   `mmap`; `rt/nidhogg/shim.c` holds only what Ymir cannot express (atomics, locks, the signal
-  handler, threads, `dl_iterate_phdr`, and the stores through the barrier, built on its thread
+  handler, threads, `dl_iterate_phdr` or the images of dyld on macOS, and the stores through the barrier, built on its thread
   locals and inlined there, since a call per store of a pointer is what they cost). Building midgard therefore needs a `gyc` that knows
   `@nogc` and emits the barriers (YMI-269).
 - C code storing a pointer into collected memory goes through the barrier too: the helpers of
@@ -386,6 +388,9 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
   fail. At the end of a cycle, a chunk left entirely free by two cycles in a row is unmapped while
   the chunks left hold the goal, and any entirely free one while the heap maps more than the limit
   (`releaseChunks`, after the sweep, under the heap lock: Lemma 7 of `doc/nidhogg.md`).
+  A freed run of 8 pages or more is zeroed by giving the system pages it covers back
+  (`releaseZeroed`: `MADV_DONTNEED` on Linux, a new `MAP_FIXED` mapping on macOS, whose
+  `MADV_DONTNEED` keeps the content, and whose pages are 16KiB, twice the ones of the heap).
 - The segfault handler leaves the faulty thread out of the collector (`_yrt_nh_crash`: it
   allocates from `calloc` and never parks, the fault may have left a lock of the collector held)
   and aborts anyway after 5 seconds (`alarm`), if the trace cannot be resolved.

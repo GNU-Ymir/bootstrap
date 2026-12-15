@@ -12,7 +12,6 @@
 #endif
 
 #ifdef __linux__
-#include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #endif
 #include <rt/utils/gc.h>
@@ -58,7 +57,7 @@ typedef struct {
     void * (*call) (void*);
     void * data;
     void * capture;
-    sem_t copied;
+    _yrt_sem_t copied;
 } _yrt_thread_start_t;
 
 static void _thread_cleanup (void * unused) {
@@ -79,7 +78,7 @@ static void * _thread_main (void * raw) {
     _yrt_nh_register_thread ();
 
     // 'start' belongs to the spawning thread's frame and must not be touched from here on
-    sem_post (&start-> copied);
+    _yrt_thread_sem_post (&start-> copied);
 
     void * result = NULL;
 
@@ -97,15 +96,15 @@ void _yrt_i_thread_create (_yrt_thread_t * id, _yrt_attr_t* attr, void*(*call)(v
     start.call = call;
     start.data = data;
     start.capture = _yrt_i_capture_retain ();
-    sem_init (&start.copied, 0, 0);
+    _yrt_thread_sem_init (&start.copied, 0, 0);
 
     if (pthread_create (id, attr, &_thread_main, &start) == 0) {
-        sem_wait (&start.copied);
+        _yrt_thread_sem_wait (&start.copied);
     } else {
         _yrt_i_capture_release (start.capture);
     }
 
-    sem_destroy (&start.copied);
+    _yrt_thread_sem_destroy (&start.copied);
 }
 
 void _yrt_i_thread_join (_yrt_thread_t p, void** retval) {
@@ -116,8 +115,6 @@ void _yrt_i_thread_detach (_yrt_thread_t p) {
     pthread_detach (p);
 }
 
-#ifdef __linux__
-
 void _yrt_i_thread_cancel (_yrt_thread_t p) {
     pthread_cancel (p);
 }
@@ -125,7 +122,6 @@ void _yrt_i_thread_cancel (_yrt_thread_t p) {
 void _yrt_i_thread_exit (_yrt_thread_t p) {
     pthread_exit ((void*) p);
 }
-#endif
 
 void _yrt_thread_mutex_init (_yrt_mutex_t* lock, _yrt_mutexattr_t * data) {
     pthread_mutexattr_t attr, *ptr;
@@ -152,6 +148,40 @@ void _yrt_thread_mutex_unlock (_yrt_mutex_t* lock) {
     pthread_mutex_unlock (lock);
 }
 
+#if defined (__APPLE__)
+
+void _yrt_thread_barrier_init (_yrt_barrier_t * lock, uint32_t nb) {
+    pthread_mutex_init (&lock-> mutex, NULL);
+    pthread_cond_init (&lock-> cond, NULL);
+    lock-> count = nb;
+    lock-> waiting = 0;
+    lock-> generation = 0;
+}
+
+void _yrt_thread_barrier_wait (_yrt_barrier_t * lock) {
+    pthread_mutex_lock (&lock-> mutex);
+    uint32_t generation = lock-> generation;
+    lock-> waiting += 1;
+    if (lock-> waiting >= lock-> count) {
+        lock-> waiting = 0;
+        lock-> generation += 1;
+        pthread_cond_broadcast (&lock-> cond);
+    } else {
+        while (generation == lock-> generation) {
+            pthread_cond_wait (&lock-> cond, &lock-> mutex);
+        }
+    }
+
+    pthread_mutex_unlock (&lock-> mutex);
+}
+
+void _yrt_thread_barrier_destroy (_yrt_barrier_t * lock) {
+    pthread_cond_destroy (&lock-> cond);
+    pthread_mutex_destroy (&lock-> mutex);
+}
+
+#else
+
 void _yrt_thread_barrier_init (_yrt_barrier_t * lock, uint32_t nb) {
     pthread_barrier_init (lock, NULL, nb);
 }
@@ -163,6 +193,8 @@ void _yrt_thread_barrier_wait (_yrt_barrier_t * lock) {
 void _yrt_thread_barrier_destroy (_yrt_barrier_t * lock) {
     pthread_barrier_destroy (lock);
 }
+
+#endif
 
 void _yrt_thread_cond_init (_yrt_cond_t * cond, _yrt_condattr_t* data) {
     pthread_cond_init (cond, data);
@@ -180,19 +212,103 @@ void _yrt_thread_cond_broadcast (_yrt_cond_t* cond) {
     pthread_cond_broadcast (cond);
 }
 
-void _yrt_thread_sem_init (sem_t * sem, int pshared, int value) {
+#if defined (__APPLE__)
+
+void _yrt_thread_sem_init (_yrt_sem_t * sem, int pshared, int value) {
+    (void) pshared;
+    pthread_mutex_init (&sem-> mutex, NULL);
+    pthread_cond_init (&sem-> cond, NULL);
+    sem-> value = value;
+}
+
+void _yrt_thread_sem_destroy (_yrt_sem_t * sem) {
+    pthread_cond_destroy (&sem-> cond);
+    pthread_mutex_destroy (&sem-> mutex);
+}
+
+void _yrt_thread_sem_wait (_yrt_sem_t * sem) {
+    pthread_mutex_lock (&sem-> mutex);
+    while (sem-> value <= 0) {
+        pthread_cond_wait (&sem-> cond, &sem-> mutex);
+    }
+
+    sem-> value -= 1;
+    pthread_mutex_unlock (&sem-> mutex);
+}
+
+/**
+ * Wait for the semaphore until the time 'at' of the realtime clock
+ * @returns: 0 iif it timed out
+ * */
+static uint8_t _yrt_i_sem_wait_until (_yrt_sem_t * sem, const struct timespec * at) {
+    uint8_t res = 1;
+    pthread_mutex_lock (&sem-> mutex);
+    while (sem-> value <= 0) {
+        if (pthread_cond_timedwait (&sem-> cond, &sem-> mutex, at) == ETIMEDOUT && sem-> value <= 0) {
+            res = 0;
+            break;
+        }
+    }
+
+    if (res) sem-> value -= 1;
+    pthread_mutex_unlock (&sem-> mutex);
+    return res;
+}
+
+void _yrt_thread_sem_post (_yrt_sem_t * sem) {
+    pthread_mutex_lock (&sem-> mutex);
+    sem-> value += 1;
+    pthread_cond_signal (&sem-> cond);
+    pthread_mutex_unlock (&sem-> mutex);
+}
+
+int32_t _yrt_thread_sem_get (_yrt_sem_t * sem) {
+    pthread_mutex_lock (&sem-> mutex);
+    int32_t i = sem-> value;
+    pthread_mutex_unlock (&sem-> mutex);
+    return i;
+}
+
+#else
+
+void _yrt_thread_sem_init (_yrt_sem_t * sem, int pshared, int value) {
     sem_init (sem, pshared, value);
 }
 
-void _yrt_thread_sem_destroy (sem_t * sem) {
+void _yrt_thread_sem_destroy (_yrt_sem_t * sem) {
     sem_destroy (sem);
 }
 
-void _yrt_thread_sem_wait (sem_t * sem) {
+void _yrt_thread_sem_wait (_yrt_sem_t * sem) {
     sem_wait (sem);
 }
 
-uint8_t _yrt_thread_sem_wait_timeout (sem_t * sem, uint64_t sec, uint64_t nsec) {
+/**
+ * Wait for the semaphore until the time 'at' of the realtime clock
+ * @returns: 0 iif it timed out
+ * */
+static uint8_t _yrt_i_sem_wait_until (_yrt_sem_t * sem, const struct timespec * at) {
+    while (sem_timedwait (sem, at) != 0) {
+        if (errno != EINTR) return 0; // GC might trigger interruption signal
+    }
+
+    return 1;
+}
+
+void _yrt_thread_sem_post (_yrt_sem_t * sem) {
+    sem_post (sem);
+}
+
+int32_t _yrt_thread_sem_get (_yrt_sem_t * sem) {
+    int32_t i;
+    sem_getvalue (sem, &i);
+
+    return i;
+}
+
+#endif
+
+uint8_t _yrt_thread_sem_wait_timeout (_yrt_sem_t * sem, uint64_t sec, uint64_t nsec) {
     struct timespec ts;
     if (clock_gettime (CLOCK_REALTIME, &ts) == -1) {
         return 0;
@@ -206,41 +322,15 @@ uint8_t _yrt_thread_sem_wait_timeout (sem_t * sem, uint64_t sec, uint64_t nsec) 
         ts.tv_sec += 1;
     }
 
-    do {
-        int ret = sem_timedwait (sem, &ts);
-        if (ret != 0) {
-            if (errno != EINTR) { return 0; } // GC might trigger interruption signal
-        } else {
-            return 1;
-        }
-    } while (1);
+    return _yrt_i_sem_wait_until (sem, &ts);
 }
 
-
-uint8_t _yrt_thread_sem_wait_instant (sem_t * sem, uint64_t sec, uint64_t nsec) {
+uint8_t _yrt_thread_sem_wait_instant (_yrt_sem_t * sem, uint64_t sec, uint64_t nsec) {
     struct timespec ts;
     ts.tv_sec = sec;
     ts.tv_nsec = nsec;
 
-    do {
-        int ret = sem_timedwait (sem, &ts);
-        if (ret != 0) {
-            if (errno != EINTR) { return 0; } // GC might trigger interruption signal
-        } else {
-            return 1;
-        }
-    } while (1);
-}
-
-void _yrt_thread_sem_post (sem_t * sem) {
-    sem_post (sem);
-}
-
-int32_t _yrt_thread_sem_get (sem_t * sem) {
-    int32_t i;
-    sem_getvalue (sem, &i);
-
-    return i;
+    return _yrt_i_sem_wait_until (sem, &ts);
 }
 
 // the size a monitor is allocated with: a size class of the collector whose objects are aligned on cache lines,
@@ -288,18 +378,18 @@ void _yrt_atomic_monitor_exit (void* object) {
 }
 
 uint32_t _yrt_get_nprocs () {
-#ifdef __linux__
-    return get_nprocs ();
-#endif
 #ifdef _WIN32
     SYSTEM_INFO sysinfo;
     GetSystemInfo(&sysinfo);
     return sysinfo.dwNumberOfProcessors;
+#else
+    long n = sysconf (_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint32_t) n : 1;
 #endif
 }
 
 uint64_t _yrt_thread_self_id () {
-    return pthread_self ();
+    return (uint64_t) (uintptr_t) pthread_self ();
 }
 
 // The global locks and the ones of the collector are taken before the fork, so that the child,

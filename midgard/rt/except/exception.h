@@ -5,6 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unwind.h>
+#include <stdint.h>
+
+#if defined (__APPLE__)
+// the unwind.h of the libunwind of macOS, unlike GCC's, has no integer of the size of a pointer
+typedef uintptr_t _Unwind_Internal_Ptr;
+#endif
 #include <stddef.h>
 #include <string.h>
 
