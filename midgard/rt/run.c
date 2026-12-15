@@ -10,7 +10,8 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <sys/syscall.h>
+#include <pthread.h>
+#include <stdint.h>
 
 
 int __YRT_DEBUG__ = 0;
@@ -47,9 +48,9 @@ void _yrt_i_bt_sighandler(int sig
 #endif
                    )
 {
-    static pid_t owner = 0;
-    pid_t self = (pid_t) syscall (SYS_gettid);
-    pid_t expected = 0;
+    static uintptr_t owner = 0;
+    uintptr_t self = (uintptr_t) pthread_self ();
+    uintptr_t expected = 0;
     if (__atomic_compare_exchange_n (&owner, &expected, self, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         signal (SIGALRM, &_yrt_i_crash_timeout);
         alarm (_YRT_CRASH_TIMEOUT);
@@ -63,7 +64,9 @@ void _yrt_i_bt_sighandler(int sig
 }
 
 void _yrt_i_install_handler () {
-#ifdef __linux__
+#ifdef _WIN32
+    signal (SIGSEGV, &_yrt_i_bt_sighandler);
+#else
     struct sigaction sa;
 
     sa.sa_handler = (void (*)(int))_yrt_i_bt_sighandler;
@@ -71,8 +74,9 @@ void _yrt_i_install_handler () {
     sa.sa_flags = SA_RESTART;
 
     sigaction(SIGSEGV, &sa, NULL); // On seg fault we throw an exception
-#elif _WIN32
-    signal (SIGSEGV, &_yrt_i_bt_sighandler);
+#ifdef __APPLE__
+    sigaction(SIGBUS, &sa, NULL); // macOS raises it on a write to a protected page
+#endif
 #endif
 
     // Writing on a pipe/socket whose reading end is closed must not kill the
