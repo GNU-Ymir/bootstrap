@@ -22,7 +22,9 @@ PR titles must read `[YMI-XXX][kind] Log` — `YMI-XXX` is the Linear issue, and
 optional and defaults to a feature. Known kinds: `feat`/`feature`, `fix`, `perf`, `refactor`,
 `doc(s)`, `test(s)`, `chore`/`ci`/`build`/`style`, `breaking`. This is not cosmetic: the release
 notes are generated from these titles by `.github/scripts/changelog.sh`, one entry per merged PR
-(the commits inside a PR are never listed), grouped by kind. **A PR whose title does not follow
+(the commits inside a PR are never listed), grouped by kind. The PRs are asked to GitHub, since
+merging a stack leaves a single commit titled after its top PR; a commit of `master` no PR names,
+merged by hand, is listed by its own subject. **A PR whose title does not follow
 the format — no issue key, or a kind outside that list — is left out of the release notes
 entirely**; the skip is logged on stderr by the release job, but the change goes unannounced.
 
