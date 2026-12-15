@@ -297,6 +297,11 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   `.init_array` (tag registrations) runs at open, the collector re-reads the writable segments and
   the TLS modules of every loaded object each cycle, and `close` collects before `dlclose` so the finalizers of its
   unreachable objects run while its code is mapped. Its objects still alive at close are not.
+  `etc::c` and `etc::runtime::errno` bind glibc on x86_64, and under `#if OSX` (set by brokkr for an
+  Apple triple) the layouts and values of macOS: a record or a constant that differs is declared once
+  per system (`sockaddr` leads with `sin_len`, `addrinfo` swaps `ai_addr` and `ai_canonname`, the errno,
+  signal, socket and EAI values), and a function libSystem lacks is written in Ymir (`htons`,
+  `getrandom` over `getentropy`). `brokkr --target aarch64-apple-darwin --fsyntax-only` checks that side.
 
 ### `rt/` — the C runtime
 
