@@ -80,8 +80,11 @@ Each package exports through its root module only what the others use, one class
 
 The generator lowers the YIL types (ints, floats, pointers, arrays, tuples and unions), and the body
 of every frame: variables, affectations, operators, casts, calls, labels and jumps, fields, array
-accesses and literals, and the constants and global variables (weak, thread local, aligned as their type is). Tuples and arrays cross calls as the x86-64 System V ABI passes them
-(`brokkr::codegen::abi`), so the code of brokkr and the one of gyc call each other.
+accesses and literals, and the constants and global variables (weak, thread local, aligned as their type is). Tuples and arrays cross calls as the calling convention
+of the target passes them (`brokkr::codegen::abi`): the x86-64 System V ABI (`sysv`), so the code of brokkr and the one of gyc
+call each other, and on aarch64 the AAPCS64 as clang follows it (`aapcs64`), up to four floats of one size in the
+floating point registers, any other tuple of at most 16 bytes in general registers, a larger one by a pointer to a copy
+of the caller, and on Darwin the ints of less than 4 bytes extended by the caller.
 
 `try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
 the exceptions cross the frames of brokkr and of gyc alike.
@@ -99,5 +102,6 @@ their frames, and the `clz` / `ctz` builtins (and their `l`, `ll` and `__builtin
 code generation level of the target machine) before it is emitted, `--emit-llvm` included.
 
 What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
-what it lowered first. Only the x86 back end of LLVM is initialized. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
+what it lowered first. The x86 and aarch64 back ends of LLVM are initialized, `--target aarch64-apple-darwin -c` writing a
+Mach-O object. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
