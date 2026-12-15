@@ -28,8 +28,13 @@ char _yrt_file_date (char * path, int64_t * sec, uint64_t * nsec) {
     struct stat st;
     if (lstat (path, &st) != 0) return 0;
 
+#if defined (__APPLE__)
+    sec [0] = st.st_mtimespec.tv_sec;
+    nsec [0] = st.st_mtimespec.tv_nsec;
+#else
     sec [0] = st.st_mtim.tv_sec;
     nsec [0] = st.st_mtim.tv_nsec;
+#endif
     return 1;
 }
 
