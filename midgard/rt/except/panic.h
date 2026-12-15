@@ -4,7 +4,7 @@
 /**
  * Terminate the program due to a irrecoverable error with an error message
  */
-void _yrt_i_exc_terminate (const char * msg, const char * file, const char * func, unsigned int line);
+__attribute__ ((noreturn)) void _yrt_i_exc_terminate (const char * msg, const char * file, const char * func, unsigned int line);
 
 /**
  * Terminate the program with a panic signal

@@ -20,15 +20,20 @@
 #include <sys/stat.h>  /* For open() */
 #include <fcntl.h>     /* For open() */
 #include <unistd.h>     /* For close() */
+#include <dlfcn.h>
 
 int __YRT_MAXIMUM_TRACE_LEN__ = 128;
 
+#if defined (__APPLE__)
+static pthread_mutex_t __YRT_STACK_TRACE_MUTEX__ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+#else
 static pthread_mutex_t __YRT_STACK_TRACE_MUTEX__ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+#endif
 
 #include <execinfo.h>
 #include <unistd.h>
 
-#define PATH_MAX 255
+#define _YRT_PATH_MAX 255
 
 char* _yrt_i_resolve_path (const char * filename, char * resolved, int size) {
     int len_f = strlen (filename);
@@ -48,8 +53,8 @@ char* _yrt_i_resolve_path (const char * filename, char * resolved, int size) {
     while (strToken != NULL) {
         if (found == 0) {
             int len = strlen (strToken);
-            if (len + len_f + 2 < PATH_MAX) {
-                int n = snprintf (resolved, PATH_MAX, "%s/%s", strToken, filename);
+            if (len + len_f + 2 < _YRT_PATH_MAX) {
+                int n = snprintf (resolved, _YRT_PATH_MAX, "%s/%s", strToken, filename);
                 resolved [n] = '\0';
 
                 if (access (resolved, F_OK) == 0) {
@@ -73,24 +78,34 @@ _yrt_slice_t _yrt_exc_resolve_stack_trace (_yrt_slice_t syms) {
 
     pthread_mutex_lock (&__YRT_STACK_TRACE_MUTEX__);
     char** messages = NULL;
+#if !defined (__APPLE__)
     messages = backtrace_symbols (syms.data, (uint32_t) syms.len);
+#endif
     result = _yrt_i_str_create ("╭  Stack trace :");
 
     for (uint32_t i = 2 ; i < syms.len - 5 ; i++) {
-        size_t p = 0;
+        void * sym = ((void**) syms.data)[i];
         char filename [245];
+#if defined (__APPLE__)
+        // backtrace_symbols of macOS names the object without its path, dyld knows it
+        Dl_info info;
+        int found = dladdr (sym, &info) != 0;
+        snprintf (filename, sizeof (filename), "%s", found && info.dli_fname != NULL ? info.dli_fname : "");
+#else
+        size_t p = 0;
         while(messages[i][p] != '(' && messages[i][p] != 0) {
             filename [p] = messages [i][p];
             p += 1;
         }
         filename [p] = '\0';
+#endif
 
-        char resolved [PATH_MAX];
-        char* succ = _yrt_i_resolve_path (filename, resolved, PATH_MAX);
+        char resolved [_YRT_PATH_MAX];
+        char* succ = _yrt_i_resolve_path (filename, resolved, _YRT_PATH_MAX);
 
-        void * sym = ((void**) syms.data)[i];
         struct _yrt_reflect_symbol_t ref_sym;
         struct _yrt_reflect_debug_symbol_info_t debugInfo;
+        memset (&ref_sym, 0, sizeof (ref_sym));
         memset (&debugInfo.file, 0, sizeof (debugInfo.file));
 
         if (succ != NULL) {
@@ -98,6 +113,15 @@ _yrt_slice_t _yrt_exc_resolve_stack_trace (_yrt_slice_t syms) {
             ref_sym = _yrt_reflect_find_function_from_addr_with_elf_name (sym, resolvedC8);
             debugInfo = _yrt_reflect_get_debug_info (resolvedC8, sym, ref_sym);
         }
+
+#if defined (__APPLE__)
+        // a Mach-O image has no ELF symbol table, its exported symbols name the function
+        if (ref_sym.type != FUNCTION && found && info.dli_sname != NULL) {
+            ref_sym.type = FUNCTION;
+            ref_sym.name.data = (void*) info.dli_sname;
+            ref_sym.name.len = strlen (info.dli_sname);
+        }
+#endif
 
         if (ref_sym.type == FUNCTION) {
             _yrt_slice_t tmp;
