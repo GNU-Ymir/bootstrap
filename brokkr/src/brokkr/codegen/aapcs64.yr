@@ -1,0 +1,135 @@
+in aapcs64;
+
+use brokkr::llvm;
+use brokkr::codegen::arg_info;
+
+use ymirc::lint::node::type;
+use ymirc::lint::node::type::_;
+
+/**
+ * Passes the values the way the AAPCS64 does, as clang does for C: a tuple or an array of at most four floats of
+ * one size goes in the floating point registers, any other of at most 16 bytes in general registers, and a larger
+ * one by a pointer to a copy of the caller. On Darwin, the caller extends the ints of less than 4 bytes.
+ */
+pub class Aapcs64Abi over Abi {
+
+    prv {
+        let _darwin: bool;
+
+        // The size of the floats of the homogeneous aggregate being classified, and their number
+        let mut _base: u64 = 0u64;
+
+        let mut _members: u64 = 0u64;
+    }
+
+    /**
+     * @params:
+     *    - darwin: true to follow the variant of Apple
+     */
+    pub self (dmut gen: &Generator, tgt: &Target, darwin: bool)
+        with super (alias gen, tgt)
+        , _darwin = darwin
+    {}
+
+    prot over classifyResult(mut self, t: &YILType)-> &ArgInfo {
+        self:.classify(t, false)
+    }
+
+    prot over classifyArgument(mut self, t: &YILType)-> &ArgInfo {
+        self:.classify(t, true)
+    }
+
+    fn classify(mut self, t: &YILType, argument: bool)-> &ArgInfo {
+        match t {
+            YILVoid() => { copy ArgInfo(ArgKind::IGNORE, self._gen:.lowerType(t)) }
+            YILTuple() => { self:.classifyAggregate(t, argument) }
+            YILArray() => { self:.classifyAggregate(t, argument) }
+            _ => {
+                let extend = if self._darwin { self.extension(t) } else { 0u32 };
+                copy ArgInfo(ArgKind::DIRECT, self._gen:.lowerType(t), extend-> extend)
+            }
+        }
+    }
+
+    fn classifyAggregate(mut self, t: &YILType, argument: bool)-> &ArgInfo {
+        let llvmType = self._gen:.lowerType(t);
+        let size = self._target.sizeOf(llvmType);
+        if size == 0u64 {
+            return copy ArgInfo(ArgKind::IGNORE, llvmType);
+        }
+
+        self._base = 0u64;
+        self._members = 0u64;
+        if self:.homogeneous(t) && self._members >= 1u64 && self._members <= 4u64 && self._base * self._members == size {
+            let ctx = self._gen.llvmContext;
+            let float = if self._base == 4u64 { LLVMFloatTypeInContext(ctx) } else { LLVMDoubleTypeInContext(ctx) };
+            return copy ArgInfo(ArgKind::COERCE, llvmType, pieces-> copy [LLVMArrayType2(float, self._members)]);
+        }
+
+        if size > 16u64 {
+            return copy ArgInfo(ArgKind::MEMORY, llvmType);
+        }
+
+        let registers = if argument { self.argumentRegisters(llvmType, size) } else { self.resultRegisters(llvmType, size) };
+        copy ArgInfo(ArgKind::COERCE, llvmType, pieces-> copy [registers])
+    }
+
+    /**
+     * @returns: the general registers of an aggregate parameter of at most 16 bytes, as one LLVM value so that it is
+     * never split between the registers and the stack, an i128 when the aggregate is aligned on 16 bytes
+     */
+    fn argumentRegisters(self, t: LLVMTypeRef, size: u64)-> LLVMTypeRef {
+        let bits = if self._target.alignOf(t) >= 16u32 { 128u64 } else { 64u64 };
+        let reg = LLVMIntTypeInContext(self._gen.llvmContext, cast!u32(bits));
+        let count = (size * 8u64 + bits - 1u64) / bits;
+        if count == 1u64 { reg } else { LLVMArrayType2(reg, count) }
+    }
+
+    /**
+     * @returns: the general registers of an aggregate result of at most 16 bytes, the low bits of x0 when it fits in it
+     */
+    fn resultRegisters(self, t: LLVMTypeRef, size: u64)-> LLVMTypeRef {
+        let ctx = self._gen.llvmContext;
+        if size <= 8u64 {
+            return LLVMIntTypeInContext(ctx, cast!u32(size * 8u64));
+        }
+
+        if self._target.alignOf(t) >= 16u32 {
+            return LLVMIntTypeInContext(ctx, 128u32);
+        }
+
+        let i64t = LLVMIntTypeInContext(ctx, 64u32);
+        let fields = copy [i64t, i64t];
+        LLVMStructTypeInContext(ctx, fields.ptr, 2u32, 0i32)
+    }
+
+    /**
+     * Count the floats of `t` into the members of the homogeneous aggregate being classified
+     * @returns: false if `t` holds anything but floats of one size
+     */
+    fn homogeneous(mut self, t: &YILType)-> bool {
+        match t {
+            f: &YILFloat => {
+                let size = cast!u64(f.size);
+                if size != 4u64 && size != 8u64 { return false; }
+                if self._base != 0u64 && self._base != size { return false; }
+                self._base = size;
+                self._members += 1u64;
+            }
+            a: &YILArray => {
+                let before = self._members;
+                if !self:.homogeneous(a.inner) { return false; }
+                self._members = before + (self._members - before) * cast!u64(a.len);
+            }
+            tuple: &YILTuple => {
+                if tuple.isUnion { return false; }
+                for f in tuple.inners {
+                    if !self:.homogeneous(f) { return false; }
+                }
+            }
+            _ => { return false; }
+        }
+
+        true
+    }
+}
