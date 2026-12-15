@@ -7,7 +7,7 @@
 
 typedef struct _yrt_future_content_t {
     struct _yrt_lazy_closure_t closure;
-    sem_t wait;
+    _yrt_sem_t wait;
     _yrt_mutex_t mutex;
     uint8_t finished;
     uint32_t valueSize;

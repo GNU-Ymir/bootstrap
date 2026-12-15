@@ -1,7 +1,6 @@
 #ifndef _THREAD_H_
 #define _THREAD_H_
 
-//#ifdef __linux__
 #include <pthread.h>
 #include <stdint.h>
 
@@ -11,11 +10,38 @@ typedef pthread_mutex_t _yrt_mutex_t;
 typedef pthread_cond_t _yrt_cond_t;
 typedef pthread_condattr_t _yrt_condattr_t;
 typedef pthread_mutexattr_t _yrt_mutexattr_t;
-typedef pthread_barrier_t _yrt_barrier_t;
 
-//#endif
+#if defined (__APPLE__)
+
+/**
+ * A barrier, which macOS does not have: the threads it waits for, the ones waiting, and the number
+ * of times it opened
+ * */
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    uint32_t count;
+    uint32_t waiting;
+    uint32_t generation;
+} _yrt_barrier_t;
+
+/**
+ * A semaphore, macOS having no unnamed one
+ * */
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int32_t value;
+} _yrt_sem_t;
+
+#else
 
 #include <semaphore.h>
+
+typedef pthread_barrier_t _yrt_barrier_t;
+typedef sem_t _yrt_sem_t;
+
+#endif
 
 
 /**
@@ -150,28 +176,28 @@ void _yrt_thread_cond_broadcast (_yrt_cond_t* cond);
  * @returns:
  *    - sem: the semaphore
  */
-void _yrt_thread_sem_init (sem_t * sem, int pshared, int value);
+void _yrt_thread_sem_init (_yrt_sem_t * sem, int pshared, int value);
 
 /**
  * Destroy a semaphore
  * @params:
  *    - sem: the semaphore to destroy
  */
-void _yrt_thread_sem_destroy (sem_t * sem);
+void _yrt_thread_sem_destroy (_yrt_sem_t * sem);
 
 /**
  * Wait for a semaphore to be triggered
  * @params:
  *    - sem: the semaphore
  */
-void _yrt_thread_sem_wait (sem_t * sem);
+void _yrt_thread_sem_wait (_yrt_sem_t * sem);
 
 /**
  * @returns: the current counter of the semaphore
  * @params:
  *    - sem: the semaphore
  */
-int32_t _yrt_thread_sem_get (sem_t * sem);
+int32_t _yrt_thread_sem_get (_yrt_sem_t * sem);
 
 /**
  * Wait for a semaphore to be triggered or timeout
@@ -180,7 +206,7 @@ int32_t _yrt_thread_sem_get (sem_t * sem);
  *    - sec: the timeout in second
  *    - nsec: the timeout in micro second
  */
-uint8_t _yrt_thread_sem_wait_timeout (sem_t * sem, uint64_t sec, uint64_t nsec);
+uint8_t _yrt_thread_sem_wait_timeout (_yrt_sem_t * sem, uint64_t sec, uint64_t nsec);
 
 /**
  * Wait for a semaphore to be triggered or timeout
@@ -189,7 +215,7 @@ uint8_t _yrt_thread_sem_wait_timeout (sem_t * sem, uint64_t sec, uint64_t nsec);
  *    - sec: the epoch instant timeout in second
  *    - nsec: the epoch instant timeout in micro second
  */
-uint8_t _yrt_thread_sem_wait_instant (sem_t * sem, uint64_t sec, uint64_t nsec);
+uint8_t _yrt_thread_sem_wait_instant (_yrt_sem_t * sem, uint64_t sec, uint64_t nsec);
 
 /**
  * Emit a new entry in the semaphore
@@ -197,7 +223,7 @@ uint8_t _yrt_thread_sem_wait_instant (sem_t * sem, uint64_t sec, uint64_t nsec);
  *    - sem: the semaphore to post
  * @info: if the number of post is equal to its value, the semaphore is triggered and wait-ers no longer wait
  */
-void _yrt_thread_sem_post (sem_t * sem);
+void _yrt_thread_sem_post (_yrt_sem_t * sem);
 
 
 /**
