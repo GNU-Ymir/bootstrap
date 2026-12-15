@@ -12,7 +12,6 @@
 #endif
 
 #ifdef __linux__
-#include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #endif
 #include <rt/utils/gc.h>
@@ -288,13 +287,13 @@ void _yrt_atomic_monitor_exit (void* object) {
 }
 
 uint32_t _yrt_get_nprocs () {
-#ifdef __linux__
-    return get_nprocs ();
-#endif
 #ifdef _WIN32
     SYSTEM_INFO sysinfo;
     GetSystemInfo(&sysinfo);
     return sysinfo.dwNumberOfProcessors;
+#else
+    long n = sysconf (_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint32_t) n : 1;
 #endif
 }
 
