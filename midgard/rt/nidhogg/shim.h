@@ -134,7 +134,8 @@ void     _yrt_i_nh_set_thread_key (void * state);
 void     _yrt_i_nh_spawn (uint8_t which);
 
 /**
- * Install the handler of the handshake signal, which calls _yrt_i_nh_handshake
+ * Install the handler of the handshake signal, SIGPWR or SIGURG on macOS, which calls
+ * _yrt_i_nh_handshake
  * */
 void     _yrt_i_nh_install_handshake (void);
 

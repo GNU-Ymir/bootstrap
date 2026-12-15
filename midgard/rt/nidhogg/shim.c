@@ -29,8 +29,14 @@
 #  include <cpuid.h>
 #endif
 
+#if defined (__APPLE__)
+// macOS has no SIGPWR: SIGURG, which Go preempts its threads with there, is ignored by default and
+// sent only to the owner of a socket receiving out-of-band data
+#  define _YRT_NH_SIGNAL SIGURG
+#else
 // SIGPWR is the one Boehm used, so nothing linked with the runtime expects to own it
-#define _YRT_NH_SIGNAL SIGPWR
+#  define _YRT_NH_SIGNAL SIGPWR
+#endif
 
 uint8_t _yrt_nh_marking = 0;
 uint64_t _yrt_i_nh_globals = 0;
@@ -168,7 +174,26 @@ void _yrt_i_nh_cond_broadcast (void * c) {
     pthread_cond_broadcast ((pthread_cond_t*) c);
 }
 
-#if !defined (__APPLE__)
+#if defined (__APPLE__)
+
+// the calls of libSystem waiting on an address, private but the ones libc++ waits with, which
+// sleep only while the word holds the value, as a futex does
+extern int __ulock_wait (uint32_t operation, void * addr, uint64_t value, uint32_t timeout);
+extern int __ulock_wake (uint32_t operation, void * addr, uint64_t wake_value);
+
+#define _YRT_NH_UL_COMPARE_AND_WAIT 1
+#define _YRT_NH_ULF_WAKE_ALL 0x00000100
+#define _YRT_NH_ULF_NO_ERRNO 0x01000000
+
+void _yrt_i_nh_futex_wait (uint32_t * p, uint32_t v) {
+    __ulock_wait (_YRT_NH_UL_COMPARE_AND_WAIT | _YRT_NH_ULF_NO_ERRNO, p, v, 0);
+}
+
+void _yrt_i_nh_futex_wake (uint32_t * p) {
+    __ulock_wake (_YRT_NH_UL_COMPARE_AND_WAIT | _YRT_NH_ULF_WAKE_ALL | _YRT_NH_ULF_NO_ERRNO, p, 0);
+}
+
+#else
 
 void _yrt_i_nh_futex_wait (uint32_t * p, uint32_t v) {
     syscall (SYS_futex, p, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
