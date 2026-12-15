@@ -5,7 +5,6 @@
 #include <rt/nidhogg/shim.h>
 
 #include <errno.h>
-#include <link.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -13,10 +12,18 @@
 #include <string.h>
 #include <time.h>
 #include <limits.h>
-#include <linux/futex.h>
-#include <sys/syscall.h>
 #include <unistd.h>
-#include <ucontext.h>
+
+#if defined (__APPLE__)
+#  include <mach-o/dyld.h>
+#  include <mach-o/loader.h>
+#  include <sys/ucontext.h>
+#else
+#  include <link.h>
+#  include <linux/futex.h>
+#  include <sys/syscall.h>
+#  include <ucontext.h>
+#endif
 
 #if defined (__x86_64__)
 #  include <cpuid.h>
@@ -36,8 +43,9 @@ static __thread uint64_t __NH_SELF__ = 0;
 static __thread uint8_t __NH_BUSY__ = 0;
 static __thread uint8_t __NH_DEFERRED__ = 0;
 
-// the TLS modules of the shared objects, (module id, size of its block) pairs, rebuilt with the
-// data segments at every cycle, before the stacks are scanned
+// the TLS modules of the shared objects, (module id, size of its block) pairs, or on macOS those of
+// every image, (pthread key, size), rebuilt with the data segments at every cycle, before the stacks
+// are scanned
 #define _YRT_NH_TLS_MODS 256
 static uint64_t __NH_TLS_MODS__ [2 * _YRT_NH_TLS_MODS];
 static uint64_t __NH_TLS_NMODS__ = 0;
@@ -126,7 +134,9 @@ void _yrt_i_nh_mutex_unlock (void * m) {
 void * _yrt_i_nh_cond_new (void) {
     pthread_condattr_t attr;
     pthread_condattr_init (&attr);
+#if !defined (__APPLE__)
     pthread_condattr_setclock (&attr, CLOCK_MONOTONIC);
+#endif
 
     pthread_cond_t * c = malloc (sizeof (pthread_cond_t));
     pthread_cond_init (c, &attr);
@@ -139,6 +149,11 @@ void _yrt_i_nh_cond_wait (void * c, void * m) {
 }
 
 void _yrt_i_nh_cond_timedwait (void * c, void * m, uint64_t ns) {
+#if defined (__APPLE__)
+    // macOS has no monotonic condition variables, but waits for a relative time
+    struct timespec rel = { .tv_sec = (time_t) (ns / 1000000000ULL), .tv_nsec = (long) (ns % 1000000000ULL) };
+    pthread_cond_timedwait_relative_np ((pthread_cond_t*) c, (pthread_mutex_t*) m, &rel);
+#else
     struct timespec ts;
     clock_gettime (CLOCK_MONOTONIC, &ts);
 
@@ -146,11 +161,14 @@ void _yrt_i_nh_cond_timedwait (void * c, void * m, uint64_t ns) {
     ts.tv_sec += (time_t) (at / 1000000000ULL);
     ts.tv_nsec = (long) (at % 1000000000ULL);
     pthread_cond_timedwait ((pthread_cond_t*) c, (pthread_mutex_t*) m, &ts);
+#endif
 }
 
 void _yrt_i_nh_cond_broadcast (void * c) {
     pthread_cond_broadcast ((pthread_cond_t*) c);
 }
+
+#if !defined (__APPLE__)
 
 void _yrt_i_nh_futex_wait (uint32_t * p, uint32_t v) {
     syscall (SYS_futex, p, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
@@ -159,6 +177,8 @@ void _yrt_i_nh_futex_wait (uint32_t * p, uint32_t v) {
 void _yrt_i_nh_futex_wake (uint32_t * p) {
     syscall (SYS_futex, p, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
+
+#endif
 
 void _yrt_i_nh_sleep_ns (uint64_t ns) {
     struct timespec ts = { .tv_sec = (time_t) (ns / 1000000000ULL), .tv_nsec = (long) (ns % 1000000000ULL) };
@@ -195,24 +215,44 @@ uint64_t _yrt_i_nh_thread_self (void) {
     return (uint64_t) pthread_self ();
 }
 
+#if defined (__APPLE__)
+
+static size_t _read_stack (void ** addr) {
+    // the highest address of the stack, the main thread's included
+    char * top = (char*) pthread_get_stackaddr_np (pthread_self ());
+    size_t size = pthread_get_stacksize_np (pthread_self ());
+    *addr = top - size;
+    return size;
+}
+
+#else
+
 // the highest address of the stack of the main thread, recorded by glibc at startup
 extern void * __libc_stack_end;
 
-void _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi) {
+static size_t _read_stack (void ** addr) {
     pthread_attr_t attr;
-    void * addr = NULL;
     size_t size = 0;
 
     if (pthread_getattr_np (pthread_self (), &attr) == 0) {
-        pthread_attr_getstack (&attr, &addr, &size);
+        pthread_attr_getstack (&attr, addr, &size);
         pthread_attr_destroy (&attr);
     }
 
     // the stack of the main thread is read from /proc/self/maps, which a sandbox may not mount
     if (size == 0 && getpid () == gettid ()) {
-        addr = __builtin_frame_address (0);
-        size = (char*) __libc_stack_end - (char*) addr;
+        *addr = __builtin_frame_address (0);
+        size = (char*) __libc_stack_end - (char*) *addr;
     }
+
+    return size;
+}
+
+#endif
+
+void _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi) {
+    void * addr = NULL;
+    size_t size = _read_stack (&addr);
 
     if (size == 0) {
         static const char msg [] = "nidhogg: the bounds of the stack of a thread are unknown\n";
@@ -222,6 +262,51 @@ void _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi) {
     *lo = (uint64_t) addr;
     *hi = (uint64_t) addr + (uint64_t) size;
 }
+
+#if defined (__APPLE__)
+
+// dyld allocates the block of the thread locals of each image in each thread on demand, the static
+// block included: _yrt_i_nh_dynamic_tls finds them all
+void _yrt_i_nh_tls_bounds (uint64_t * lo, uint64_t * hi) {
+    *lo = 0;
+    *hi = 0;
+}
+
+// the thread specific data of the thread, the array a pthread key indexes
+uint64_t _yrt_i_nh_thread_pointer (void) {
+#if defined (__aarch64__)
+    uint64_t tsd;
+    __asm__ ("mrs %0, TPIDRRO_EL0" : "=r" (tsd));
+    return tsd & ~(uint64_t) 7;
+#else
+    return 0;
+#endif
+}
+
+// the slots of the thread specific data of a thread, past which a key is not one
+#define _YRT_NH_TSD_SLOTS 768
+
+uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
+    if (tp == 0) return 0;
+
+    void * volatile * tsd = (void * volatile *) tp;
+    uint64_t n = __atomic_load_n (&__NH_TLS_NMODS__, __ATOMIC_ACQUIRE), res = 0;
+    for (uint64_t i = 0 ; i < n && res < cap ; i++) {
+        uint64_t key = __NH_TLS_MODS__ [2 * i];
+        if (key >= _YRT_NH_TSD_SLOTS) continue;
+
+        void * block = tsd [key];
+        if (block == NULL) continue; // not allocated in that thread yet
+
+        ranges [2 * res] = (uint64_t) block;
+        ranges [2 * res + 1] = (uint64_t) block + __NH_TLS_MODS__ [2 * i + 1];
+        res += 1;
+    }
+
+    return res;
+}
+
+#else
 
 // The block of the calling thread is the one the loader allocated for it, wherever the TLS variant
 // of the target puts it relative to the thread pointer
@@ -291,6 +376,8 @@ uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
 #endif
 }
 
+#endif
+
 static void _thread_key_dtor (void * state) {
     _yrt_i_nh_thread_exit (state);
 }
@@ -304,16 +391,24 @@ void _yrt_i_nh_set_thread_key (void * state) {
     pthread_setspecific (__NH_THREAD_KEY__, state);
 }
 
+static void _set_thread_name (const char * name) {
+#if defined (__APPLE__)
+    pthread_setname_np (name);
+#else
+    pthread_setname_np (pthread_self (), name);
+#endif
+}
+
 static void * _collector_main (void * data) {
     (void) data;
-    pthread_setname_np (pthread_self (), "nidhogg");
+    _set_thread_name ("nidhogg");
     _yrt_i_nh_collector_main ();
     return NULL;
 }
 
 static void * _finalizer_main (void * data) {
     (void) data;
-    pthread_setname_np (pthread_self (), "nidhogg-fin");
+    _set_thread_name ("nidhogg-fin");
     _yrt_i_nh_finalizer_main ();
     return NULL;
 }
@@ -345,6 +440,13 @@ void _yrt_i_nh_spawn (uint8_t which) {
  * ====================================================================================================
  */
 
+static inline uint64_t _append_words (uint64_t * regs, uint64_t n, uint64_t cap, const void * src, uint64_t size) {
+    uint64_t words = size / sizeof (uint64_t);
+    if (words > cap - n) words = cap - n;
+    memcpy (regs + n, src, words * sizeof (uint64_t));
+    return n + words;
+}
+
 #if defined (__x86_64__) && defined (__linux__)
 
 // the bytes of the red zone, below its stack pointer, that the interrupted code may use
@@ -371,16 +473,9 @@ static void _read_xsave_layout (void) {
     }
 }
 
-static uint64_t _append_words (uint64_t * regs, uint64_t n, uint64_t cap, const uint8_t * src, uint64_t size) {
-    uint64_t words = size / sizeof (uint64_t);
-    if (words > cap - n) words = cap - n;
-    memcpy (regs + n, src, words * sizeof (uint64_t));
-    return n + words;
-}
-
 uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
     const ucontext_t * uc = (const ucontext_t *) ctx;
-    uint64_t n = _append_words (regs, 0, cap, (const uint8_t *) uc-> uc_mcontext.gregs, sizeof (uc-> uc_mcontext.gregs));
+    uint64_t n = _append_words (regs, 0, cap, uc-> uc_mcontext.gregs, sizeof (uc-> uc_mcontext.gregs));
 
     const uint8_t * fp = (const uint8_t *) uc-> uc_mcontext.fpregs;
     if (fp == NULL) return n;
@@ -413,6 +508,35 @@ uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
     return n;
 }
 
+static uint64_t _context_sp (void * uctx) {
+    return (uint64_t) ((ucontext_t *) uctx)-> uc_mcontext.gregs [REG_RSP];
+}
+
+#elif defined (__aarch64__) && defined (__APPLE__)
+
+// the bytes below its stack pointer the interrupted code may use, which the kernel leaves out of
+// the frame of the signal
+#define _YRT_NH_RED_ZONE 128
+
+static void _read_xsave_layout (void) {}
+
+uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
+    mcontext_t mc = ((const ucontext_t *) ctx)-> uc_mcontext;
+    if (mc == NULL) return 0;
+
+    // x0 to x28, fp, lr, sp, pc and the status, then the 32 SIMD registers
+    uint64_t n = _append_words (regs, 0, cap, &mc-> __ss, sizeof (mc-> __ss));
+    return _append_words (regs, n, cap, mc-> __ns.__v, sizeof (mc-> __ns.__v));
+}
+
+static uint64_t _context_sp (void * uctx) {
+    return (uint64_t) ((ucontext_t *) uctx)-> uc_mcontext-> __ss.__sp;
+}
+
+#endif
+
+#if defined (_YRT_NH_RED_ZONE)
+
 static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
     (void) sig;
     (void) info;
@@ -421,7 +545,7 @@ static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
 
     // the frame of the signal lies below the red zone of the interrupted code, and words the kernel
     // did not write in it are left from older frames: the registers are read from it instead
-    uint64_t sp = (uint64_t) ((ucontext_t *) uctx)-> uc_mcontext.gregs [REG_RSP] - _YRT_NH_RED_ZONE;
+    uint64_t sp = _context_sp (uctx) - _YRT_NH_RED_ZONE;
     _yrt_i_nh_handshake (sp, (uint64_t) uctx);
 
     errno = saved;
@@ -502,9 +626,16 @@ uint8_t _yrt_i_nh_defer (void) {
     return 1;
 }
 
+// clang has no optimize attribute: there the stores are as optimized as the rest of the runtime
+#if defined (__clang__)
+#  define _YRT_NH_OPTIMIZED
+#else
+#  define _YRT_NH_OPTIMIZED __attribute__ ((optimize ("O2")))
+#endif
+
 // The stores through the barrier: the test of the flag, the shading and the store are made while
 // the thread is busy, so that no handshake parks it between the test and the store
-__attribute__ ((optimize ("O2"))) void _yrt_nh_store_ptr (void ** slot, void * val) {
+_YRT_NH_OPTIMIZED void _yrt_nh_store_ptr (void ** slot, void * val) {
     if (__builtin_expect (__NH_SELF__ == 0, 0)) {
         _yrt_i_nh_store_foreign ((uint64_t) slot, (uint64_t) &val, sizeof (void*));
         return;
@@ -516,7 +647,7 @@ __attribute__ ((optimize ("O2"))) void _yrt_nh_store_ptr (void ** slot, void * v
     _nh_leave_busy ();
 }
 
-__attribute__ ((optimize ("O2"))) void _yrt_nh_store (void * dst, void * src, uint64_t size) {
+_YRT_NH_OPTIMIZED void _yrt_nh_store (void * dst, void * src, uint64_t size) {
     if (__builtin_expect (__NH_SELF__ == 0, 0)) {
         _yrt_i_nh_store_foreign ((uint64_t) dst, (uint64_t) src, size);
         return;
@@ -528,7 +659,7 @@ __attribute__ ((optimize ("O2"))) void _yrt_nh_store (void * dst, void * src, ui
     _nh_leave_busy ();
 }
 
-__attribute__ ((optimize ("O2"))) void _yrt_nh_clear (void * dst, uint64_t size) {
+_YRT_NH_OPTIMIZED void _yrt_nh_clear (void * dst, uint64_t size) {
     if (__builtin_expect (__NH_SELF__ == 0, 0)) {
         _yrt_i_nh_store_foreign ((uint64_t) dst, 0, size);
         return;
@@ -570,6 +701,63 @@ int _yrt_i_nh_signal (uint64_t thread) {
  * ====================================================================================================
  */
 
+#if defined (__APPLE__)
+
+// the head of a descriptor of a thread local, which dyld sets to the pthread key of the block of its image
+typedef struct {
+    void * thunk;
+    uint32_t key;
+} _yrt_i_nh_tlv_t;
+
+static void _read_image (const struct mach_header_64 * mh, intptr_t slide, uint64_t * nmods) {
+    uint64_t tlvLo = UINT64_MAX, tlvHi = 0, key = UINT64_MAX;
+    const uint8_t * cmd = (const uint8_t *) (mh + 1);
+    for (uint32_t i = 0 ; i < mh-> ncmds ; i++) {
+        const struct load_command * lc = (const struct load_command *) cmd;
+        cmd += lc-> cmdsize;
+        if (lc-> cmd != LC_SEGMENT_64) continue;
+
+        const struct segment_command_64 * seg = (const struct segment_command_64 *) lc;
+        if (seg-> initprot & VM_PROT_WRITE) {
+            uint64_t lo = seg-> vmaddr + (uint64_t) slide;
+            _yrt_i_nh_add_data_segment (lo, lo + seg-> vmsize);
+        }
+
+        // the template of the block of the thread locals spans the sections of its initial values
+        const struct section_64 * sec = (const struct section_64 *) (seg + 1);
+        for (uint32_t j = 0 ; j < seg-> nsects ; j++) {
+            uint32_t type = sec [j].flags & SECTION_TYPE;
+            if (type == S_THREAD_LOCAL_REGULAR || type == S_THREAD_LOCAL_ZEROFILL) {
+                if (sec [j].addr < tlvLo) tlvLo = sec [j].addr;
+                if (sec [j].addr + sec [j].size > tlvHi) tlvHi = sec [j].addr + sec [j].size;
+            } else if (type == S_THREAD_LOCAL_VARIABLES && sec [j].size >= sizeof (_yrt_i_nh_tlv_t)) {
+                key = ((const _yrt_i_nh_tlv_t *) (sec [j].addr + (uint64_t) slide))-> key;
+            }
+        }
+    }
+
+    if (key != UINT64_MAX && tlvHi > tlvLo && *nmods < _YRT_NH_TLS_MODS) {
+        __NH_TLS_MODS__ [2 * *nmods] = key;
+        __NH_TLS_MODS__ [2 * *nmods + 1] = tlvHi - tlvLo;
+        *nmods += 1;
+    }
+}
+
+void _yrt_i_nh_data_segments (void) {
+    uint64_t nmods = 0;
+    uint32_t count = _dyld_image_count ();
+    for (uint32_t i = 0 ; i < count ; i++) {
+        const struct mach_header * mh = _dyld_get_image_header (i);
+        if (mh != NULL && mh-> magic == MH_MAGIC_64) {
+            _read_image ((const struct mach_header_64 *) mh, _dyld_get_image_vmaddr_slide (i), &nmods);
+        }
+    }
+
+    __atomic_store_n (&__NH_TLS_NMODS__, nmods, __ATOMIC_RELEASE);
+}
+
+#else
+
 static int _read_data_phdr (struct dl_phdr_info * info, size_t size, void * data) {
     (void) size;
     uint64_t * nmods = (uint64_t *) data;
@@ -598,6 +786,8 @@ void _yrt_i_nh_data_segments (void) {
     dl_iterate_phdr (&_read_data_phdr, &nmods);
     __atomic_store_n (&__NH_TLS_NMODS__, nmods, __ATOMIC_RELEASE);
 }
+
+#endif
 
 void _yrt_i_nh_call_finalizer (void * fn, void * obj) {
     ((void (*) (void*, void*)) fn) (obj, NULL);
