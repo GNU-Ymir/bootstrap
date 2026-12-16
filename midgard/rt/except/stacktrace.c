@@ -22,6 +22,24 @@
 
 int __YRT_MAXIMUM_TRACE_LEN__ = 128;
 
+#if defined (__wasm__)
+
+// the stack of WebAssembly cannot be walked from the module: a trace is always empty
+_yrt_slice_t _yrt_exc_resolve_stack_trace (_yrt_slice_t syms) {
+    (void) syms;
+	_yrt_slice_t result;
+	memset (&result, 0, sizeof (result));
+	return result;
+}
+
+_yrt_slice_t _yrt_exc_get_stack_trace () {
+	_yrt_slice_t result;
+	memset (&result, 0, sizeof (result));
+	return result;
+}
+
+#else
+
 // the frames under the program at the bottom of a trace: the runtime and the C entry, then libc's or dyld's
 #if defined (__APPLE__)
 #define _YRT_TRACE_BOTTOM 3
@@ -206,3 +224,5 @@ _yrt_slice_t _yrt_exc_get_stack_trace () {
 
 	return result;
 }
+
+#endif
