@@ -60,6 +60,9 @@ pub class FrameGenerator {
 
         let mut _hasPersonality: bool = false;
 
+        // The cleanup pad of the finally part being lowered on the way of an exception on WebAssembly, null outside one
+        let mut _funclet: LLVMValueRef = null;
+
         // The branch ending the entry block, before which the variables are declared to the debug info
         let mut _entryBr: LLVMValueRef = null;
 
@@ -659,17 +662,38 @@ pub class FrameGenerator {
     }
 
     /**
-     * Call `callee`, as an invoke when the call is in a try part
+     * Call `callee`, as an invoke when the call is in a try part, naming the funclet it is in
      */
     fn emitCall(mut self, fnType: LLVMTypeRef, callee: LLVMValueRef, args: [LLVMValueRef])-> LLVMValueRef {
-        if self._regions.len == 0us {
-            return LLVMBuildCall2(self._builder, fnType, callee, args.ptr, cast!u32(args.len), self.noName());
+        let bundles = self.funcletBundle();
+        let res = if self._regions.len == 0us {
+            LLVMBuildCallWithOperandBundles(self._builder, fnType, callee, args.ptr, cast!u32(args.len), bundles.ptr, cast!u32(bundles.len), self.noName())
+        } else {
+            let cont = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "cont".toStringZ());
+            let inv = LLVMBuildInvokeWithOperandBundles(self._builder, fnType, callee, args.ptr, cast!u32(args.len), cont, self._regions[self._regions.len - 1us].lpad,
+                                                        bundles.ptr, cast!u32(bundles.len), self.noName());
+            LLVMPositionBuilderAtEnd(self._builder, cont);
+            inv
+        };
+
+        for b in bundles {
+            LLVMDisposeOperandBundle(b);
         }
 
-        let cont = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "cont".toStringZ());
-        let res = LLVMBuildInvoke2(self._builder, fnType, callee, args.ptr, cast!u32(args.len), cont, self._regions[self._regions.len - 1us].lpad, self.noName());
-        LLVMPositionBuilderAtEnd(self._builder, cont);
         res
+    }
+
+    /**
+     * @returns: the `funclet` bundle the calls of a cleanup pad carry, none outside one
+     */
+    fn funcletBundle(self)-> [LLVMOperandBundleRef] {
+        if self._funclet == null {
+            return [];
+        }
+
+        let tag = "funclet";
+        let args = copy [self._funclet];
+        copy [LLVMCreateOperandBundle(tag.ptr, tag.len, args.ptr, 1u32)]
     }
 
     /**
@@ -701,7 +725,11 @@ pub class FrameGenerator {
         let lpad = LLVMAppendBasicBlockInContext(ctx, self._fn, "lpad".toStringZ());
         let handler = LLVMAppendBasicBlockInContext(ctx, self._fn, "catch".toStringZ());
         let after = LLVMAppendBasicBlockInContext(ctx, self._fn, "endtry".toStringZ());
-        self:.landingPad(lpad, handler, false);
+        if self._target.isWasm() {
+            self:.catchSwitch(lpad, handler);
+        } else {
+            self:.landingPad(lpad, handler, false);
+        }
 
         self._regions ~= [copy Region(lpad, handler, self.labelIds(t.tryPart), copy [], true)];
         for i in t.tryPart {
@@ -733,10 +761,13 @@ pub class FrameGenerator {
      */
     fn tryFinally(mut self, t: &YILTryFinally) {
         let ctx = self._gen.llvmContext;
+        let wasm = self._target.isWasm();
         let lpad = LLVMAppendBasicBlockInContext(ctx, self._fn, "cleanup".toStringZ());
-        let handler = LLVMAppendBasicBlockInContext(ctx, self._fn, "finally".toStringZ());
+        let handler = if wasm { lpad } else { LLVMAppendBasicBlockInContext(ctx, self._fn, "finally".toStringZ()) };
         let after = LLVMAppendBasicBlockInContext(ctx, self._fn, "endfin".toStringZ());
-        self:.landingPad(lpad, handler, true);
+        if !wasm {
+            self:.landingPad(lpad, handler, true);
+        }
 
         self._regions ~= [copy Region(lpad, handler, self.labelIds(t.tryPart), t.finPart, false)];
         for i in t.tryPart {
@@ -751,17 +782,72 @@ pub class FrameGenerator {
             }
         }
 
-        LLVMPositionBuilderAtEnd(self._builder, handler);
-        let exc = LLVMBuildLoad2(self._builder, self.pointerType(), self:.exnSlot(), self.noName());
-        let sel = LLVMBuildLoad2(self._builder, LLVMIntTypeInContext(ctx, 32u32), self:.selSlot(), self.noName());
-        self:.finally(t.finPart);
-        if !self.terminated() {
-            LLVMBuildStore(self._builder, exc, self:.exnSlot());
-            LLVMBuildStore(self._builder, sel, self:.selSlot());
-            LLVMBuildBr(self._builder, self:.unwindTarget());
+        if wasm {
+            self:.cleanupPad(lpad, t.finPart);
+        } else {
+            LLVMPositionBuilderAtEnd(self._builder, handler);
+            let exc = LLVMBuildLoad2(self._builder, self.pointerType(), self:.exnSlot(), self.noName());
+            let sel = LLVMBuildLoad2(self._builder, LLVMIntTypeInContext(ctx, 32u32), self:.selSlot(), self.noName());
+            self:.finally(t.finPart);
+            if !self.terminated() {
+                LLVMBuildStore(self._builder, exc, self:.exnSlot());
+                LLVMBuildStore(self._builder, sel, self:.selSlot());
+                LLVMBuildBr(self._builder, self:.unwindTarget());
+            }
         }
 
         LLVMPositionBuilderAtEnd(self._builder, after);
+    }
+
+    /**
+     * Fill `dispatch` with a catch switch, whose catch pad catches every exception, saves it and leaves to `handler`
+     */
+    fn catchSwitch(mut self, dispatch: LLVMBasicBlockRef, handler: LLVMBasicBlockRef) {
+        self:.personality();
+        let here = LLVMGetInsertBlock(self._builder);
+        let pad = LLVMAppendBasicBlockInContext(self._gen.llvmContext, self._fn, "catchpad".toStringZ());
+        LLVMPositionBuilderAtEnd(self._builder, dispatch);
+        let cs = LLVMBuildCatchSwitch(self._builder, self._funclet, self.outerPad(), 1u32, self.noName());
+        LLVMAddHandler(cs, pad);
+
+        LLVMPositionBuilderAtEnd(self._builder, pad);
+        let all = copy [LLVMConstNull(self.pointerType())];
+        let cp = LLVMBuildCatchPad(self._builder, cs, all.ptr, 1u32, self.noName());
+        let name = "llvm.wasm.get.exception";
+        let decl = LLVMGetIntrinsicDeclaration(self._gen.llvmModule, LLVMLookupIntrinsicID(name.ptr, name.len), null, 0us);
+        let args = copy [cp];
+        let exn = LLVMBuildCall2(self._builder, LLVMGlobalGetValueType(decl), decl, args.ptr, 1u32, self.noName());
+        LLVMBuildStore(self._builder, exn, self:.exnSlot());
+        LLVMBuildCatchRet(self._builder, cp, handler);
+        LLVMPositionBuilderAtEnd(self._builder, here);
+    }
+
+    /**
+     * Fill `pad` with a cleanup pad running the finally part `fin`, the exception going on being unwound after it
+     */
+    fn cleanupPad(mut self, pad: LLVMBasicBlockRef, fin: [&YILInstr]) {
+        self:.personality();
+        LLVMPositionBuilderAtEnd(self._builder, pad);
+        let parent = self._funclet;
+        let cp = LLVMBuildCleanupPad(self._builder, parent, null, 0u32, self.noName());
+        self._funclet = cp;
+        self:.finally(fin);
+        if !self.terminated() {
+            LLVMBuildCleanupRet(self._builder, cp, self.outerPad());
+        }
+
+        self._funclet = parent;
+    }
+
+    /**
+     * @returns: the pad the exceptions the innermost try part does not handle unwind to on WebAssembly, null for the caller
+     */
+    fn outerPad(self)-> LLVMBasicBlockRef {
+        if self._regions.len == 0us {
+            return null;
+        }
+
+        self._regions[self._regions.len - 1us].lpad
     }
 
     /**
@@ -805,14 +891,15 @@ pub class FrameGenerator {
     }
 
     /**
-     * Name the personality routine of the runtime as the one of the function
+     * Name the personality routine of the runtime as the one of the function, on WebAssembly the one
+     * LLVM recognizes by its name, that a catch pad catching every exception never calls
      */
     fn personality(mut self) {
         if self._hasPersonality {
             return;
         }
 
-        let name = "__gyc_personality_v0".toStringZ();
+        let name = if self._target.isWasm() { "__gxx_wasm_personality_v0".toStringZ() } else { "__gyc_personality_v0".toStringZ() };
         let mut p = LLVMGetNamedFunction(self._gen.llvmModule, name);
         if p == null {
             p = LLVMAddFunction(self._gen.llvmModule, name, LLVMFunctionType(LLVMIntTypeInContext(self._gen.llvmContext, 32u32), null, 0u32, 1i32));
