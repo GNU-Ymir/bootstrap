@@ -71,6 +71,7 @@ Each package exports through its root module only what the others use, one class
 | `brokkr::codegen` | the `Generator` lowering the YIL nodes and types into an LLVM module, the `Target` machine and its data layout, and the `Abi` passing tuples and arrays to functions |
 | `brokkr::codegen::frame` | lowers the body of a frame into an LLVM function |
 | `brokkr::codegen::region` | a try part being lowered: its landing pad (its catch switch or cleanup pad on WebAssembly) and its finally part |
+| `brokkr::codegen::shadow_stack` | links a WebAssembly function to the shadow stack of `llvm_gc_root_chain`, its slots holding a pointer moved into its entry |
 | `brokkr::codegen::constant` | lowers a YIL value into an LLVM constant, the initializer of a global |
 | `brokkr::codegen::debug` | the debug info of the module: its compile unit, the subprograms, locations, variables and types |
 | `brokkr::error` | `BackendError`, a failure of LLVM or of the link |
@@ -120,3 +121,12 @@ assembly, with the exceptions in their exnref form (`-mllvm -wasm-use-legacy-eh=
 model, and lowers away the exceptions of WebAssembly. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
 the runtime a frame of the type it calls the main of the program with, a WebAssembly indirect call trapping on a callee of another
 type. The output runs under a WASI runtime with the exceptions of WebAssembly, `wasmtime -W exceptions=y main.wasm`.
+
+The stack of WebAssembly is out of reach of a scan, so a wasm function making a call links its stack slots holding a pointer
+(a pointer, a tuple or an array holding one, a union with one among its fields) to a shadow stack the collector walks from
+`llvm_gc_root_chain`, its entry laid out as the one of LLVM's shadow-stack GC: the next entry, a frame map
+`{ i32 NumRoots, i32 NumMeta }`, then the slots, zeroed, NumRoots words to scan, NumMeta being 0. The entry is pushed in the
+entry block and popped at the returns, and an exception leaves the entries of the frames it unwinds on the chain, which every
+`catchpad` and `cleanuppad` takes back to the entry of its frame, or to the head it had on entry for a frame holding no
+pointer. brokkr builds the entries itself: the `shadow-stack` GC strategy of LLVM pops them in a `landingpad` the funclets
+of WebAssembly cannot have.
