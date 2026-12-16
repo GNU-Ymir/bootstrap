@@ -1,6 +1,7 @@
 #ifndef NIDHOGG_SHIM_H_
 #define NIDHOGG_SHIM_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*!
@@ -25,13 +26,13 @@ extern uint8_t _yrt_nh_marking;
 /**
  * The address of the state of the collector, 0 until its first allocation
  * */
-extern uint64_t _yrt_i_nh_globals;
+extern uintptr_t _yrt_i_nh_globals;
 
 /**
  * @returns: the address of the state of the calling thread in the collector, 0 if unregistered
  * */
-uint64_t _yrt_i_nh_get_self (void);
-void     _yrt_i_nh_set_self (uint64_t state);
+uintptr_t _yrt_i_nh_get_self (void);
+void     _yrt_i_nh_set_self (uintptr_t state);
 
 uint8_t  _yrt_i_nh_load8 (uint8_t * p);
 void     _yrt_i_nh_store8 (uint8_t * p, uint8_t v);
@@ -114,13 +115,13 @@ uint64_t _yrt_i_nh_thread_self (void);
 /**
  * Write the bounds of the stack of the calling thread
  * */
-void     _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi);
+void     _yrt_i_nh_stack_bounds (uintptr_t * lo, uintptr_t * hi);
 
 /**
  * Write the bounds of the static TLS block of the main executable in the calling thread, empty if
  * the executable has none, or on macOS, where every block is allocated on demand
  * */
-void     _yrt_i_nh_tls_bounds (uint64_t * lo, uint64_t * hi);
+void     _yrt_i_nh_tls_bounds (uintptr_t * lo, uintptr_t * hi);
 
 /**
  * Attach 'state' to the calling thread, _yrt_i_nh_thread_exit (state) being called when it ends
@@ -145,7 +146,7 @@ void     _yrt_i_nh_install_handshake (void);
  * registers that are not in their initial state, on aarch64 macOS the SIMD ones
  * @returns: the number of words written, at most 'cap', 0 off x86_64 Linux and aarch64 macOS
  * */
-uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap);
+uint64_t _yrt_i_nh_save_regs (uintptr_t ctx, uint64_t * regs, uint64_t cap);
 
 /**
  * Park the calling thread as the handler of the handshake signal does, a handshake having
@@ -200,7 +201,7 @@ uint64_t _yrt_i_nh_thread_pointer (void);
  * from the slots of their pthread keys, without taking any lock
  * @returns: the number of (lo, hi) pairs written, at most 'cap', 0 off glibc on x86_64 and macOS
  * */
-uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap);
+uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uintptr_t * ranges, uint64_t cap);
 
 /**
  * Call the finalizer 'fn' of 'obj'
@@ -210,7 +211,7 @@ void     _yrt_i_nh_call_finalizer (void * fn, void * obj);
 /**
  * Write a message on the standard error, and abort the process
  * */
-void     _yrt_i_nh_fatal (const char * msg, uint64_t len);
+void     _yrt_i_nh_fatal (const char * msg, size_t len);
 
 /*!
  * ====================================================================================================
@@ -223,26 +224,26 @@ void     _yrt_i_nh_fatal (const char * msg, uint64_t len);
 /**
  * Implemented in Ymir by core::nidhogg, called by the shim
  * */
-void _yrt_i_nh_handshake (uint64_t sp, uint64_t ctx);
+void _yrt_i_nh_handshake (uintptr_t sp, uintptr_t ctx);
 void _yrt_i_nh_collector_main (void);
 void _yrt_i_nh_finalizer_main (void);
 void _yrt_i_nh_thread_exit (void * state);
-void _yrt_i_nh_add_data_segment (uint64_t lo, uint64_t hi);
-void _yrt_i_nh_shade_pair (uint64_t old, uint64_t val);
-void _yrt_i_nh_shade_ranges (uint64_t dst, uint64_t src, uint64_t size);
-void _yrt_i_nh_store_foreign (uint64_t dst, uint64_t src, uint64_t size);
+void _yrt_i_nh_add_data_segment (uintptr_t lo, uintptr_t hi);
+void _yrt_i_nh_shade_pair (uintptr_t old, uintptr_t val);
+void _yrt_i_nh_shade_ranges (uintptr_t dst, uintptr_t src, size_t size);
+void _yrt_i_nh_store_foreign (uintptr_t dst, uintptr_t src, size_t size);
 
 /**
  * The entry points of core::nidhogg the runtime calls
  * */
-void *   _yrt_nh_alloc (uint64_t size, uint8_t flags);
+void *   _yrt_nh_alloc (size_t size, uint8_t flags);
 void     _yrt_nh_register_finalizer (void * obj, void * fn);
 void     _yrt_nh_wb (void ** slot, void * val);
-void     _yrt_nh_wb_range (void * dst, void * src, uint64_t size);
-void     _yrt_nh_store (void * dst, void * src, uint64_t size);
+void     _yrt_nh_wb_range (void * dst, void * src, size_t size);
+void     _yrt_nh_store (void * dst, void * src, size_t size);
 void     _yrt_nh_store_ptr (void ** slot, void * val);
-void     _yrt_nh_clear (void * dst, uint64_t size);
-void     _yrt_nh_shade_range (void * src, uint64_t size);
+void     _yrt_nh_clear (void * dst, size_t size);
+void     _yrt_nh_shade_range (void * src, size_t size);
 void     _yrt_nh_add_roots (void * lo, void * hi);
 void     _yrt_nh_remove_roots (void * lo, void * hi);
 void     _yrt_nh_register_thread (void);

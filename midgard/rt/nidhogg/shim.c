@@ -39,10 +39,10 @@
 #endif
 
 uint8_t _yrt_nh_marking = 0;
-uint64_t _yrt_i_nh_globals = 0;
+uintptr_t _yrt_i_nh_globals = 0;
 
 // the state of the calling thread in the collector, 0 until it is registered
-static __thread uint64_t __NH_SELF__ = 0;
+static __thread uintptr_t __NH_SELF__ = 0;
 
 // 1 while the calling thread runs a store through the barrier or an assist, and when a handshake
 // waits for it to be done to park it. Only the thread and its signal handler read them
@@ -224,11 +224,11 @@ uint64_t _yrt_i_nh_now_ns (void) {
  * ====================================================================================================
  */
 
-uint64_t _yrt_i_nh_get_self (void) {
+uintptr_t _yrt_i_nh_get_self (void) {
     return __NH_SELF__;
 }
 
-void _yrt_i_nh_set_self (uint64_t state) {
+void _yrt_i_nh_set_self (uintptr_t state) {
     __NH_SELF__ = state;
 }
 
@@ -275,7 +275,7 @@ static size_t _read_stack (void ** addr) {
 
 #endif
 
-void _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi) {
+void _yrt_i_nh_stack_bounds (uintptr_t * lo, uintptr_t * hi) {
     void * addr = NULL;
     size_t size = _read_stack (&addr);
 
@@ -284,15 +284,15 @@ void _yrt_i_nh_stack_bounds (uint64_t * lo, uint64_t * hi) {
         _yrt_i_nh_fatal (msg, sizeof (msg) - 1);
     }
 
-    *lo = (uint64_t) addr;
-    *hi = (uint64_t) addr + (uint64_t) size;
+    *lo = (uintptr_t) addr;
+    *hi = (uintptr_t) addr + size;
 }
 
 #if defined (__APPLE__)
 
 // dyld allocates the block of the thread locals of each image in each thread on demand, the static
 // block included: _yrt_i_nh_dynamic_tls finds them all
-void _yrt_i_nh_tls_bounds (uint64_t * lo, uint64_t * hi) {
+void _yrt_i_nh_tls_bounds (uintptr_t * lo, uintptr_t * hi) {
     *lo = 0;
     *hi = 0;
 }
@@ -311,7 +311,7 @@ uint64_t _yrt_i_nh_thread_pointer (void) {
 // the slots of the thread specific data of a thread, past which a key is not one
 #define _YRT_NH_TSD_SLOTS 768
 
-uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
+uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uintptr_t * ranges, uint64_t cap) {
     if (tp == 0) return 0;
 
     void * volatile * tsd = (void * volatile *) tp;
@@ -323,8 +323,8 @@ uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
         void * block = tsd [key];
         if (block == NULL) continue; // not allocated in that thread yet
 
-        ranges [2 * res] = (uint64_t) block;
-        ranges [2 * res + 1] = (uint64_t) block + __NH_TLS_MODS__ [2 * i + 1];
+        ranges [2 * res] = (uintptr_t) block;
+        ranges [2 * res + 1] = (uintptr_t) block + __NH_TLS_MODS__ [2 * i + 1];
         res += 1;
     }
 
@@ -337,7 +337,7 @@ uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
 // of the target puts it relative to the thread pointer
 static int _read_tls_phdr (struct dl_phdr_info * info, size_t size, void * data) {
     (void) size;
-    uint64_t * bounds = (uint64_t*) data;
+    uintptr_t * bounds = (uintptr_t*) data;
 
     // the main executable is the only object with an empty name, the TLS of a shared object is
     // allocated on demand by __tls_get_addr and is not part of the static block
@@ -346,16 +346,16 @@ static int _read_tls_phdr (struct dl_phdr_info * info, size_t size, void * data)
     for (int i = 0 ; i < info-> dlpi_phnum ; i++) {
         const ElfW (Phdr) * ph = &info-> dlpi_phdr [i];
         if (ph-> p_type == PT_TLS) {
-            bounds [0] = (uint64_t) info-> dlpi_tls_data;
-            bounds [1] = bounds [0] + (uint64_t) ph-> p_memsz;
+            bounds [0] = (uintptr_t) info-> dlpi_tls_data;
+            bounds [1] = bounds [0] + (uintptr_t) ph-> p_memsz;
         }
     }
 
     return 1;
 }
 
-void _yrt_i_nh_tls_bounds (uint64_t * lo, uint64_t * hi) {
-    uint64_t bounds [2] = { 0, 0 };
+void _yrt_i_nh_tls_bounds (uintptr_t * lo, uintptr_t * hi) {
+    uintptr_t bounds [2] = { 0, 0 };
     dl_iterate_phdr (&_read_tls_phdr, bounds);
     *lo = bounds [0];
     *hi = bounds [1];
@@ -371,7 +371,7 @@ typedef union {
     struct { void * val; void * to_free; } pointer;
 } _yrt_i_nh_dtv_t;
 
-uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
+uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uintptr_t * ranges, uint64_t cap) {
 #if defined (__GLIBC__) && defined (__x86_64__)
     if (tp == 0) return 0;
 
@@ -387,8 +387,8 @@ uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uint64_t * ranges, uint64_t cap) {
         void * block = dtv [id].pointer.val;
         if (block == NULL || block == (void *) -1) continue; // not allocated in that thread yet
 
-        ranges [2 * res] = (uint64_t) block;
-        ranges [2 * res + 1] = (uint64_t) block + __NH_TLS_MODS__ [2 * i + 1];
+        ranges [2 * res] = (uintptr_t) block;
+        ranges [2 * res + 1] = (uintptr_t) block + __NH_TLS_MODS__ [2 * i + 1];
         res += 1;
     }
 
@@ -498,7 +498,7 @@ static void _read_xsave_layout (void) {
     }
 }
 
-uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
+uint64_t _yrt_i_nh_save_regs (uintptr_t ctx, uint64_t * regs, uint64_t cap) {
     const ucontext_t * uc = (const ucontext_t *) ctx;
     uint64_t n = _append_words (regs, 0, cap, uc-> uc_mcontext.gregs, sizeof (uc-> uc_mcontext.gregs));
 
@@ -545,7 +545,7 @@ static uint64_t _context_sp (void * uctx) {
 
 static void _read_xsave_layout (void) {}
 
-uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
+uint64_t _yrt_i_nh_save_regs (uintptr_t ctx, uint64_t * regs, uint64_t cap) {
     mcontext_t mc = ((const ucontext_t *) ctx)-> uc_mcontext;
     if (mc == NULL) return 0;
 
@@ -571,7 +571,7 @@ static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
     // the frame of the signal lies below the red zone of the interrupted code, and words the kernel
     // did not write in it are left from older frames: the registers are read from it instead
     uint64_t sp = _context_sp (uctx) - _YRT_NH_RED_ZONE;
-    _yrt_i_nh_handshake (sp, (uint64_t) uctx);
+    _yrt_i_nh_handshake (sp, (uintptr_t) uctx);
 
     errno = saved;
 }
@@ -580,7 +580,7 @@ static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
 
 static void _read_xsave_layout (void) {}
 
-uint64_t _yrt_i_nh_save_regs (uint64_t ctx, uint64_t * regs, uint64_t cap) {
+uint64_t _yrt_i_nh_save_regs (uintptr_t ctx, uint64_t * regs, uint64_t cap) {
     (void) ctx;
     (void) regs;
     (void) cap;
@@ -596,7 +596,7 @@ static void _handshake_handler (int sig, siginfo_t * info, void * uctx) {
 
     // the registers of the interrupted code are in the signal frame, above this one on the stack
     volatile uint64_t marker = 0;
-    _yrt_i_nh_handshake ((uint64_t) &marker, 0);
+    _yrt_i_nh_handshake ((uintptr_t) &marker, 0);
 
     errno = saved;
 }
@@ -608,7 +608,7 @@ __attribute__ ((noinline)) void _yrt_i_nh_park (void) {
     // in this frame
     __builtin_unwind_init ();
     volatile uint64_t marker = 0;
-    _yrt_i_nh_handshake ((uint64_t) &marker, 0);
+    _yrt_i_nh_handshake ((uintptr_t) &marker, 0);
 }
 
 static inline __attribute__ ((always_inline)) void _nh_enter_busy (void) {
@@ -662,36 +662,36 @@ uint8_t _yrt_i_nh_defer (void) {
 // the thread is busy, so that no handshake parks it between the test and the store
 _YRT_NH_OPTIMIZED void _yrt_nh_store_ptr (void ** slot, void * val) {
     if (__builtin_expect (__NH_SELF__ == 0, 0)) {
-        _yrt_i_nh_store_foreign ((uint64_t) slot, (uint64_t) &val, sizeof (void*));
+        _yrt_i_nh_store_foreign ((uintptr_t) slot, (uintptr_t) &val, sizeof (void*));
         return;
     }
 
     _nh_enter_busy ();
-    if (__builtin_expect (_nh_marking (), 0)) _yrt_i_nh_shade_pair ((uint64_t) *slot, (uint64_t) val);
+    if (__builtin_expect (_nh_marking (), 0)) _yrt_i_nh_shade_pair ((uintptr_t) *slot, (uintptr_t) val);
     *slot = val;
     _nh_leave_busy ();
 }
 
-_YRT_NH_OPTIMIZED void _yrt_nh_store (void * dst, void * src, uint64_t size) {
+_YRT_NH_OPTIMIZED void _yrt_nh_store (void * dst, void * src, size_t size) {
     if (__builtin_expect (__NH_SELF__ == 0, 0)) {
-        _yrt_i_nh_store_foreign ((uint64_t) dst, (uint64_t) src, size);
+        _yrt_i_nh_store_foreign ((uintptr_t) dst, (uintptr_t) src, size);
         return;
     }
 
     _nh_enter_busy ();
-    if (__builtin_expect (_nh_marking (), 0)) _yrt_i_nh_shade_ranges ((uint64_t) dst, (uint64_t) src, size);
+    if (__builtin_expect (_nh_marking (), 0)) _yrt_i_nh_shade_ranges ((uintptr_t) dst, (uintptr_t) src, size);
     memmove (dst, src, size);
     _nh_leave_busy ();
 }
 
-_YRT_NH_OPTIMIZED void _yrt_nh_clear (void * dst, uint64_t size) {
+_YRT_NH_OPTIMIZED void _yrt_nh_clear (void * dst, size_t size) {
     if (__builtin_expect (__NH_SELF__ == 0, 0)) {
-        _yrt_i_nh_store_foreign ((uint64_t) dst, 0, size);
+        _yrt_i_nh_store_foreign ((uintptr_t) dst, 0, size);
         return;
     }
 
     _nh_enter_busy ();
-    if (__builtin_expect (_nh_marking (), 0)) _yrt_i_nh_shade_ranges ((uint64_t) dst, 0, size);
+    if (__builtin_expect (_nh_marking (), 0)) _yrt_i_nh_shade_ranges ((uintptr_t) dst, 0, size);
     memset (dst, 0, size);
     _nh_leave_busy ();
 }
@@ -818,7 +818,7 @@ void _yrt_i_nh_call_finalizer (void * fn, void * obj) {
     ((void (*) (void*, void*)) fn) (obj, NULL);
 }
 
-void _yrt_i_nh_fatal (const char * msg, uint64_t len) {
+void _yrt_i_nh_fatal (const char * msg, size_t len) {
     ssize_t r = write (2, msg, len);
     (void) r;
     abort ();
