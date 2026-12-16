@@ -1,0 +1,194 @@
+in kqueue;
+
+#if OSX
+use etc::c::{event, socket, time};
+use etc::runtime::errno;
+
+use std::concurrency::reactor::ready;
+
+/**
+ * The poller of the reactor on macOS: a kqueue, woken by an `EVFILT_USER` filter. A descriptor has one filter per
+ * direction it was armed for, `EVFILT_READ` and `EVFILT_WRITE`, each disabled once it reports (`EV_DISPATCH`) and
+ * carrying the generation of the descriptor. Closing a descriptor drops its filters, which `arm` finds missing.
+ * A `wait` runs on the thread of the reactor, every other call under its lock.
+ */
+@final
+pub class Poller {
+
+    let mut _kq: i32 = -1;
+
+    // the filters of each descriptor in the kqueue, reading then writing
+    let dmut _filters: [i32 => (bool, bool)] = copy [];
+
+    let dmut _events: [kevent_t] = copy [kevent_t (); 64us];
+
+    pub self () {}
+
+    /**
+     * Create the kqueue and its filter waking it, if they do not exist
+     * @returns: false if they could not be created
+     */
+    pub fn open (mut self)-> bool {
+        if self._kq >= 0 return true;
+
+        let kq = kqueue ();
+        if kq < 0 return false;
+
+        let ch = kevent_t (filter-> EVFILT_USER, flags-> EV_ADD | EV_CLEAR);
+        let zero = dur_t (0u64, 0u64);
+        if kevent (kq, &ch, 1, null, 0, &zero) != 0 {
+            socket::close (kq);
+            return false;
+        }
+
+        self._kq = kq;
+        true
+    }
+
+    /**
+     * Close the kqueue, which drops its filters
+     */
+    pub fn close (mut self) {
+        socket::close (self._kq);
+        self._kq = -1;
+        self._filters = copy [];
+    }
+
+    /**
+     * Make the `wait` in progress return, or the next one
+     */
+    pub fn wake (self) {
+        let ch = kevent_t (filter-> EVFILT_USER, fflags-> NOTE_TRIGGER);
+        let zero = dur_t (0u64, 0u64);
+        kevent (self._kq, &ch, 1, null, 0, &zero);
+    }
+
+    /**
+     * Add the filters of `fd` for the directions given, under the generation `gen`, in place of the ones it had
+     * @returns: false if the kqueue refused one of them, `fd` having no filter left
+     */
+    pub fn add (mut self, fd: i32, reader: bool, writer: bool, gen: u32)-> bool {
+        self:.remove (fd);
+        self._filters [fd] = (reader, writer);
+
+        let mut changes: [kevent_t] = [];
+        if reader {
+            changes ~= [change (fd, EVFILT_READ, EV_ADD | EV_DISPATCH, gen)];
+        }
+
+        if writer {
+            changes ~= [change (fd, EVFILT_WRITE, EV_ADD | EV_DISPATCH, gen)];
+        }
+
+        if self.apply (changes) return true;
+
+        self:.remove (fd);
+        false
+    }
+
+    /**
+     * Enable the filters of `fd` for the directions given, adding the ones it lacks, and disable the others
+     * @returns: false if one of its filters is missing, `fd` being closed, or if the kqueue refused one
+     */
+    pub fn arm (mut self, fd: i32, reader: bool, writer: bool, gen: u32)-> bool {
+        let mut had = (false, false);
+        if let Ok (f) = self._filters [fd] {
+            had = f;
+        } else {
+            return false;
+        }
+
+        let changes = toggle (fd, EVFILT_READ, had._0, reader, gen) ~ toggle (fd, EVFILT_WRITE, had._1, writer, gen);
+        self._filters [fd] = (had._0 || reader, had._1 || writer);
+        self.apply (changes)
+    }
+
+    /**
+     * Remove the filters of `fd`
+     */
+    pub fn remove (mut self, fd: i32) {
+        if let Ok (f) = self._filters [fd] {
+            let mut changes: [kevent_t] = [];
+            if f._0 {
+                changes ~= [change (fd, EVFILT_READ, EV_DELETE, 0u32)];
+            }
+
+            if f._1 {
+                changes ~= [change (fd, EVFILT_WRITE, EV_DELETE, 0u32)];
+            }
+
+            self.apply (changes);
+            self._filters:.remove (fd);
+        }
+    }
+
+    /**
+     * Wait for the filters of the kqueue to report, or for `wake`
+     * @returns: the events of the descriptors, empty if it was interrupted or woken, none if the kqueue failed
+     */
+    pub fn wait (mut self)-> [Ready]? {
+        let n = kevent (self._kq, null, 0, alias self._events.ptr, cast!i32 (self._events.len), null);
+        if n < 0 {
+            if errno () == ErrnoValue::EINTR return []?; // a handshake of the collector
+            return none;
+        }
+
+        let mut res: [Ready] = [];
+        for i in 0us .. cast!usize (n) {
+            let ev = self._events [i];
+            if ev.filter == EVFILT_USER continue;
+
+            let failed = (ev.flags & EV_ERROR) != 0u16;
+            res ~= [Ready (cast!i32 (ev.ident),
+                           cast!u32 (ev.udata),
+                           reader-> failed || ev.filter == EVFILT_READ,
+                           writer-> failed || ev.filter == EVFILT_WRITE)];
+        }
+
+        res?
+    }
+
+    /**
+     * Apply `changes` to the kqueue, each one reporting its own error
+     * @returns: false if one of them failed
+     */
+    fn apply (self, changes: [kevent_t])-> bool {
+        if changes.len == 0us return true;
+
+        let dmut receipts = copy changes;
+        let zero = dur_t (0u64, 0u64);
+        let n = kevent (self._kq, changes.ptr, cast!i32 (changes.len), alias receipts.ptr, cast!i32 (receipts.len), &zero);
+        if n < 0 return false;
+
+        for i in 0us .. cast!usize (n) {
+            if (receipts [i].flags & EV_ERROR) != 0u16 && receipts [i].data != 0i64 return false;
+        }
+
+        true
+    }
+
+}
+
+/**
+ * @returns: the change of the filter `filter` of `fd`, reporting its error instead of an event (`EV_RECEIPT`)
+ */
+fn change (fd: i32, filter: i16, flags: u16, gen: u32)-> kevent_t {
+    kevent_t (ident-> cast!u64 (cast!u32 (fd)), filter-> filter, flags-> flags | EV_RECEIPT, udata-> cast!u64 (gen))
+}
+
+/**
+ * @returns: the change enabling or disabling the filter `filter` of `fd`, adding it if it is wanted but absent
+ */
+fn toggle (fd: i32, filter: i16, had: bool, wanted: bool, gen: u32)-> [kevent_t] {
+    if had {
+        let flags = if wanted { EV_ENABLE } else { EV_DISABLE };
+        return copy [change (fd, filter, flags, gen)];
+    }
+
+    if wanted {
+        return copy [change (fd, filter, EV_ADD | EV_DISPATCH, gen)];
+    }
+
+    []
+}
+#end
