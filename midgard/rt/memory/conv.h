@@ -21,9 +21,9 @@
 uint64_t _yrt_ptr_to_u64 (void * x);
 
 /**
- * Convert a delegate ptr into a u64
+ * Hash a delegate into a u64
  * */
-uint64_t _yrt_dg_to_u64 (void * closure, void * func);
+uint64_t _yrt_dg_to_u64 (_yrt_delegate_t dg);
 
 
 /*!
