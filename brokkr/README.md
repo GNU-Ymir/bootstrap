@@ -84,7 +84,9 @@ accesses and literals, and the constants and global variables (weak, thread loca
 of the target passes them (`brokkr::codegen::abi`): the x86-64 System V ABI (`sysv`), so the code of brokkr and the one of gyc
 call each other, and on aarch64 the AAPCS64 as clang follows it (`aapcs64`), up to four floats of one size in the
 floating point registers, any other tuple of at most 16 bytes in general registers, a larger one by a pointer to a copy
-of the caller, and on Darwin the ints of less than 4 bytes extended by the caller.
+of the caller, and on Darwin the ints of less than 4 bytes extended by the caller. On WebAssembly they cross as clang passes them
+for C (`wasm`): a tuple holding a single scalar as that scalar, any other by a pointer to a copy (`byval`) or to the
+result (`sret`), the ints of less than 4 bytes extended.
 
 `try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
 the exceptions cross the frames of brokkr and of gyc alike.
@@ -102,6 +104,13 @@ their frames, and the `clz` / `ctz` builtins (and their `l`, `ll` and `__builtin
 code generation level of the target machine) before it is emitted, `--emit-llvm` included.
 
 What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
-what it lowered first. The x86 and aarch64 back ends of LLVM are initialized, `--target aarch64-apple-darwin -c` writing a
+what it lowered first. The x86, aarch64 and WebAssembly back ends of LLVM are initialized, `--target aarch64-apple-darwin -c` writing a
 Mach-O object. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
+
+`--target wasm32-wasip1` (the versions `WebAssembly` and `WASI`, pointers of 32 bits) compiles the C sources and links with the
+clang of the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) of `WASI_SDK_PATH` (`/opt/wasi-sdk` when unset), passing it
+the triple, and no library of the system after midgard, its libc holding them; a command line of C sources naming a wasm
+`--target` goes to that clang as well. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
+the runtime a frame of the type it calls the main of the program with, a WebAssembly indirect call trapping on a callee of another
+type. The output runs under a WASI runtime, `wasmtime main.wasm`.
