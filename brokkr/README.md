@@ -70,7 +70,7 @@ Each package exports through its root module only what the others use, one class
 | `brokkr::frontend` | sets the ymirc state for the target, and parses a file into YIL |
 | `brokkr::codegen` | the `Generator` lowering the YIL nodes and types into an LLVM module, the `Target` machine and its data layout, and the `Abi` passing tuples and arrays to functions |
 | `brokkr::codegen::frame` | lowers the body of a frame into an LLVM function |
-| `brokkr::codegen::region` | a try part being lowered: its landing pad and its finally part |
+| `brokkr::codegen::region` | a try part being lowered: its landing pad (its catch switch or cleanup pad on WebAssembly) and its finally part |
 | `brokkr::codegen::constant` | lowers a YIL value into an LLVM constant, the initializer of a global |
 | `brokkr::codegen::debug` | the debug info of the module: its compile unit, the subprograms, locations, variables and types |
 | `brokkr::error` | `BackendError`, a failure of LLVM or of the link |
@@ -89,7 +89,11 @@ for C (`wasm`): a tuple holding a single scalar as that scalar, any other by a p
 result (`sret`), the ints of less than 4 bytes extended.
 
 `try` / `catch` / `finally` are lowered to `invoke` and `landingpad` naming `__gyc_personality_v0`, so
-the exceptions cross the frames of brokkr and of gyc alike.
+the exceptions cross the frames of brokkr and of gyc alike. On WebAssembly they are lowered to funclets naming
+`__gxx_wasm_personality_v0`, the one name LLVM recognizes as the wasm personality: a try part unwinds to a `catchswitch`
+whose `catchpad` catches every exception, reads it with `llvm.wasm.get.exception` and leaves by a `catchret` to the catch
+part, and a finally part runs on the way of an exception in a `cleanuppad`, left by a `cleanupret`, its calls carrying
+the `funclet` bundle of the pad.
 
 `-g` builds the DWARF 5 of the module with a DIBuilder (`brokkr::codegen::debug`) from the locations of the YIL, read
 from the source or from the location table of the `.yil` files: a compile unit named after the first input, a subprogram per
@@ -110,7 +114,9 @@ Mach-O object. brokkr links the object file with `cc`, `libgymidgard-<release|de
 
 `--target wasm32-wasip1` (the versions `WebAssembly` and `WASI`, pointers of 32 bits) compiles the C sources and links with the
 clang of the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) of `WASI_SDK_PATH` (`/opt/wasi-sdk` when unset), passing it
-the triple, and no library of the system after midgard, its libc holding them; a command line of C sources naming a wasm
-`--target` goes to that clang as well. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
+the triple and `-fwasm-exceptions`, and no library of the system after midgard but `libunwind`, its libc holding them; a command line of C sources naming a wasm
+`--target` goes to that clang as well. That clang also compiles the bitcode of the module into the object file, or the
+assembly, with the exceptions in their exnref form (`-mllvm -wasm-use-legacy-eh=false`): a target machine of the C API of LLVM has no exception
+model, and lowers away the exceptions of WebAssembly. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
 the runtime a frame of the type it calls the main of the program with, a WebAssembly indirect call trapping on a callee of another
-type. The output runs under a WASI runtime, `wasmtime main.wasm`.
+type. The output runs under a WASI runtime with the exceptions of WebAssembly, `wasmtime -W exceptions=y main.wasm`.
