@@ -297,7 +297,7 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   hierarchy; in `DEBUG_LIB` builds it captures a stack trace at construction. `core::nidhogg` is
   the garbage collector (see below).
 - `etc` (`midgard/etc.yr`): externals — `etc::c` (raw C bindings) and `etc::runtime::*`
-  (`dwarf`, `elf`, `env`, `errno`, `exception`, `files`, `gc`, `memory`, `threads` — thin
+  (`dwarf`, `elf`, `env`, `errno`, `exception`, `files`, `gc`, `macho`, `memory`, `threads` — thin
   Ymir wrappers around `rt/`), and `etc::dl`: `SharedLibrary` opens a shared library at run time
   (`dlopen`, `RTLD_NOW`) and looks up an `extern (C)` function as a typed function pointer
   (`symbol!{fn (...)-> R}`). A library loaded later needs nothing more from the runtime: its
@@ -309,6 +309,13 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   per system (`sockaddr` leads with `sin_len`, `addrinfo` swaps `ai_addr` and `ai_canonname`, the errno,
   signal, socket and EAI values), and a function libSystem lacks is written in Ymir (`htons`,
   `getrandom` over `getentropy`). `brokkr --target aarch64-apple-darwin --fsyntax-only` checks that side.
+  A frame of a stack trace (resolved only when the program is built with `-g`) takes its function from
+  `__ELF_LOADER__` and its file and line from `__DWARF_LOADER__`: the ELF of the image and its DWARF on
+  Linux; on macOS the Mach-O symbol table of the image (`etc::runtime::macho`, slid as dyld loaded it) and
+  the DWARF of its dSYM, `<image>.dSYM/Contents/Resources/DWARF/<name>`, which brokkr makes with `dsymutil`
+  when it links with `-g`, read only if it carries the uuid of the image. The objects of the debug map are
+  not read: brokkr removes them once linked. With no symbol, the frame takes the name `dladdr` gives.
+  libdwarf (Homebrew `dwarfutils`) reads the dSYM, so it stays a dependency on macOS.
 
 ### `rt/` — the C runtime
 
