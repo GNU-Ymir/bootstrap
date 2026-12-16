@@ -204,6 +204,17 @@ uint64_t _yrt_i_nh_thread_pointer (void);
 uint64_t _yrt_i_nh_dynamic_tls (uint64_t tp, uintptr_t * ranges, uint64_t cap);
 
 /**
+ * @returns: the entry of the innermost frame on the shadow stack of WebAssembly, `{ next, map, roots }`
+ * as LLVM's shadow-stack GC lays it out, 0 if no frame holding a pointer is running
+ * */
+uintptr_t _yrt_i_nh_root_chain (void);
+
+/**
+ * @returns: an address of the stack in the linear memory of WebAssembly, below every frame of the callers
+ * */
+uintptr_t _yrt_i_nh_stack_pointer (void);
+
+/**
  * Call the finalizer 'fn' of 'obj'
  * */
 void     _yrt_i_nh_call_finalizer (void * fn, void * obj);

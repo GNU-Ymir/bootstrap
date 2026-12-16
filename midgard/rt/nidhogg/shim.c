@@ -5,14 +5,17 @@
 #include <rt/nidhogg/shim.h>
 
 #include <errno.h>
-#include <pthread.h>
-#include <sched.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <limits.h>
 #include <unistd.h>
+
+#if !defined (__wasm__)
+
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 
 #if defined (__APPLE__)
 #  include <mach-o/dyld.h>
@@ -38,8 +41,12 @@
 #  define _YRT_NH_SIGNAL SIGPWR
 #endif
 
+#endif
+
 uint8_t _yrt_nh_marking = 0;
 uintptr_t _yrt_i_nh_globals = 0;
+
+#if !defined (__wasm__)
 
 // the state of the calling thread in the collector, 0 until it is registered
 static __thread uintptr_t __NH_SELF__ = 0;
@@ -58,6 +65,8 @@ static uint64_t __NH_TLS_NMODS__ = 0;
 
 static pthread_key_t __NH_THREAD_KEY__;
 static pthread_once_t __NH_THREAD_KEY_ONCE__ = PTHREAD_ONCE_INIT;
+
+#endif
 
 /*!
  * ====================================================================================================
@@ -114,6 +123,8 @@ uint8_t _yrt_i_nh_cas64 (uint64_t * p, uint64_t expected, uint64_t desired) {
 void _yrt_i_nh_fence (void) {
     __atomic_thread_fence (__ATOMIC_SEQ_CST);
 }
+
+#if !defined (__wasm__)
 
 /*!
  * ====================================================================================================
@@ -205,6 +216,8 @@ void _yrt_i_nh_futex_wake (uint32_t * p) {
 
 #endif
 
+#endif // !__wasm__
+
 void _yrt_i_nh_sleep_ns (uint64_t ns) {
     struct timespec ts = { .tv_sec = (time_t) (ns / 1000000000ULL), .tv_nsec = (long) (ns % 1000000000ULL) };
     while (nanosleep (&ts, &ts) != 0 && errno == EINTR) {}
@@ -215,6 +228,8 @@ uint64_t _yrt_i_nh_now_ns (void) {
     clock_gettime (CLOCK_MONOTONIC, &ts);
     return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
+
+#if !defined (__wasm__)
 
 /*!
  * ====================================================================================================
@@ -813,6 +828,8 @@ void _yrt_i_nh_data_segments (void) {
 }
 
 #endif
+
+#endif // !__wasm__
 
 void _yrt_i_nh_call_finalizer (void * fn, void * obj) {
     ((void (*) (void*, void*)) fn) (obj, NULL);
