@@ -7,11 +7,14 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdint.h>
+
+#if !defined (__wasm__)
+#  include <signal.h>
+#endif
 
 
 int __YRT_DEBUG__ = 0;
@@ -24,6 +27,8 @@ void _yrt_exit (int i) {
     _yrt_nh_exit ();
     exit (i);
 }
+
+#if !defined (__wasm__)
 
 // the seconds the trace of a segfault has to be printed in before the process aborts without it
 #define _YRT_CRASH_TIMEOUT 5
@@ -85,6 +90,13 @@ void _yrt_i_install_handler () {
     signal (SIGPIPE, SIG_IGN);
 }
 
+#else
+
+// WebAssembly has no signals: a fault traps, and the runtime running the module reports it
+void _yrt_i_install_handler () {}
+
+#endif
+
 void _yrt_init_runtime (int isDebug) {
     __YRT_DEBUG__ = isDebug;
 
@@ -106,7 +118,7 @@ void _yrt_force_debug (int act) {
 _yrt_slice_t _yrt_create_args_slice (int len, char ** argv) {
     _yrt_slice_t arr;
     arr.data = _yrt_i_gc_alloc (sizeof (_yrt_slice_t) * len);
-    arr.len = (unsigned long) len;
+    arr.len = (size_t) len;
     arr.blk_info = NULL;
 
     for (int i = 0 ; i < len ; i++) {
