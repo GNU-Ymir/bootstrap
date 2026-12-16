@@ -41,6 +41,17 @@ empty, and `copyThread` copies the block of each image the thread allocated, fou
 the image's pthread key in the thread specific data (`_yrt_i_nh_dynamic_tls`). The writable
 segments are those of every image dyld loaded.
 
+**On WebAssembly.** A program has a single thread, which runs the cycle itself with the program
+stopped: before an allocation once the live heap reached its trigger (`collectIfDue`), or in
+`_yrt_nh_collect`. No mutator runs from *M* to *G*, so no store needs a barrier (the stores of
+`rt/nidhogg/wasm.c` store and shade nothing), and a round does its work on the calling thread
+(`roundAlone`). The stack of WebAssembly is out of reach: the thread's stack roots are the slots of
+the frames brokkr links to the shadow stack, from `llvm_gc_root_chain`, and the frames it has in the
+linear memory, from `_yrt_i_nh_stack_pointer` to `__stack_high` (`scanAlone`); A1 holds as brokkr
+links every slot holding a pointer of a frame making a call. The writable segments are the data of
+the module, from `__global_base` to `__data_end`. The finalizers run once the cycle is over, in the
+same thread, an object staying queued, and so a root, while its finalizer runs (`runFinalizers`).
+
 **Colors during the marking of cycle *N*.** An object is *white* while unmarked, *grey* while marked
 and in a set of objects to scan (the mark stack of the collector, a grey buffer of a thread, a
 buffer handed over in `work`, a record of the copies), *black* while marked and not grey. An object

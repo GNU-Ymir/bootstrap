@@ -333,7 +333,8 @@ named `str_create` or `installHandler` either collides with the user's own C or,
 link order, silently answers a call meant for theirs. `static` is not an escape hatch for most of
 them — they are used across translation units — and hidden visibility does nothing in a static
 archive. `.github/scripts/check-symbols.sh` (the `symbols` CI job) runs `nm -g --defined-only` over
-every archive and fails on anything outside `_yrt_*`, `_Y*`, `__*`, `DW.ref.*` and `main`; run it
+every archive and fails on anything outside `_yrt_*`, `_Y*`, `__*`, `DW.ref.*`, `main` and the head of the shadow
+stack of WebAssembly, `llvm_gc_root_chain`; run it
 after touching `rt/`. MID-62 is what it exists to prevent: YMI-141 dropped the `_yrt_` prefix from
 76 helpers it took to be internal, one of which (`_yrt_exc_init`) gymir's
 `binding/binding/parser.yr` actually calls, and the breakage shipped in a patch release as a bare
@@ -410,6 +411,17 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
   A freed run of 8 pages or more is zeroed by giving the system pages it covers back
   (`releaseZeroed`: `MADV_DONTNEED` on Linux, a new `MAP_FIXED` mapping on macOS, whose
   `MADV_DONTNEED` keeps the content, and whose pages are 16KiB, twice the ones of the heap).
+- On WebAssembly (`#if WebAssembly`, wasm32-wasi, brokkr's `--target wasm32-wasip1`) a program has one
+  thread and nidhogg collects with it stopped: `rt/nidhogg/wasm.c` replaces the threaded parts of the
+  shim (no lock, no handshake signal, no thread of the collector, stores through the barrier that just
+  store), a cycle runs before an allocation once the heap reached its trigger (`collectIfDue`) or in
+  `_yrt_nh_collect`, a round works on the calling thread (`roundAlone`), and the finalizers run after
+  the cycle (`runFinalizers`). The roots of the stack are the shadow stack brokkr links from
+  `llvm_gc_root_chain` and the frames in the linear memory (`scanAlone`), the data segment those
+  of `__global_base` to `__data_end`. The words are `WORD` (`usize::size`) bytes, the page map two levels
+  for 32 bits, the chunks from `aligned_alloc` and never given back. The rt passes what Ymir types `usize`
+  as `size_t` and `uintptr_t`, never `uint64_t`, which a wasm call traps on; threads and futures
+  are refused with a panic, `fork` fails with `ENOSYS`, the stack traces are empty.
 - The segfault handler leaves the faulty thread out of the collector (`_yrt_nh_crash`: it
   allocates from `calloc` and never parks, the fault may have left a lock of the collector held)
   and aborts anyway after 5 seconds (`alarm`), if the trace cannot be resolved.

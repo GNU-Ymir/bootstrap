@@ -129,4 +129,6 @@ The stack of WebAssembly is out of reach of a scan, so a wasm function making a 
 entry block and popped at the returns, and an exception leaves the entries of the frames it unwinds on the chain, which every
 `catchpad` and `cleanuppad` takes back to the entry of its frame, or to the head it had on entry for a frame holding no
 pointer. brokkr builds the entries itself: the `shadow-stack` GC strategy of LLVM pops them in a `landingpad` the funclets
-of WebAssembly cannot have.
+of WebAssembly cannot have. The collector of midgard walks that chain, the frames of the linear memory and the data of the
+module, collecting in the single thread of the program with it stopped; a call traps on WebAssembly when the types of its
+callee differ, so the runtime calls pass their sizes as `usize`, the `size_t` of the C runtime.
