@@ -1,6 +1,7 @@
 #ifndef TYPES_H_
 #define TYPES_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*!
@@ -12,12 +13,12 @@
  */
 
 typedef struct _yrt_slice_blk_info_t {
-	uint64_t len;
-	uint64_t cap;
+	size_t len;
+	size_t cap;
 } _yrt_slice_blk_info_t;
 
 typedef struct _yrt_slice_t {
-    uint64_t len;
+    size_t len;
     void * data;
     _yrt_slice_blk_info_t * blk_info;
 } _yrt_slice_t;
@@ -31,8 +32,8 @@ typedef struct _yrt_slice_t {
  */
 
 typedef struct _yrt_dcopy_map_node_t {
-    unsigned long len;
-    unsigned long used;
+    size_t len;
+    size_t used;
     void** from;
     void** to;
 }  _yrt_dcopy_map_node_t ;
@@ -47,22 +48,22 @@ typedef struct _yrt_map_entry_t {
 typedef struct _yrt_map_info_t {
     uint8_t (*cmp) (uint8_t*, uint8_t*);
     uint64_t (*hash) (uint8_t*);
-    uint64_t keySize;
-    uint64_t valueSize;
+    size_t keySize;
+    size_t valueSize;
 } _yrt_map_info_t;
 
 typedef struct _yrt_map_content_t {
     _yrt_map_info_t * minfo;
     _yrt_map_entry_t ** entries;
-    uint64_t len;
-    uint64_t cap;
-    uint64_t loaded;
+    size_t len;
+    size_t cap;
+    size_t loaded;
 
     // Bump allocator used to carve entry nodes out of a shared block, instead of
     // one allocation per entry - see _map_entry_alloc in map.c
     uint8_t * slabCur;
     uint8_t * slabEnd;
-    uint64_t slabSize; // size in bytes of the slab slabCur/slabEnd currently point into
+    size_t slabSize; // size in bytes of the slab slabCur/slabEnd currently point into
 } _yrt_map_content_t;
 
 typedef struct _yrt_map_t {
@@ -72,7 +73,7 @@ typedef struct _yrt_map_t {
 typedef struct _yrt_map_iterator_t {
     _yrt_map_t * mp;
     _yrt_map_entry_t * current;
-    uint64_t rootIndex;
+    size_t rootIndex;
     uint8_t notEnd;
 } _yrt_map_iterator_t;
 
@@ -120,7 +121,7 @@ typedef struct _yrt_delegate_t {
 
 typedef struct _yrt_type_info {
     unsigned int id;
-    unsigned long long size;
+    size_t size;
     _yrt_slice_t inner;
     _yrt_slice_t name;
 }  _yrt_type_info;
@@ -162,14 +163,14 @@ enum _yrt_reflect_type {
 typedef struct _yrt_reflect_symbol_t {
     enum _yrt_reflect_type type;
     void* ptr;
-    uint64_t size;
+    size_t size;
     struct _yrt_slice_t name;
 } _yrt_reflect_symbol_t;
 
 
 typedef struct _yrt_reflect_debug_symbol_info_t {
     struct _yrt_slice_t file;
-    uint64_t line;
+    size_t line;
 } _yrt_reflect_debug_symbol_info_t;
 
 #endif // TYPES_H_

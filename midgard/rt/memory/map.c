@@ -46,11 +46,11 @@ void _yrt_map_empty (_yrt_map_t * mp, _yrt_map_info_t * info) {
  * with slabs growing geometrically (like a vector) instead of a single fixed size,
  * so a map with few entries does not over-allocate.
  */
-static uint8_t * _map_entry_alloc (_yrt_map_content_t * data, uint64_t nodeSize) {
-    uint64_t stride = (nodeSize + MAP_ENTRY_ALIGN - 1) & ~(MAP_ENTRY_ALIGN - 1);
+static uint8_t * _map_entry_alloc (_yrt_map_content_t * data, size_t nodeSize) {
+    size_t stride = (nodeSize + MAP_ENTRY_ALIGN - 1) & ~(MAP_ENTRY_ALIGN - 1);
 
-    if (data-> slabCur == NULL || (uint64_t) (data-> slabEnd - data-> slabCur) < stride) {
-        uint64_t slabSize = data-> slabSize == 0 ? stride * MAP_SLAB_INITIAL_ENTRIES : data-> slabSize * 2;
+    if (data-> slabCur == NULL || (size_t) (data-> slabEnd - data-> slabCur) < stride) {
+        size_t slabSize = data-> slabSize == 0 ? stride * MAP_SLAB_INITIAL_ENTRIES : data-> slabSize * 2;
         if (slabSize > MAP_SLAB_MAX_BYTES && stride <= MAP_SLAB_MAX_BYTES) {
             slabSize = MAP_SLAB_MAX_BYTES;
         }
@@ -96,7 +96,7 @@ void _yrt_map_insert (_yrt_map_t * mp, uint8_t * key, uint8_t * value) {
 }
 
 void _yrt_i_map_insert_no_resize (_yrt_map_t * mp, uint64_t hash, uint8_t * key, uint8_t * value) {
-    uint64_t index = MAP_BUCKET_INDEX (hash, mp-> data-> cap);
+    size_t index = MAP_BUCKET_INDEX (hash, mp-> data-> cap);
     if (mp-> data-> entries [index] != NULL) {
         _yrt_map_entry_t * entry = mp-> data-> entries [index];
         if (_yrt_i_map_entry_insert (mp-> data, entry, hash, key, value) == 1) {
@@ -130,7 +130,7 @@ uint8_t _yrt_i_map_entry_insert (_yrt_map_content_t * data, _yrt_map_entry_t * m
 
 void _yrt_i_map_create_entry (_yrt_map_content_t * data, _yrt_map_entry_t ** entry, uint64_t hash, uint8_t * key, uint8_t * value) {
     _yrt_map_info_t * minfo = data-> minfo;
-    uint64_t nodeSize = sizeof (_yrt_map_entry_t) + (minfo-> keySize + minfo-> valueSize);
+    size_t nodeSize = sizeof (_yrt_map_entry_t) + (minfo-> keySize + minfo-> valueSize);
     uint8_t * newEntry = _map_entry_alloc (data, nodeSize);
     uint8_t * keyEntry = newEntry + sizeof (_yrt_map_entry_t);
     uint8_t * valueEntry = keyEntry + minfo-> keySize;
@@ -151,7 +151,7 @@ void _yrt_map_erase (_yrt_map_t * mp, uint8_t * key) {
     }
 
     uint64_t hash = mp-> data-> minfo-> hash (key);
-    uint64_t index = MAP_BUCKET_INDEX (hash, mp-> data-> cap);
+    size_t index = MAP_BUCKET_INDEX (hash, mp-> data-> cap);
     if (mp-> data-> entries [index] == NULL) {
         return;
     }
@@ -192,7 +192,7 @@ uint8_t * _yrt_map_find (_yrt_map_t * mp, uint8_t * key) {
     }
 
     uint64_t hash = mp-> data-> minfo-> hash (key);
-    uint64_t index = MAP_BUCKET_INDEX (hash, mp-> data-> cap);
+    size_t index = MAP_BUCKET_INDEX (hash, mp-> data-> cap);
     if (mp-> data-> entries [index] == NULL) {
         return NULL;
     }
@@ -214,7 +214,7 @@ uint8_t * _yrt_i_map_find_entry (_yrt_map_entry_t * en, uint64_t hash, uint8_t *
     return _yrt_i_map_find_entry (en-> next, hash, key, minfo);
 }
 
-void _yrt_i_map_fit (_yrt_map_t * mp, uint64_t newSize) {
+void _yrt_i_map_fit (_yrt_map_t * mp, size_t newSize) {
     if (newSize == 0) {
         _yrt_map_empty (mp, mp-> data-> minfo);
         return;
@@ -239,7 +239,7 @@ void _yrt_i_map_fit (_yrt_map_t * mp, uint64_t newSize) {
 }
 
 void _yrt_i_map_copy_entries (_yrt_map_t * result, _yrt_map_t * old) {
-    for (uint64_t i = 0 ; i < old-> data-> cap ; i++) {
+    for (size_t i = 0 ; i < old-> data-> cap ; i++) {
         if (old-> data-> entries [i] != NULL) {
             _yrt_map_entry_t * head = old-> data-> entries [i];
             while (head != NULL) {
@@ -255,11 +255,11 @@ void _yrt_i_map_copy_entries (_yrt_map_t * result, _yrt_map_t * old) {
 }
 
 void _yrt_i_map_relink_entries (_yrt_map_t * result, _yrt_map_t * old) {
-    for (uint64_t i = 0 ; i < old-> data-> cap ; i++) {
+    for (size_t i = 0 ; i < old-> data-> cap ; i++) {
         _yrt_map_entry_t * head = old-> data-> entries [i];
         while (head != NULL) {
             _yrt_map_entry_t * next = head-> next;
-            uint64_t index = MAP_BUCKET_INDEX (head-> hash, result-> data-> cap);
+            size_t index = MAP_BUCKET_INDEX (head-> hash, result-> data-> cap);
 
             if (result-> data-> entries [index] == NULL) {
                 result-> data-> loaded += 1;
@@ -288,7 +288,7 @@ _yrt_map_iterator_t * _yrt_map_iter_begin (_yrt_map_t * mp) {
         return NULL;
     }
 
-    for (uint64_t i = 0 ; i < mp-> data-> cap ; i++) {
+    for (size_t i = 0 ; i < mp-> data-> cap ; i++) {
         if (mp-> data-> entries [i] != NULL) { // return the first allocated node found in the map
             _yrt_map_iterator_t * result = (_yrt_map_iterator_t*) _yrt_i_gc_alloc (sizeof (_yrt_map_iterator_t));
 
@@ -332,7 +332,7 @@ void _yrt_map_iter_next (_yrt_map_iterator_t * iter) {
     // in case of refit the size of the map might have changed
     // And we don't want the index to overflow
     if (iter-> rootIndex < iter-> mp-> data-> cap) {
-        for (uint64_t i = iter-> rootIndex + 1 ; i < iter-> mp-> data-> cap ; i++) {
+        for (size_t i = iter-> rootIndex + 1 ; i < iter-> mp-> data-> cap ; i++) {
             if (iter-> mp-> data-> entries [i] != NULL) {
                 iter-> rootIndex = i;
                 _yrt_i_gc_store_ptr ((void**) &(iter-> current), iter-> mp-> data-> entries [i]);
