@@ -45,14 +45,14 @@ static inline uint8_t _yrt_i_gc_marking (void) {
 /**
  * @returns: 'size' bytes of zeroed memory of the collector, that may hold pointers
  * */
-static inline void * _yrt_i_gc_alloc (uint64_t size) {
+static inline void * _yrt_i_gc_alloc (size_t size) {
     return _yrt_nh_alloc (size, 0);
 }
 
 /**
  * @returns: 'size' bytes of zeroed memory of the collector, holding no pointer: it is never scanned
  * */
-static inline void * _yrt_i_gc_alloc_atomic (uint64_t size) {
+static inline void * _yrt_i_gc_alloc_atomic (size_t size) {
     return _yrt_nh_alloc (size, NH_NOSCAN);
 }
 
@@ -60,7 +60,7 @@ static inline void * _yrt_i_gc_alloc_atomic (uint64_t size) {
  * Store the 'size' bytes at 'src' into the memory of the collector at 'dst', through the write
  * barrier
  * */
-static inline void _yrt_i_gc_store (void * dst, const void * src, uint64_t size) {
+static inline void _yrt_i_gc_store (void * dst, const void * src, size_t size) {
     _yrt_nh_store (dst, (void*) src, size);
 }
 
@@ -75,7 +75,7 @@ static inline void _yrt_i_gc_store_ptr (void ** slot, void * val) {
 /**
  * Zero the 'size' bytes at 'dst' of the memory of the collector, through the write barrier
  * */
-static inline void _yrt_i_gc_clear (void * dst, uint64_t size) {
+static inline void _yrt_i_gc_clear (void * dst, size_t size) {
     _yrt_nh_clear (dst, size);
 }
 
@@ -83,7 +83,7 @@ static inline void _yrt_i_gc_clear (void * dst, uint64_t size) {
  * Copy the 'size' bytes at 'src' into the new memory of the collector at 'dst', shading what they
  * point to as the new memory is never scanned while the collector marks
  * */
-static inline void _yrt_i_gc_copy_new (void * dst, const void * src, uint64_t size) {
+static inline void _yrt_i_gc_copy_new (void * dst, const void * src, size_t size) {
     if (_yrt_i_gc_marking ()) _yrt_nh_shade_range ((void*) src, size);
     memcpy (dst, src, size);
 }

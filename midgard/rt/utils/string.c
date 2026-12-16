@@ -42,7 +42,7 @@ _yrt_slice_t _yrt_i_str_create (const char * data) {
     return _yrt_i_str_create_len (data, strlen (data));
 }
 
-_yrt_slice_t _yrt_i_str_create_len (const char * data, uint64_t len) {
+_yrt_slice_t _yrt_i_str_create_len (const char * data, size_t len) {
     _yrt_slice_t ret;
     memset (&ret, 0, sizeof (_yrt_slice_t));
 
@@ -52,7 +52,7 @@ _yrt_slice_t _yrt_i_str_create_len (const char * data, uint64_t len) {
     return ret;
 }
 
-_yrt_slice_t _yrt_i_str_copy_len (const char *data, uint64_t len) {
+_yrt_slice_t _yrt_i_str_copy_len (const char *data, size_t len) {
     _yrt_slice_t result;
     _yrt_alloc_slice_no_set (&result, len, 1);
     memcpy (result.data, data, len);

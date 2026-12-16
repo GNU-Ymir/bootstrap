@@ -13,17 +13,17 @@ int _yrt_i_demangle_number (char * data, int * current);
 /**
  * Demangle the name of a symbol
  */
-_yrt_slice_t _yrt_i_demangle_symbol (char * data, uint64_t len);
+_yrt_slice_t _yrt_i_demangle_symbol (char * data, size_t len);
 
 /**
  * Demangle the name of a symbol
  */
-_yrt_slice_t _yrt_i_demangle_symbol_to_slice (char * data, uint64_t len);
+_yrt_slice_t _yrt_i_demangle_symbol_to_slice (char * data, size_t len);
 
 /**
  * Demangle the parameters of a function
  */
-_yrt_slice_t _yrt_demangle_function_parameters (char * data, uint64_t len);
+_yrt_slice_t _yrt_demangle_function_parameters (char * data, size_t len);
 
 /**
  * Mangle the name of a class 
