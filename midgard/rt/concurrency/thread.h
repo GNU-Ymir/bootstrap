@@ -276,9 +276,10 @@ void _yrt_i_atomic_init ();
 uint32_t _yrt_fork ();
 
 /**
- * pidfd_open(2), called through syscall since glibc before 2.36 has no wrapper
+ * pidfd_open(2) on Linux, called through syscall since glibc before 2.36 has no wrapper; on macOS, a kqueue watching
+ * the exit of `pid` (EVFILT_PROC, NOTE_EXIT), never inherited by a child
  * @returns: a descriptor, close-on-exec, that becomes readable once the process `pid` exits, -1 on failure
- *    (ENOSYS before Linux 5.3)
+ *    (ENOSYS before Linux 5.3, ESRCH on macOS if `pid` already exited)
  */
 int32_t _yrt_pidfd_open (uint32_t pid);
 
