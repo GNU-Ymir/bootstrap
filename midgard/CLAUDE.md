@@ -262,12 +262,16 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   `rand`, `stream`, `syntax`, `time`, `traits`, `unit`, `uuid`. `std::log` is the logging
   facility: library code reports through a named `Logger` rather than `println`, so the
   application picks the level and sinks. `std::concurrency::reactor` is the leaf side of async IO:
-  one epoll thread per process calls the waker of an async once its fd is ready (`register`, one-shot,
+  one thread per process calls the waker of an async once its fd is ready (`register`, one-shot,
   and the leaves `Readable`/`Writable`); an fd is deregistered before it is closed, which the `dispose`
-  of the pipes and sockets does. A pipe holds its fd in a `Descriptor`, which its leaves register under its
+  of the pipes and sockets does. The `Reactor` keeps the wakers and the generations, and polls through the
+  `Poller` of its system: `reactor/epoll.yr` (an eventfd waking it) on Linux, `reactor/kqueue.yr` (an
+  `EVFILT_USER` waking it, one `EV_DISPATCH` filter per direction, closing an fd dropping its filters, which
+  `arm` finds missing) on macOS, both modules attached and each empty on the other system. A pipe holds its fd in a `Descriptor`, which its leaves register under its
   lock and `take` empties under the same lock before deregistering, so that an async woken by a `dispose` on
   another thread cannot register the fd again before it is closed (MID-196). The pipes (`IPipe`/`OPipe`) and `SubProcess` read, write and wait as asyncs
-  over it (`wait` awaits a pidfd, `_yrt_pidfd_open`); their blocking forms carry a `Blocking` suffix and wait with
+  over it (`wait` awaits a descriptor readable once the child exits, `_yrt_pidfd_open`: a pidfd on Linux, a kqueue watching
+  `EVFILT_PROC`/`NOTE_EXIT` on macOS, which the reactor reads as any fd); their blocking forms carry a `Blocking` suffix and wait with
   `poll` on `EAGAIN`, so they block on a non-blocking pipe too. `TcpStream` sends and receives the same way
   (`MSG_DONTWAIT` on a socket left blocking, the timeouts applying to the blocking forms only), and `TcpListener`
   accepts on a non-blocking socket. The reactor keeps one waker per fd and direction, so one async at a time
@@ -276,7 +280,7 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   16, YMI-334), so `etc::c::poll::epoll_data_t` holds no 8-aligned member, keeping glibc's packed
   `epoll_event` at 12 bytes: its 64 bits are `words`, two `u32`.
   `std::fs::File` owns a `FileHandle`, the class async code holds: its async reads and writes run their
-  `Blocking` form on a thread of their own (epoll refuses regular files), and `close` marks it closed at once,
+  `Blocking` form on a thread of their own (epoll refuses regular files, kqueue reports them always ready), and `close` marks it closed at once,
   the stream being closed by the last operation in flight.
   `std::collection` adds no slice or map type: its `slice`
   and `map` modules are functions over the builtin ones (a set is `[K => ()]`), next to `Ring`,
