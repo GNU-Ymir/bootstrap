@@ -1,0 +1,222 @@
+/**
+ * @Authors: Emile Cadorel
+ * @License: GPLv3
+ */
+
+in macho_image;
+
+use etc::runtime::macho::{load_command, mach_header_64, macho_symbol, nlist_64, section_64, segment_command_64, symtab_command, uuid_command};
+
+use std::fs;
+use std::algorithm::sorting;
+
+pub def MH_MAGIC_64 = 0xfeedfacfu32;
+
+pub def LC_SYMTAB = 0x2u32;
+pub def LC_SEGMENT_64 = 0x19u32;
+pub def LC_UUID = 0x1bu32;
+
+pub def N_STAB = 0xe0u8;
+pub def N_TYPE = 0x0eu8;
+pub def N_SECT = 0x0eu8;
+
+pub def S_ATTR_PURE_INSTRUCTIONS = 0x80000000u32;
+pub def S_ATTR_SOME_INSTRUCTIONS = 0x400u32;
+
+/**
+ * The parts of a 64-bit Mach-O file a stack trace reads: the uuid the linker gave it, which its dSYM carries too, and
+ * the symbols it defines in its sections
+ */
+@final
+pub class MachOImage {
+
+    let _uuid: [u8];
+
+    // sorted by address
+    let _symbols: [MachOSymbol];
+
+    pub self (uuid: [u8], symbols: [MachOSymbol])
+        with _uuid = uuid
+        , _symbols = symbols
+    {}
+
+    /**
+     * @returns: the uuid of the image, empty if it has none
+     */
+    pub fn getUuid(self)-> [u8] {
+        self._uuid
+    }
+
+    /**
+     * @returns: the symbols the image defines in its sections, sorted by address
+     */
+    pub fn getSymbols(self)-> [MachOSymbol] {
+        self._symbols
+    }
+}
+
+/**
+ * Read the Mach-O file at `path`
+ * @returns: the image, with no uuid nor symbol if the file cannot be read or is not a 64-bit Mach-O of the byte order of the process
+ */
+pub fn readMachO(path: [c8])-> &MachOImage {
+    let dmut file = File::open(Path(path), read-> true);
+    return parseMachO(file:.readBytesAll());
+} catch {
+    FsError() => {
+        return copy MachOImage([], []);
+    }
+}
+
+/**
+ * Read the uuid of the Mach-O file at `path`, from its header and load commands only
+ * @returns: the uuid, empty if the file cannot be read, is not a 64-bit Mach-O or has no uuid
+ */
+pub fn readMachOUuid(path: [c8])-> [u8] {
+    let dmut file = File::open(Path(path), read-> true);
+    let dmut header = copy [0u8 ; cast!usize(MachHeader64::size)];
+    let head = file:.readRaw(alias header);
+    if head.len != cast!usize(MachHeader64::size) {
+        return [];
+    }
+
+    let cmds = unsafe { cast!usize ((cast!{*MachHeader64} (cast!{*void} (head.ptr)))[0].sizeofcmds) };
+    let dmut rest = copy [0u8 ; cmds];
+    let tail = file:.readRaw(alias rest);
+
+    return parseMachO(head ~ tail, symbols-> false).getUuid();
+} catch {
+    FsError() => {
+        return [];
+    }
+}
+
+/**
+ * Parse the content of a Mach-O file
+ * @params:
+ *    - content: the bytes of the file, or its header and load commands when `symbols` is false
+ *    - symbols: false to read the uuid alone
+ * @returns: the image, an image with no uuid nor symbol if `content` is not a 64-bit Mach-O of the byte order of the process
+ */
+pub fn parseMachO(content: [u8], symbols: bool = true)-> &MachOImage {
+    if content.len < cast!usize(MachHeader64::size) {
+        return copy MachOImage([], []);
+    }
+
+    unsafe {
+        let hdr = (cast!{*MachHeader64} (cast!{*void} (content.ptr)))[0];
+        if hdr.magic != MH_MAGIC_64 {
+            return copy MachOImage([], []);
+        }
+
+        let mut uuid: [u8] = [];
+        let mut sections: [(usize, usize, bool)] = [];
+        let mut symtab = SymtabCommand();
+
+        let mut off = cast!usize(MachHeader64::size);
+        for _ in 0u32 .. hdr.ncmds {
+            if !fits(content, off, cast!usize(LoadCommand::size)) break;
+
+            let lc = (cast!{*LoadCommand} (cast!{*void} (content.ptr + off)))[0];
+            let size = cast!usize(lc.cmdsize);
+            if size < cast!usize(LoadCommand::size) || !fits(content, off, size) break;
+
+            if lc.cmd == LC_UUID && size >= cast!usize(UuidCommand::size) {
+                let cmd = (cast!{*UuidCommand} (cast!{*void} (content.ptr + off)))[0];
+                uuid = copy [cmd.uuid[i] for i in 0us .. 16us];
+            } else if lc.cmd == LC_SYMTAB && size >= cast!usize(SymtabCommand::size) {
+                symtab = (cast!{*SymtabCommand} (cast!{*void} (content.ptr + off)))[0];
+            } else if lc.cmd == LC_SEGMENT_64 && size >= cast!usize(SegmentCommand64::size) {
+                let seg = (cast!{*SegmentCommand64} (cast!{*void} (content.ptr + off)))[0];
+                let nb = cast!usize(seg.nsects);
+                if cast!usize(SegmentCommand64::size) + nb * cast!usize(Section64::size) <= size {
+                    let sects = cast!{*Section64} (cast!{*void} (content.ptr + off + cast!usize(SegmentCommand64::size)));
+                    for i in 0us .. nb {
+                        let s = sects[i];
+                        let code = (s.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0u32;
+                        sections ~= [(cast!usize(s.addr), cast!usize(s.addr + s.size), code)];
+                    }
+                }
+            }
+
+            off += size;
+        }
+
+        if !symbols {
+            return copy MachOImage(uuid, []);
+        }
+
+        return copy MachOImage(uuid, readSymbols(content, symtab, sections));
+    }
+}
+
+/**
+ * @returns: true if `size` bytes starting at `off` are in `content`
+ */
+fn fits(content: [u8], off: usize, size: usize)-> bool {
+    off <= content.len && size <= content.len - off
+}
+
+/**
+ * @returns: the name at `strx` in the string table `strs`, without the underscore leading the C names
+ */
+fn nameAt(strs: [u8], strx: usize)-> [c8] {
+    let mut end = strx;
+    while end < strs.len && strs[end] != 0u8 {
+        end += 1us;
+    }
+
+    let start = if end > strx && strs[strx] == 95u8 { strx + 1us } else { strx }; // '_'
+    copy [cast!c8(strs[j]) for j in start .. end]
+}
+
+/**
+ * Read the symbols of the symbol table `symtab` defined in one of `sections`, the start, end and kind of each section
+ * @returns: the symbols, sorted by address
+ */
+@unsafe
+fn readSymbols(content: [u8], symtab: SymtabCommand, sections: [(usize, usize, bool)])-> [MachOSymbol] {
+    let symoff = cast!usize(symtab.symoff), nsyms = cast!usize(symtab.nsyms);
+    let stroff = cast!usize(symtab.stroff), strsize = cast!usize(symtab.strsize);
+    if !fits(content, symoff, nsyms * cast!usize(Nlist64::size)) || !fits(content, stroff, strsize) {
+        return [];
+    }
+
+    let syms = cast!{*Nlist64} (cast!{*void} (content.ptr + symoff));
+    let strs = content[stroff .. stroff + strsize];
+
+    let dmut found: [MachOSymbol] = [];
+    for i in 0us .. nsyms {
+        let s = syms[i];
+        let sect = cast!usize(s.n_sect);
+        if (s.n_type & N_STAB) != 0u8 || (s.n_type & N_TYPE) != N_SECT || sect == 0us || sect > sections.len {
+            continue;
+        }
+
+        let strx = cast!usize(s.n_strx);
+        if strx >= strs.len continue;
+
+        let (_, end, code) = sections[sect - 1us];
+
+        // the size is the end of its section until the sizes are computed
+        found ~= copy [MachOSymbol(nameAt(strs, strx), cast!usize(s.n_value), end, code)];
+    }
+
+    sort(alias found, |a, b| => { a.addr < b.addr });
+
+    let mut next = usize::max, mut following = usize::max;
+    let mut i = found.len;
+    while i > 0us {
+        i -= 1us;
+        let s = found[i];
+        if following != s.addr {
+            next = following;
+        }
+
+        following = s.addr;
+        let end = if next < s.size { next } else { s.size };
+        found[i] = MachOSymbol(s.name, s.addr, if end > s.addr { end - s.addr } else { 0us }, s.code);
+    }
+
+    found
+}
