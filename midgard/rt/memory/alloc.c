@@ -10,7 +10,7 @@
 size_t _yrt_i_next_pow2 (size_t x) {
 	if (x == 1) return 1;
 	else {
-		return 1 << (64 - __builtin_clzl (x - 1));
+		return (size_t) 1 << (64 - __builtin_clzll ((unsigned long long) (x - 1)));
 	}
 }
 
