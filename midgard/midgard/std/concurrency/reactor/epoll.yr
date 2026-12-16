@@ -1,0 +1,144 @@
+in epoll;
+
+#if OSX
+#else
+use etc::c::{poll, socket};
+use etc::runtime::errno;
+
+use std::concurrency::reactor::ready;
+
+/**
+ * The poller of the reactor on Linux: an epoll set, woken by an eventfd. A descriptor is one entry of the set, armed
+ * one-shot for its directions, whose data carries the descriptor in its low word and its generation in its high one.
+ * A `wait` runs on the thread of the reactor, every other call under its lock.
+ */
+@final
+pub class Poller {
+
+    let mut _epoll: i32 = -1;
+
+    let mut _event: i32 = -1;
+
+    let dmut _events: [epoll_event] = copy [epoll_event (); 64us];
+
+    pub self () {}
+
+    /**
+     * Create the epoll set and the eventfd waking it, if they do not exist
+     * @returns: false if they could not be created
+     */
+    pub fn open (mut self)-> bool {
+        if self._epoll >= 0 return true;
+
+        let epfd = epoll_create1 (EPOLL_CLOEXEC);
+        if epfd < 0 return false;
+
+        let evfd = eventfd (0u32, EFD_CLOEXEC | EFD_NONBLOCK);
+        if evfd < 0 {
+            socket::close (epfd);
+            return false;
+        }
+
+        let ev = epoll_event (events-> EPOLLIN, data-> tag (evfd, 0u32));
+        if epoll_ctl (epfd, EPOLL_CTL_ADD, evfd, &ev) != 0 {
+            socket::close (evfd);
+            socket::close (epfd);
+            return false;
+        }
+
+        self._epoll = epfd;
+        self._event = evfd;
+        true
+    }
+
+    /**
+     * Close the epoll set and the eventfd
+     */
+    pub fn close (mut self) {
+        socket::close (self._epoll);
+        socket::close (self._event);
+        self._epoll = -1;
+        self._event = -1;
+    }
+
+    /**
+     * Make the `wait` in progress return, and every later one until `close`
+     */
+    pub fn wake (self) {
+        let one = 1u64;
+        socket::write (self._event, cast!{*void} (&one), 8us);
+    }
+
+    /**
+     * Add `fd` to the set, armed for the directions given, under the generation `gen`
+     * @returns: false if epoll refused it
+     */
+    pub fn add (mut self, fd: i32, reader: bool, writer: bool, gen: u32)-> bool {
+        let ev = epoll_event (events-> mask (reader, writer) | EPOLLONESHOT, data-> tag (fd, gen));
+        if epoll_ctl (self._epoll, EPOLL_CTL_ADD, fd, &ev) == 0 return true;
+        if errno () != ErrnoValue::EEXIST return false;
+
+        epoll_ctl (self._epoll, EPOLL_CTL_MOD, fd, &ev) == 0
+    }
+
+    /**
+     * Arm `fd` again, for the directions given only
+     * @returns: false if epoll refused it, `fd` being closed or no longer in the set
+     */
+    pub fn arm (mut self, fd: i32, reader: bool, writer: bool, gen: u32)-> bool {
+        let ev = epoll_event (events-> mask (reader, writer) | EPOLLONESHOT, data-> tag (fd, gen));
+        epoll_ctl (self._epoll, EPOLL_CTL_MOD, fd, &ev) == 0
+    }
+
+    /**
+     * Remove `fd` from the set
+     */
+    pub fn remove (mut self, fd: i32) {
+        let ev = epoll_event ();
+        epoll_ctl (self._epoll, EPOLL_CTL_DEL, fd, &ev);
+    }
+
+    /**
+     * Wait for the descriptors of the set to be ready, or for `wake`
+     * @returns: the events of the descriptors, empty if it was interrupted or woken, none if epoll failed
+     */
+    pub fn wait (mut self)-> [Ready]? {
+        let n = epoll_wait (self._epoll, self._events.ptr, cast!i32 (self._events.len), -1);
+        if n < 0 {
+            if errno () == ErrnoValue::EINTR return []?; // a handshake of the collector
+            return none;
+        }
+
+        let mut res: [Ready] = [];
+        for i in 0us .. cast!usize (n) {
+            let ev = self._events [i];
+            if ev.data.fd == self._event continue;
+
+            let failed = (ev.events & (EPOLLERR | EPOLLHUP)) != 0u32;
+            res ~= [Ready (ev.data.fd,
+                           ev.data.words._1,
+                           reader-> failed || (ev.events & (EPOLLIN | EPOLLRDHUP)) != 0u32,
+                           writer-> failed || (ev.events & EPOLLOUT) != 0u32)];
+        }
+
+        res?
+    }
+
+}
+
+/**
+ * @returns: the epoll mask of the directions given
+ */
+fn mask (reader: bool, writer: bool)-> u32 {
+    let r = if reader { EPOLLIN | EPOLLRDHUP } else { 0u32 };
+    let w = if writer { EPOLLOUT } else { 0u32 };
+    r | w
+}
+
+/**
+ * @returns: the data of an event of `fd`, under the generation `gen`: `fd` in its low word, `gen` in its high one
+ */
+fn tag (fd: i32, gen: u32)-> epoll_data_t {
+    epoll_data_t::ofU64 (cast!u64 (cast!u32 (fd)) | (cast!u64 (gen) << 32u64))
+}
+#end
