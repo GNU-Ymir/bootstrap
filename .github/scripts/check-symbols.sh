@@ -18,6 +18,7 @@
 #   __        the compiler/ABI reserved namespace (__gyc_personality_v0, __YRT_DEBUG__, ...)
 #   DW.ref.   unwind-table references, compiler-generated
 #   main      the entry point the compiler synthesizes into the -funittest archive
+#   llvm_gc_root_chain  the head of the shadow stack of WebAssembly, named as LLVM names it, weak
 
 set -uo pipefail
 
@@ -43,7 +44,7 @@ for archive in "${ARCHIVES[@]}"; do
     # undefined (a symbol this archive *calls*, whose name is somebody else's problem).
     bad="$(nm -g --defined-only "$archive" \
                | awk '$2 ~ /^[A-TV-Z]$/ { print $3 }' \
-               | grep -vE '^(_Y|_yrt_|__|DW\.ref\.|main$)' \
+               | grep -vE '^(_Y|_yrt_|__|DW\.ref\.|main$|llvm_gc_root_chain$)' \
                | sort -u)"
 
     if [ -n "$bad" ]; then
