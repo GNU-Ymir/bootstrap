@@ -1,0 +1,175 @@
+in shadow_stack;
+
+use brokkr::llvm;
+
+use std::conv;
+
+// The head of the shadow stack, the entry of the innermost frame, named as LLVM's shadow-stack GC names it
+def ROOT_CHAIN = "llvm_gc_root_chain";
+
+/**
+ * Links a WebAssembly function to the shadow stack the collector walks, its stack being out of reach of a scan.
+ * The entry of a frame is laid out as the one of LLVM's shadow-stack GC: the next entry, the frame map
+ * `{ i32 NumRoots, i32 NumMeta }`, then the slots holding a pointer, NumRoots words to scan, NumMeta being 0.
+ */
+pub class ShadowStack {
+
+    prv {
+        let _gen: &Generator;
+
+        let _target: &Target;
+
+        let _fn: LLVMValueRef;
+    }
+
+    /**
+     * @params:
+     *    - gen: the generator of the module
+     *    - fn_: a function whose body is lowered
+     */
+    pub self (gen: &Generator, tgt: &Target, fn_: LLVMValueRef)
+        with _gen = gen
+        , _target = tgt
+        , _fn = fn_
+    {}
+
+    /**
+     * Push the entry of the function on entry, its slots holding a pointer moving into it, pop it at its returns,
+     * and make its pads take the chain back to it, an exception leaving there the entries of the frames it unwound.
+     * A function making no call meets no collection, and is left as it is.
+     */
+    pub fn link(self) {
+        let entryBlock = LLVMGetEntryBasicBlock(self._fn);
+        let roots = self.roots(entryBlock);
+        let mut rets: [LLVMValueRef] = [];
+        let mut pads: [LLVMValueRef] = [];
+        let mut calls = false;
+        let mut bb = entryBlock;
+        while bb != null {
+            let mut i = LLVMGetFirstInstruction(bb);
+            while i != null {
+                if LLVMIsAReturnInst(i) != null {
+                    rets ~= [i];
+                } else if LLVMIsAFuncletPadInst(i) != null {
+                    pads ~= [i];
+                } else if (LLVMIsACallInst(i) != null && LLVMIsAIntrinsicInst(i) == null) || LLVMIsAInvokeInst(i) != null {
+                    calls = true;
+                }
+
+                i = LLVMGetNextInstruction(i);
+            }
+
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+
+        if !calls || (roots.len == 0us && pads.len == 0us) {
+            return;
+        }
+
+        let chain = self.chain();
+        let b = LLVMCreateBuilderInContext(self._gen.llvmContext);
+        LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(entryBlock));
+        let top = if roots.len == 0us {
+            LLVMBuildLoad2(b, self.pointerType(), chain, "gc_head".toStringZ())
+        } else {
+            self.push(b, chain, roots)
+        };
+
+        if roots.len != 0us {
+            for r in rets {
+                LLVMPositionBuilderBefore(b, r);
+                let next = LLVMBuildLoad2(b, self.pointerType(), top, "gc_next".toStringZ());
+                LLVMBuildStore(b, next, chain);
+            }
+        }
+
+        for p in pads {
+            LLVMPositionBuilderBefore(b, LLVMGetNextInstruction(p));
+            LLVMBuildStore(b, top, chain);
+        }
+
+        LLVMDisposeBuilder(b);
+    }
+
+    /**
+     * @returns: the stack slots of the entry block holding a pointer
+     */
+    fn roots(self, entryBlock: LLVMBasicBlockRef)-> [LLVMValueRef] {
+        let mut res: [LLVMValueRef] = [];
+        let mut i = LLVMGetFirstInstruction(entryBlock);
+        while i != null {
+            if LLVMIsAAllocaInst(i) != null && self._gen.holdsPointer(LLVMGetAllocatedType(i)) {
+                res ~= [i];
+            }
+
+            i = LLVMGetNextInstruction(i);
+        }
+
+        res
+    }
+
+    /**
+     * Build the entry of the frame, zeroed, push it on the chain, and move `roots` into it, erasing their slots
+     * @returns: the entry
+     */
+    fn push(self, b: LLVMBuilderRef, chain: LLVMValueRef, roots: [LLVMValueRef])-> LLVMValueRef {
+        let ctx = self._gen.llvmContext;
+        let ptr = self.pointerType();
+        let fields = copy [ptr, ptr] ~ copy [LLVMGetAllocatedType(r) for r in roots];
+        let t = LLVMStructTypeInContext(ctx, fields.ptr, cast!u32(fields.len), 0i32);
+        let entry = LLVMBuildAlloca(b, t, "gc_frame".toStringZ());
+        let size = LLVMConstInt(LLVMIntTypeInContext(ctx, self._target.pointerBits()), self._target.sizeOf(t), 0i32);
+        LLVMBuildMemSet(b, entry, LLVMConstInt(LLVMIntTypeInContext(ctx, 8u32), 0u64, 0i32), size, self._target.alignOf(t));
+
+        LLVMBuildStore(b, LLVMBuildLoad2(b, ptr, chain, "gc_head".toStringZ()), entry);
+        LLVMBuildStore(b, self.frameMap(t), LLVMBuildStructGEP2(b, t, entry, 1u32, "gc_map".toStringZ()));
+        LLVMBuildStore(b, entry, chain);
+
+        let fieldsOf = copy [LLVMBuildStructGEP2(b, t, entry, cast!u32(i) + 2u32, "".toStringZ()) for i in 0us .. roots.len];
+        for i, r in roots {
+            let mut len = 0us;
+            let name = copy unsafe { LLVMGetValueName2(r, alias &len).fromStringZ() };
+            LLVMReplaceAllUsesWith(r, fieldsOf[i]);
+            LLVMInstructionEraseFromParent(r);
+            LLVMSetValueName2(fieldsOf[i], name.ptr, name.len);
+        }
+
+        entry
+    }
+
+    /**
+     * @returns: the constant frame map of an entry of the type `t`, its roots counted as the words after the map
+     */
+    fn frameMap(self, t: LLVMTypeRef)-> LLVMValueRef {
+        let ctx = self._gen.llvmContext;
+        let i32t = LLVMIntTypeInContext(ctx, 32u32);
+        let word = cast!u64(self._target.pointerBits() / 8u32);
+        let values = copy [LLVMConstInt(i32t, (self._target.sizeOf(t) - 2u64 * word) / word, 0i32), LLVMConstInt(i32t, 0u64, 0i32)];
+        let init = LLVMConstStructInContext(ctx, values.ptr, 2u32, 0i32);
+        let g = LLVMAddGlobal(self._gen.llvmModule, LLVMTypeOf(init), "gc_map".toStringZ());
+        LLVMSetInitializer(g, init);
+        LLVMSetGlobalConstant(g, 1i32);
+        LLVMSetLinkage(g, Linkage::PRIVATE);
+        g
+    }
+
+    /**
+     * @returns: the head of the shadow stack, defined by every module using it
+     */
+    fn chain(self)-> LLVMValueRef {
+        let name = ROOT_CHAIN.toStringZ();
+        let g = LLVMGetNamedGlobal(self._gen.llvmModule, name);
+        if g != null {
+            return g;
+        }
+
+        let res = LLVMAddGlobal(self._gen.llvmModule, self.pointerType(), name);
+        LLVMSetInitializer(res, LLVMConstNull(self.pointerType()));
+        LLVMSetLinkage(res, Linkage::LINK_ONCE_ANY);
+        res
+    }
+
+    fn pointerType(self)-> LLVMTypeRef {
+        LLVMPointerTypeInContext(self._gen.llvmContext, 0u32)
+    }
+}
