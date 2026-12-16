@@ -22,6 +22,13 @@
 
 int __YRT_MAXIMUM_TRACE_LEN__ = 128;
 
+// the frames under the program at the bottom of a trace: the runtime and the C entry, then libc's or dyld's
+#if defined (__APPLE__)
+#define _YRT_TRACE_BOTTOM 3
+#else
+#define _YRT_TRACE_BOTTOM 5
+#endif
+
 #if defined (__APPLE__)
 static pthread_mutex_t __YRT_STACK_TRACE_MUTEX__ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 #else
@@ -81,7 +88,8 @@ _yrt_slice_t _yrt_exc_resolve_stack_trace (_yrt_slice_t syms) {
 #endif
     result = _yrt_i_str_create ("╭  Stack trace :");
 
-    for (uint32_t i = 2 ; i < syms.len - 5 ; i++) {
+    uint64_t end = syms.len > _YRT_TRACE_BOTTOM ? syms.len - _YRT_TRACE_BOTTOM : 0;
+    for (uint32_t i = 2 ; i < end ; i++) {
         void * sym = ((void**) syms.data)[i];
         char filename [245];
 #if defined (__APPLE__)
@@ -113,7 +121,7 @@ _yrt_slice_t _yrt_exc_resolve_stack_trace (_yrt_slice_t syms) {
         }
 
 #if defined (__APPLE__)
-        // a Mach-O image has no ELF symbol table, its exported symbols name the function
+        // a function of no Ymir symbol, or of an image no longer on the disk (the shared cache), takes the name dyld gives
         if (ref_sym.type != FUNCTION && found && info.dli_sname != NULL) {
             ref_sym.type = FUNCTION;
             ref_sym.name.data = (void*) info.dli_sname;
