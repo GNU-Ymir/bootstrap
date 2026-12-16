@@ -1,6 +1,7 @@
 /**
- * This module implements the IO reactor: a thread waiting on an epoll set, that calls the waker of an async once the
- * file descriptor it waits on is ready. It is the leaf side of async IO, independent of whatever drives the async.
+ * This module implements the IO reactor: a thread waiting on the poller of the system, an epoll set on Linux and a
+ * kqueue on macOS, that calls the waker of an async once the file descriptor it waits on is ready. It is the leaf
+ * side of async IO, independent of whatever drives the async.
  * The process has one reactor, behind `register` and `deregister`, whose thread is started on the first registration.
  * A registration is one-shot: once the descriptor is ready, its waker is called once and the registration ends, so a
  * leaf registers again whenever its next try would block. Nothing busy waits: a descriptor never ready keeps its
@@ -36,15 +37,25 @@
  */
 in reactor;
 
-use etc::c::{poll, process, socket};
-use etc::runtime::errno;
+mod ::ready;
+mod ::epoll; // empty on macOS
+mod ::kqueue; // empty on Linux
+
+use etc::c::process;
+
+use reactor::ready;
+#if OSX
+use reactor::kqueue;
+#else
+use reactor::epoll;
+#end
 
 /**
  * The direction a registration waits for
  */
 pub enum Interest : u32
-| READ  = 1u32 // EPOLLIN
-| WRITE = 4u32; // EPOLLOUT
+| READ  = 1u32
+| WRITE = 4u32;
 
 /**
  * True on the thread of a reactor
@@ -52,22 +63,17 @@ pub enum Interest : u32
 @thread
 lazy mut __IN_REACTOR__ : bool = false;
 
-// the most events a reactor takes from one epoll_wait
-def MAX_EVENTS = 64us;
-
 /**
- * A thread waiting on an epoll set, calling the waker of each registration once its file descriptor is ready.
- * Reading and writing on a descriptor are two registrations, merged into one epoll mask for the descriptor.
- * The epoll set, the eventfd stopping it, and the thread are created on the first registration.
- * The event of a descriptor carries a generation along with it, so an event of a descriptor deregistered meanwhile,
+ * A thread waiting on the poller of the system, an epoll set on Linux and a kqueue on macOS, calling the waker of each
+ * registration once its file descriptor is ready. Reading and writing on a descriptor are two registrations, armed
+ * together in the poller. The poller and the thread are created on the first registration.
+ * The events of a descriptor carry a generation along with them, so an event of a descriptor deregistered meanwhile,
  * whose number may have been reused, wakes nothing.
  */
 @final
 pub class Reactor {
 
-    let mut _epoll: i32 = -1;
-
-    let mut _event: i32 = -1;
+    let dmut _poller: &Poller = copy Poller ();
 
     let mut _thread: (future-> void)? = none;
 
@@ -79,7 +85,7 @@ pub class Reactor {
 
     let dmut _writers: [i32 => (dg ()-> void)] = copy [];
 
-    // the descriptors in the epoll set, with the generation their events carry
+    // the descriptors in the poller, with the generation their events carry
     let dmut _known: [i32 => u32] = copy [];
 
     let mut _generation: u32 = 0u32;
@@ -89,8 +95,8 @@ pub class Reactor {
     /**
      * Call `waker` once, from the thread of the reactor, when `fd` is ready for `interest`, or has an error or was hung
      * up. A registration for a direction `fd` already has replaces it, its waker never being called.
-     * The waker is called at once if `fd` cannot be watched, a regular file or a closed descriptor, so that the leaf
-     * registering it finds why on its next try.
+     * The waker is called at once if `fd` cannot be watched, a closed descriptor or a regular file on Linux, so that
+     * the leaf registering it finds why on its next try.
      * @params:
      *    - fd: an open file descriptor, deregistered before it is closed
      *    - interest: the direction to wait for
@@ -141,8 +147,7 @@ pub class Reactor {
             wakers = self:.take (fd, true, true);
             if fd in self._known {
                 self._known:.remove (fd);
-                let ev = epoll_event ();
-                epoll_ctl (self._epoll, EPOLL_CTL_DEL, fd, &ev);
+                self._poller:.remove (fd);
             }
         }
 
@@ -152,7 +157,7 @@ pub class Reactor {
     }
 
     /**
-     * Stop the thread, close the epoll set, and call the waker of every registration left.
+     * Stop the thread, close the poller, and call the waker of every registration left.
      * A later registration starts the reactor again.
      * @info: does nothing from the thread of a reactor, nor in a process forked from the one that started it
      */
@@ -163,9 +168,7 @@ pub class Reactor {
             self._stopping = true;
             thread = self._thread;
             self._thread = none;
-
-            let one = 1u64;
-            socket::write (self._event, cast!{*void} (&one), 8us);
+            self._poller.wake ();
         }
 
         if let Ok (t) = thread {
@@ -179,10 +182,7 @@ pub class Reactor {
             }
 
             self._known = copy [];
-            socket::close (self._epoll);
-            socket::close (self._event);
-            self._epoll = -1;
-            self._event = -1;
+            self._poller:.close ();
             self._stopping = false;
         }
 
@@ -202,32 +202,12 @@ pub class Reactor {
     }
 
     /**
-     * Create the epoll set and the eventfd if they do not exist, and start the thread if it is not running; the lock
-     * is held
-     * @returns: false if the epoll set or the eventfd could not be created
+     * Open the poller if it is not, and start the thread if it is not running; the lock is held
+     * @returns: false if the poller could not be opened
      */
     fn start (mut self)-> bool {
         if self._thread.hasValue return true;
-        if self._epoll < 0 {
-            let epfd = epoll_create1 (EPOLL_CLOEXEC);
-            if epfd < 0 return false;
-
-            let evfd = eventfd (0u32, EFD_CLOEXEC | EFD_NONBLOCK);
-            if evfd < 0 {
-                socket::close (epfd);
-                return false;
-            }
-
-            let ev = epoll_event (events-> EPOLLIN, data-> tag (evfd, 0u32));
-            if epoll_ctl (epfd, EPOLL_CTL_ADD, evfd, &ev) != 0 {
-                socket::close (evfd);
-                socket::close (epfd);
-                return false;
-            }
-
-            self._epoll = epfd;
-            self._event = evfd;
-        }
+        if !self._poller:.open () return false;
 
         self._pid = getpid ();
         self._thread = (spawn self:.serve ())?;
@@ -235,42 +215,29 @@ pub class Reactor {
     }
 
     /**
-     * @returns: the epoll mask of the registrations of `fd`, 0 if it has none; the lock is held
-     */
-    fn mask (self, fd: i32)-> u32 {
-        let r = if fd in self._readers { EPOLLIN | EPOLLRDHUP } else { 0u32 };
-        let w = if fd in self._writers { EPOLLOUT } else { 0u32 };
-        r | w
-    }
-
-    /**
-     * Arm `fd`, in the epoll set, for the directions it has a registration for; the lock is held
-     * @returns: false if epoll refused it, `fd` being closed or no longer in the set
+     * Arm `fd`, in the poller, for the directions it has a registration for; the lock is held
+     * @returns: false if the poller refused it, `fd` being closed or no longer in it
      */
     fn arm (mut self, fd: i32)-> bool {
-        let m = self.mask (fd);
-        if m == 0u32 return true;
+        let reader = fd in self._readers;
+        let writer = fd in self._writers;
+        if !reader && !writer return true;
 
         if let Ok (gen) = self._known [fd] {
-            let ev = epoll_event (events-> m | EPOLLONESHOT, data-> tag (fd, gen));
-            return epoll_ctl (self._epoll, EPOLL_CTL_MOD, fd, &ev) == 0;
+            return self._poller:.arm (fd, reader, writer, gen);
         }
 
         false
     }
 
     /**
-     * Add `fd` to the epoll set, armed for the directions it has a registration for, under a new generation; the
-     * lock is held
-     * @returns: false if epoll refused it
+     * Add `fd` to the poller, armed for the directions it has a registration for, under a new generation; the lock is
+     * held
+     * @returns: false if the poller refused it
      */
     fn add (mut self, fd: i32)-> bool {
         self._generation += 1u32;
-        let ev = epoll_event (events-> self.mask (fd) | EPOLLONESHOT, data-> tag (fd, self._generation));
-        if epoll_ctl (self._epoll, EPOLL_CTL_ADD, fd, &ev) == 0 return true;
-        if errno () != ErrnoValue::EEXIST return false;
-
-        epoll_ctl (self._epoll, EPOLL_CTL_MOD, fd, &ev) == 0
+        self._poller:.add (fd, fd in self._readers, fd in self._writers, self._generation)
     }
 
     /**
@@ -297,28 +264,23 @@ pub class Reactor {
     }
 
     /**
-     * Wait for the events of the epoll set and call the wakers of the descriptors they make ready, until `shutdown`
+     * Wait for the events of the poller and call the wakers of the descriptors they make ready, until `shutdown`
      */
     fn serve (mut self) {
         __IN_REACTOR__ = true;
-        let mut epfd = -1;
-        atomic self {
-            epfd = self._epoll;
-        }
-
-        let events = copy [epoll_event (); MAX_EVENTS];
         loop {
-            let n = epoll_wait (epfd, events.ptr, cast!i32 (MAX_EVENTS), -1);
-            if n < 0 {
-                if errno () == ErrnoValue::EINTR continue; // a handshake of the collector
+            let mut events: [Ready] = [];
+            if let Ok (evs) = self._poller:.wait () {
+                events = evs;
+            } else {
                 return;
             }
 
             let mut due: [dg ()-> void] = [];
             atomic self {
                 if self._stopping return;
-                for i in 0us .. cast!usize (n) {
-                    due ~= self:.ready (events [i]);
+                for ev in events {
+                    due ~= self:.ready (ev);
                 }
             }
 
@@ -329,37 +291,24 @@ pub class Reactor {
     }
 
     /**
-     * Take the registrations an event makes ready, an error or a hang-up waking both directions, and arm the
-     * descriptor again for the ones left; the lock is held
+     * Take the registrations an event makes ready, and arm the descriptor again for the ones left; the lock is held
      * @returns: the wakers of the registrations taken
      */
-    fn ready (mut self, ev: epoll_event)-> [dg ()-> void] {
-        let fd = ev.data.fd;
-        if let Ok (gen) = self._known [fd] {
-            if gen != ev.data.words._1 return [];
+    fn ready (mut self, ev: Ready)-> [dg ()-> void] {
+        if let Ok (gen) = self._known [ev.fd] {
+            if gen != ev.gen return [];
         } else {
             return [];
         }
 
-        let failed = (ev.events & (EPOLLERR | EPOLLHUP)) != 0u32;
-        let reader = failed || (ev.events & (EPOLLIN | EPOLLRDHUP)) != 0u32;
-        let writer = failed || (ev.events & EPOLLOUT) != 0u32;
-
-        let mut res = self:.take (fd, reader, writer);
-        if !self:.arm (fd) {
-            res ~= self:.take (fd, true, true);
+        let mut res = self:.take (ev.fd, ev.reader, ev.writer);
+        if !self:.arm (ev.fd) {
+            res ~= self:.take (ev.fd, true, true);
         }
 
         res
     }
 
-}
-
-/**
- * @returns: the data of an event of `fd`, under the generation `gen`: `fd` in its low word, `gen` in its high one
- */
-fn tag (fd: i32, gen: u32)-> epoll_data_t {
-    epoll_data_t::ofU64 (cast!u64 (cast!u32 (fd)) | (cast!u64 (gen) << 32u64))
 }
 
 lazy dmut __REACTOR__ = makeReactor ();

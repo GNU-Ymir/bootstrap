@@ -14,6 +14,10 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <rt/utils/gc.h>
 #include <rt/memory/capture.h>
 
@@ -415,6 +419,20 @@ uint32_t _yrt_fork () {
 int32_t _yrt_pidfd_open (uint32_t pid) {
 #if defined(__linux__) && defined(SYS_pidfd_open)
     return (int32_t) syscall (SYS_pidfd_open, (pid_t) pid, 0);
+#elif defined(__APPLE__)
+    int kq = kqueue ();
+    if (kq < 0) return -1;
+
+    struct kevent ev;
+    EV_SET (&ev, (uintptr_t) pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent (kq, &ev, 1, NULL, 0, NULL) != 0) {
+        int err = errno;
+        close (kq);
+        errno = err;
+        return -1;
+    }
+
+    return kq;
 #else
     errno = ENOSYS;
     return -1;
