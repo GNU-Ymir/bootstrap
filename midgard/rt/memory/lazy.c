@@ -1,5 +1,7 @@
 #include <rt/memory/lazy.h>
 
+#include <stddef.h>
+
 #include <sched.h>
 
 #define LAZY_UNSET 0
