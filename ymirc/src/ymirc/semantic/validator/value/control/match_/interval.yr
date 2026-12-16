@@ -1,0 +1,459 @@
+/*
+ * Implements the coverage of a match over a scalar value by intervals.
+ *
+ * The values an integer, a character or a boolean can hold form a finite
+ * domain, so the arms of a match over one of them can be proven to cover it
+ * even when no arm is a default case: each arm covers the values its pattern
+ * and its guard accept, read from the comparisons they make between the
+ * matched value and constants.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::value::control::match_::interval
+ * @File: ymirc/semantic/validator/value/control/match_/interval.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-16
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in interval;
+
+use ymirc::lexing::{keys, word};
+use ymirc::semantic::interpret;
+use ymirc::semantic::generator::{type::_, value::_};
+use ymirc::utils::{bigint, format};
+
+/**
+ * The closed interval of values [lo, hi].
+ */
+pub record Interval {
+    pub let lo: &BigInt;
+    pub let hi: &BigInt;
+
+    pub self (lo: &BigInt, hi: &BigInt)
+        with lo = lo, hi = hi
+    {}
+}
+
+/**
+ * The values a condition over the matched value accepts, as two sets of
+ * sorted and disjoint intervals: the ones it surely accepts, and the ones it
+ * may accept. A condition the analysis cannot read surely accepts nothing and
+ * may accept anything.
+ */
+pub record Coverage {
+    pub let lower: [Interval];
+    pub let upper: [Interval];
+
+    pub self (lower: [Interval], upper: [Interval])
+        with lower = lower, upper = upper
+    {}
+}
+
+/**
+ * MatchIntervals module
+ *
+ * Computes the values of the domain of a scalar type the arms of a match
+ * cover, and names the ones they leave out.
+ */
+pub mod MatchIntervals {
+
+    /**
+     * @returns: the values a matched value of type `type` can hold, none if it is not an
+     *   integer, a character or a boolean. A float is not covered by intervals, NaN failing
+     *   every comparison.
+     */
+    pub fn domain(type: &Type)-> (Interval)? {
+        match type {
+            i: &IntType => {
+                return Interval(IntInterpret::createIntMinValue(i), IntInterpret::createIntMaxValue(i))?;
+            }
+            c: &CharType => {
+                return Interval(copy BigInt(0us), IntInterpret::createIntMaxValue(c.size, false))?;
+            }
+            BoolType() => {
+                return Interval(copy BigInt(0us), copy BigInt(1us))?;
+            }
+            _ => {}
+        }
+
+        return none;
+    }
+
+    /**
+     * @returns: the identifiers of the variables holding the matched value that a pattern or
+     *   a guard can compare: the unique variable of the match, and the variable matched when
+     *   it is immutable, nothing being able to change it between two arms.
+     */
+    pub fn subjects(uniq: &Value, matched: &Value)-> [usize] {
+        let mut res: [usize] = [];
+        if let u: &VarRefValue = uniq {
+            res ~= [u.refId];
+        }
+
+        if let m: &VarRefValue = matched && (!m.type.isMutable && !m.isReference && !m.isLazy) {
+            res ~= [m.refId];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the subjects of an arm, those of the match and the immutable variables its
+     *   pattern binds to the whole matched value.
+     */
+    pub fn armSubjects(subjects: [usize], vars: [&VarDeclValue])-> [usize] {
+        let mut res = subjects;
+        for v in vars if !v.isMutable && !v.isReference && !v.isLazy {
+            if MatchIntervals::isSubject(subjects, v.value) {
+                res ~= [v.uniqId];
+            }
+        }
+
+        res
+    }
+
+    /**
+     * Compute the values of the domain a condition over the matched value accepts.
+     *
+     * The condition is read through its `&&`, `||` and `!`, down to comparisons
+     * between a subject and a value the CTE interpreter folds, and to range
+     * tests of a subject. Any other condition is folded as a whole, and accepts
+     * either everything, nothing, or the unknown when it cannot be folded.
+     *
+     * @params:
+     *   - context:  validation context
+     *   - cond:     the condition of the arm, guard included
+     *   - subjects: the variables holding the matched value, cf. armSubjects
+     *   - dom:      the domain of the matched value
+     */
+    pub fn coverage(dmut context: &ValidationContext, cond: &Value, subjects: [usize], dom: Interval)-> Coverage {
+        match cond {
+            b: &LogicalBoolOperatorValue => {
+                let l = MatchIntervals::coverage(alias context, b.left, subjects, dom);
+                let r = MatchIntervals::coverage(alias context, b.right, subjects, dom);
+                if b.op == BinaryOperators::DAND {
+                    return Coverage(MatchIntervals::intersect(l.lower, r.lower), MatchIntervals::intersect(l.upper, r.upper));
+                }
+
+                return Coverage(MatchIntervals::merge(l.lower, r.lower), MatchIntervals::merge(l.upper, r.upper));
+            }
+            u: &UnaryOperatorValue if u.op == UnaryOperators::NOT => {
+                let inner = MatchIntervals::coverage(alias context, u.value, subjects, dom);
+                return Coverage(MatchIntervals::complement(inner.upper, dom), MatchIntervals::complement(inner.lower, dom));
+            }
+            r: &RangeContainsValue => {
+                if let Ok(set) = MatchIntervals::rangeSet(alias context, r, subjects, dom) {
+                    return Coverage(set, set);
+                }
+            }
+            c: &BinaryOperatorValue if c of CmpIntOperatorValue || c of CmpCharOperatorValue || c of CmpBoolOperatorValue => {
+                if let Ok(set) = MatchIntervals::comparisonSet(alias context, c, subjects, dom) {
+                    return Coverage(set, set);
+                }
+            }
+            v: &VarRefValue if v.type of BoolType && MatchIntervals::isSubject(subjects, v) => {
+                let set = copy [Interval(copy BigInt(1us), copy BigInt(1us))];
+                return Coverage(set, set);
+            }
+            _ => {}
+        }
+
+        {
+            let all = copy [dom];
+            if context.cteInterpret:.computeBool(cond) {
+                return Coverage(all, all);
+            }
+
+            return Coverage([], []);
+        } catch {
+            _ => {}
+        }
+
+        return Coverage([], copy [dom]);
+    }
+
+    /**
+     * @returns: true iff `set` holds every value of `dom`
+     */
+    pub fn coversDomain(set: [Interval], dom: Interval)-> bool {
+        MatchIntervals::complement(set, dom).len == 0us
+    }
+
+    /**
+     * @returns: true iff every value of `set` is in `within`
+     */
+    pub fn isIncluded(set: [Interval], within: [Interval], dom: Interval)-> bool {
+        MatchIntervals::intersect(set, MatchIntervals::complement(within, dom)).len == 0us
+    }
+
+    /**
+     * Name the values of the domain of the matched value a set leaves out.
+     *
+     * @params:
+     *   - loc:     location of the match expression
+     *   - type:    type of the matched value
+     *   - dom:     its domain
+     *   - covered: the values covered
+     *
+     * @returns:
+     *   The values not covered, the bounds of the domain named after the type and at most
+     *   8 intervals written, and whether they are a single value.
+     */
+    pub fn describeMissing(loc: &Word, type: &Type, dom: Interval, covered: [Interval])-> ([c8], bool) {
+        let missing = MatchIntervals::complement(covered, dom);
+        let mut res = "";
+        for i, m in missing {
+            if i == 8us {
+                res = res ~ ", ...";
+                break;
+            }
+
+            if i != 0us { res = res ~ ", "; }
+            res = res ~ MatchIntervals::describeValue(loc, type, dom, m.lo);
+            if m.lo.opCmp(m.hi) != 0 {
+                res = res ~ " ... " ~ MatchIntervals::describeValue(loc, type, dom, m.hi);
+            }
+        }
+
+        (res, missing.len == 1us && missing[0].lo.opCmp(missing[0].hi) == 0)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CONDITIONS          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the values a comparison between a subject and a constant accepts, none when
+     *   it compares anything else
+     */
+    fn comparisonSet(dmut context: &ValidationContext, c: &BinaryOperatorValue, subjects: [usize], dom: Interval)-> ([Interval])? {
+        let (op, cst) = if MatchIntervals::isSubject(subjects, c.left) {
+            (c.op, c.right)
+        } else if MatchIntervals::isSubject(subjects, c.right) {
+            (MatchIntervals::flip(c.op), c.left)
+        } else {
+            return none;
+        };
+
+        let value = if let Ok(v) = MatchIntervals::constant(alias context, cst) { v } else { return none; };
+        let one = copy [Interval(value, value)];
+        let set = match op {
+            BinaryOperators::DEQUAL    => { one }
+            BinaryOperators::NOT_EQUAL => { MatchIntervals::complement(MatchIntervals::intersect(one, copy [dom]), dom) }
+            BinaryOperators::INF       => { copy [Interval(dom.lo, value - 1us)] }
+            BinaryOperators::INF_EQUAL => { copy [Interval(dom.lo, value)] }
+            BinaryOperators::SUP       => { copy [Interval(value + 1us, dom.hi)] }
+            BinaryOperators::SUP_EQUAL => { copy [Interval(value, dom.hi)] }
+            _ => { return none; }
+        };
+
+        return MatchIntervals::intersect(set, copy [dom])?;
+    }
+
+    /**
+     * @returns: the values a range test of a subject accepts, none when the range is not
+     *   known at compile time. The step only gives the direction of the range.
+     */
+    fn rangeSet(dmut context: &ValidationContext, r: &RangeContainsValue, subjects: [usize], dom: Interval)-> ([Interval])? {
+        if !MatchIntervals::isSubject(subjects, r.left) {
+            return none;
+        }
+
+        {
+            let rng = if let v: &RangeValue = context.cteInterpret:.reduce(r.right) { v } else { return none; };
+            let fst = context.cteInterpret:.computeInt(rng.left);
+            let scd = context.cteInterpret:.computeInt(rng.right);
+            let step = context.cteInterpret:.computeInt(rng.step);
+            let full = context.cteInterpret:.computeBool(rng.isFull);
+
+            let set = if step < 0us {
+                copy [Interval(if full { scd } else { scd + 1us }, fst)]
+            } else {
+                copy [Interval(fst, if full { scd } else { scd - 1us })]
+            };
+
+            let res = MatchIntervals::intersect(set, copy [dom]);
+            if r.op == BinaryOperators::NOT_IN {
+                return MatchIntervals::complement(res, dom)?;
+            }
+
+            return res?;
+        } catch {
+            _ => {}
+        }
+
+        return none;
+    }
+
+    /**
+     * @returns: the integer a scalar constant folds to, none if it is not known at compile time
+     */
+    fn constant(dmut context: &ValidationContext, v: &Value)-> (&BigInt)? {
+        {
+            match v.type {
+                IntType() => { return context.cteInterpret:.computeInt(v)?; }
+                BoolType() => {
+                    return (if context.cteInterpret:.computeBool(v) { copy BigInt(1us) } else { copy BigInt(0us) })?;
+                }
+                CharType() => {
+                    if let c: &CharValue = context.cteInterpret:.reduce(v) {
+                        return c.valueAsInt?;
+                    }
+                }
+                _ => {}
+            }
+        } catch {
+            _ => {}
+        }
+
+        return none;
+    }
+
+    /**
+     * @returns: true iff `v` reads one of the variables holding the matched value
+     */
+    fn isSubject(subjects: [usize], v: &Value)-> bool {
+        if let r: &VarRefValue = v {
+            for s in subjects if s == r.refId {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /**
+     * @returns: the operator comparing the operands swapped as `op` compares them
+     */
+    fn flip(op: BinaryOperators)-> BinaryOperators {
+        match op {
+            BinaryOperators::INF       => { BinaryOperators::SUP }
+            BinaryOperators::INF_EQUAL => { BinaryOperators::SUP_EQUAL }
+            BinaryOperators::SUP       => { BinaryOperators::INF }
+            BinaryOperators::SUP_EQUAL => { BinaryOperators::INF_EQUAL }
+            _ => { op }
+        }
+    }
+
+    /**
+     * @returns: `v` written as a value of the matched type, the bounds of an integer type
+     *   named after it
+     */
+    fn describeValue(loc: &Word, type: &Type, dom: Interval, v: &BigInt)-> [c8] {
+        match type {
+            i: &IntType => {
+                let t = copy IntType(loc, size-> i.size, isSigned-> i.isSigned, isMutable-> false);
+                if i.isSigned && v.opCmp(dom.lo) == 0 { return format("%::%", t, NativeTypeAttribute::MIN); }
+                if v.opCmp(dom.hi) == 0 { return format("%::%", t, NativeTypeAttribute::MAX); }
+            }
+            c: &CharType => {
+                return format("%", copy CharValue(loc, copy CharType(loc, size-> c.size, isMutable-> false), v));
+            }
+            BoolType() => {
+                return if v.opCmp(0us) == 0 { "false" } else { "true" };
+            }
+            _ => {}
+        }
+
+        format("%", v)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =======================================          SETS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the values in `a` or in `b`
+     */
+    pub fn merge(a: [Interval], b: [Interval])-> [Interval] {
+        let mut res: [Interval] = [];
+        let mut i = 0us;
+        let mut j = 0us;
+        let mut has = false;
+        let mut lo: &BigInt = copy BigInt(0us);
+        let mut hi: &BigInt = copy BigInt(0us);
+        while i < a.len || j < b.len {
+            let next = if j >= b.len || (i < a.len && a[i].lo < b[j].lo) {
+                i += 1us;
+                a[i - 1us]
+            } else {
+                j += 1us;
+                b[j - 1us]
+            };
+
+            if has && next.lo <= hi + 1us {
+                if next.hi > hi { hi = next.hi; }
+            } else {
+                if has { res ~= [Interval(lo, hi)]; }
+                lo = next.lo;
+                hi = next.hi;
+                has = true;
+            }
+        }
+
+        if has { res ~= [Interval(lo, hi)]; }
+        res
+    }
+
+    /**
+     * @returns: the values in both `a` and `b`
+     */
+    fn intersect(a: [Interval], b: [Interval])-> [Interval] {
+        let mut res: [Interval] = [];
+        let mut i = 0us;
+        let mut j = 0us;
+        while i < a.len && j < b.len {
+            let lo = if a[i].lo > b[j].lo { a[i].lo } else { b[j].lo };
+            let hi = if a[i].hi < b[j].hi { a[i].hi } else { b[j].hi };
+            if lo <= hi { res ~= [Interval(lo, hi)]; }
+            if a[i].hi < b[j].hi { i += 1us; } else { j += 1us; }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the values of `dom` that are not in `a`, `a` being included in `dom`
+     */
+    fn complement(a: [Interval], dom: Interval)-> [Interval] {
+        let mut res: [Interval] = [];
+        let mut lo: &BigInt = dom.lo;
+        for x in a {
+            if x.lo > lo { res ~= [Interval(lo, x.lo - 1us)]; }
+            lo = x.hi + 1us;
+        }
+
+        if lo <= dom.hi { res ~= [Interval(lo, dom.hi)]; }
+        res
+    }
+
+}
