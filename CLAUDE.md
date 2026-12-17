@@ -274,6 +274,8 @@ uv run preview --no-midgard     # rebuild the preview gyc from this checkout, un
 uv run tests                    # compile and run ../../tests/**/*.yr, in debug (-g) and release (-O2)
 uv run tests generators -m debug
 uv run exec main.yr -o main     # compile an ad-hoc program with the preview gyc
+uv run preview --wasm           # also build the midgard of wasm32-wasip1, with the wasi-sdk of ../../toolchain/wasm
+uv run tests --wasm             # compile the cases for wasm32-wasip1 and run them under its wasmtime
 ```
 
 `uv run tests` only sees what the last `preview` built, so rebuild after changing the frontend
@@ -282,7 +284,8 @@ uv run exec main.yr -o main     # compile an ad-hoc program with the preview gyc
 code or `SIGABRT`), `.stderr` (lines it must contain), `.in` (stdin), `.flags` (extra gyc
 flags). A new case: write the `.yr`, run `uv run tests <name> --update`, then **read the `.out`
 it wrote** — it records what the program did, not what it should do. A failing run leaves its
-outputs in `../../build/tests/`.
+outputs in `../../build/tests/`. `--wasm` leaves out the suites a WebAssembly program cannot run
+(`WASM_UNSUPPORTED` of `ymir_dev/tests.py`) and the cases with a `<name>.nowasm`, which says why.
 
 Gotchas: gyc prints its diagnostics on stdout; a warning (e.g. an unused `use`) is fatal in
 release but not with `-g`; a panic drops the stdout still buffered, so a panicking case should
