@@ -164,6 +164,12 @@ void _yrt_exc_throw (char *file, char *function, unsigned line, void* data);
  */
 void* _yrt_exc_begin_catch (struct _Unwind_Exception* unwindHeader);
 
+/**
+ * Panic with an exception no catch stopped, that the main of a WebAssembly program catches: the unwinder of
+ * WebAssembly throws the exception even when no frame catches it, so `_yrt_exc_throw` never sees the end of the stack
+ */
+void _yrt_exc_uncaught (struct _Unwind_Exception* unwindHeader);
+
 
 
 #endif // EXCEPTION_H_
