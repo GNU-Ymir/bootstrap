@@ -26,4 +26,8 @@ char _yrt_is_readable (char * path);
 _yrt_slice_t _yrt_read_link (char * path);
 _yrt_slice_t _yrt_real_path (char * path);
 
+#if defined (__wasi__)
+char * _yrt_mkdtemp (char * templ);
+#endif
+
 #endif // FILES_H_
