@@ -9,9 +9,11 @@
 # that is the opt-out marker for blocks that are not meant to compile - pseudo code, fragments
 # showing a compile error, shell transcripts, C declarations.
 #
-# Usage: dev/check-examples.sh [-j N] [-f SUBSTR] [-k] [-v]
+# Usage: dev/check-examples.sh [-j N] [-f SUBSTR] [-t TRIPLE] [-k] [-v]
 #   -j N        compile N examples in parallel (default: number of cpus)
 #   -f SUBSTR   only check examples coming from source paths containing SUBSTR
+#   -t TRIPLE   compile for the target TRIPLE (brokkr's --target), skipping the examples of the parts
+#               of the sources an #if leaves out for it
 #   -k          keep the generated files and compiler logs on success
 #   -v          print the full compiler output of each failure (default: first error only)
 set -eu
@@ -24,6 +26,7 @@ GYC=${GYC:-gyc}
 
 JOBS=$( (nproc 2>/dev/null) || echo 4)
 FILTER=""
+TRIPLE=""
 KEEP=0
 VERBOSE=0
 
@@ -31,12 +34,30 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -j) JOBS=$2; shift 2 ;;
         -f) FILTER=$2; shift 2 ;;
+        -t) TRIPLE=$2; shift 2 ;;
         -k) KEEP=1; shift ;;
         -v) VERBOSE=1; shift ;;
-        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "check-examples: unknown option '$1'" >&2; exit 2 ;;
     esac
 done
+
+# The versions brokkr sets for a target (targetVersions in brokkr/src/brokkr/frontend.yr), that the #if of the
+# sources are evaluated against
+versions_of () {
+    case "$1" in
+        "") echo "" ;;
+        wasm32-*-threads) echo "WebAssembly WASI" ;;
+        wasm32-*wasi*) echo "WebAssembly WASI NO_THREADS" ;;
+        wasm*) echo "WebAssembly NO_THREADS" ;;
+        *darwin*|*apple*) echo "OSX Posix" ;;
+        *) echo "Linux Posix" ;;
+    esac
+}
+
+VERSIONS=$(versions_of "$TRIPLE")
+TARGET_FLAGS=""
+[ -z "$TRIPLE" ] || TARGET_FLAGS="--target $TRIPLE"
 
 command -v "$GYC" > /dev/null 2>&1 || {
     echo "check-examples: '$GYC' not found in PATH" >&2
@@ -84,6 +105,7 @@ for file in $(find "$SRCDIR" -name '*.yr' | sort); do
     awk -v OUTDIR="$OUTDIR" \
         -v IMPORT="$(import_path "$file")" \
         -v INJECTED="$INJECTED" \
+        -v VERSIONS="$VERSIONS" \
         -v PREFIX="$(echo "${file#"$SRCDIR"/}" | sed 's|[/.]|_|g')" \
         -f "$SCRIPT_DIR/extract-examples.awk" "$file" >> "$MANIFEST"
 done
@@ -100,7 +122,7 @@ echo "check-examples: $CHECKED example(s) to compile, $SKIPPED skipped, -j $JOBS
 # credits a `use` only for a symbol reached through the shortened path - so on an unused symbol
 # (E3038) the injected line is dropped and the example compiled again before calling it broken.
 COMPILE="
-compile () { $GYC -fsyntax-only -funittest -nostdinc -nomidgardlib -I'$SRCDIR' \"\$1\" > \"\$1.log\" 2>&1; }
+compile () { $GYC $TARGET_FLAGS -fsyntax-only -funittest -nostdinc -nomidgardlib -I'$SRCDIR' \"\$1\" > \"\$1.log\" 2>&1; }
 compile \"\$1\" && exit 0
 if grep -q 'E3038' \"\$1.log\"; then
     grep -v '$INJECTED' \"\$1\" > \"\$1.part\" && mv \"\$1.part\" \"\$1\"

@@ -5,7 +5,8 @@
 #
 # A bare ``` fence (or ```ymir / ```yr) is checked; a fence with any other info string is an
 # opt-out marker for blocks that are not meant to compile (pseudo code, error fragments,
-# shell transcripts, ...) and is only counted.
+# shell transcripts, ...) and is only counted. A ```ymir COND fence is checked when the version
+# condition COND, as an #if writes it, holds for the target (always without VERSIONS).
 #
 # Blocks are wrapped so that a bare sequence of statements is a valid program: top level
 # declarations found in the block are hoisted out, the rest goes into a `__test` body (which,
@@ -17,7 +18,86 @@
 # Required variables: OUTDIR (where the .yr files are written), IMPORT (the module path a reader
 # would `use` to reach the documented symbols, injected into every block), INJECTED (the comment
 # marking that injected line, so the caller can drop it again), PREFIX (a filename stem
-# identifying the source file).
+# identifying the source file). Optional: VERSIONS, the versions set for the target the examples are
+# compiled for, space separated: a block in a part of the file an `#if` leaves out is then skipped.
+
+BEGIN {
+    nversions = split(VERSIONS, given, " ")
+    for (k = 1; k <= nversions; k++) ACTIVE[given[k]] = 1
+}
+
+function tokenize(s,   i, c, name) {
+    ntok = 0; tpos = 0
+    delete toks
+    i = 1
+    while (i <= length(s)) {
+        c = substr(s, i, 1)
+        if (c ~ /[ \t\r]/) { i++; continue }
+        if (c == "/" && substr(s, i + 1, 1) == "/") break
+        if (c ~ /[A-Za-z_]/) {
+            name = ""
+            while (i <= length(s) && substr(s, i, 1) ~ /[A-Za-z0-9_]/) { name = name substr(s, i, 1); i++ }
+            toks[ntok++] = name
+            continue
+        }
+        toks[ntok++] = c; i++
+    }
+}
+
+function peek() { return tpos < ntok ? toks[tpos] : "" }
+
+function parse_or(   v, r) {
+    v = parse_and()
+    while (peek() == "|") { tpos++; r = parse_and(); v = v || r }
+    return v
+}
+
+function parse_and(   v, r) {
+    v = parse_not()
+    while (peek() == "&") { tpos++; r = parse_not(); v = v && r }
+    return v
+}
+
+function parse_not() {
+    if (peek() == "!") { tpos++; return !parse_not() }
+    return parse_atom()
+}
+
+function parse_atom(   v, t) {
+    t = peek(); tpos++
+    if (t == "(") { v = parse_or(); tpos++; return v }
+    return (t in ACTIVE)
+}
+
+function holds(cond) {
+    tokenize(cond)
+    return parse_or()
+}
+
+# Follow the version directives of the line, `live` telling whether the code they enclose is compiled for the target
+function directive(line,   cond, v) {
+    if (line ~ /^[ \t]*#if[ \t(!]/) {
+        cond = line; sub(/^[ \t]*#if/, "", cond)
+        vdepth++
+        outer[vdepth] = live
+        v = holds(cond)
+        taken[vdepth] = v
+        live = outer[vdepth] && v
+    } else if (line ~ /^[ \t]*#else[ \t]+if[ \t(!]/) {
+        cond = line; sub(/^[ \t]*#else[ \t]+if/, "", cond)
+        v = !taken[vdepth] && holds(cond)
+        if (v) taken[vdepth] = 1
+        live = outer[vdepth] && v
+    } else if (line ~ /^[ \t]*#else([ \t\r]|$)/) {
+        live = outer[vdepth] && !taken[vdepth]
+        taken[vdepth] = 1
+    } else if (line ~ /^[ \t]*#end([ \t\r]|$)/) {
+        live = outer[vdepth]
+        vdepth--
+    }
+
+    if (nversions == 0) live = 1
+}
 
 function reset_block() {
     nlines = 0
@@ -93,12 +173,13 @@ function emit_block(src, startline,   i, out, l, depth, indecl, opened, ndecl, n
     printf("%s\t%s\t%d\tchecked\n", out, src, startline)
 }
 
-FNR == 1 { indoc = 0; incode = 0; reset_block() }
+FNR == 1 { indoc = 0; incode = 0; reset_block(); vdepth = 0; live = 1 }
 
 {
     line = $0
 
     if (!indoc) {
+        directive(line)
         if (line ~ /\/\*\*/) indoc = 1
         next
     }
@@ -119,10 +200,14 @@ FNR == 1 { indoc = 0; incode = 0; reset_block() }
             incode = 1
             fence_line = FNR
             checked = (info == "" || info == "ymir" || info == "yr")
+            if (info ~ /^(ymir|yr)[ \t]+/) {
+                cond = info; sub(/^(ymir|yr)[ \t]+/, "", cond)
+                checked = (nversions == 0) || holds(cond)
+            }
             reset_block()
         } else {
             incode = 0
-            if (checked) emit_block(FILENAME, fence_line)
+            if (checked && live) emit_block(FILENAME, fence_line)
             else printf("-\t%s\t%d\tskipped\n", FILENAME, fence_line)
             reset_block()
         }
