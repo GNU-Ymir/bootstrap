@@ -225,9 +225,15 @@ Two separate versions live at the repo root, and mixing them up is the classic b
 - `./.ymir_test_success` (repo root, not `.build/`) caches per-test pass/fail state, consumed by
   `--resume`.
 - `dev/check-examples.sh` compiles the code examples of the doc comments (`-j N` for parallelism,
-  `-f SUBSTR` to restrict to source paths matching `SUBSTR`, `-k` to keep the generated files,
-  `-v` for the full compiler output of a failure). It runs as its own CI job — see "Doc example
-  checking" below.
+  `-f SUBSTR` to restrict to source paths matching `SUBSTR`, `-t TRIPLE` to compile for a target,
+  `-k` to keep the generated files, `-v` for the full compiler output of a failure). It runs as its
+  own CI job — see "Doc example checking" below.
+- The `*_wasm_*` targets build midgard and its tests for `wasm32-wasip1`, with the clang of the
+  wasi-sdk brokkr finds through `WASI_SDK_PATH`. gyllir archives with the `ar` of the `PATH` and merges
+  the objects of a target with its `ld -r`, so the build needs a `PATH` where they are the `llvm-ar` and
+  the `wasm-ld` of the sdk (`ld` a script running it, lld picking its flavor from its name): ymir-dev's
+  `uv run preview --wasm` does it. The test binary runs under
+  `wasmtime run -W exceptions=y -W max-wasm-stack=4194304 --dir .::. --dir /tmp::/tmp midgard_wasm_tests`.
 
 ### The ymir-dev workspace (`../..`)
 
@@ -309,6 +315,14 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   per system (`sockaddr` leads with `sin_len`, `addrinfo` swaps `ai_addr` and `ai_canonname`, the errno,
   signal, socket and EAI values), and a function libSystem lacks is written in Ymir (`htons`,
   `getrandom` over `getentropy`). `brokkr --target aarch64-apple-darwin --fsyntax-only` checks that side.
+  Under `#if WASI` (brokkr's `--target wasm32-wasip1`) they bind the libc of WASI, its errno values,
+  `dirent`, its `DT_` values and the `tm` whose `tm_gmtoff` is a `long` (an `isize`), `getrandom` over
+  `getentropy`, and the rt writes the `mkdtemp` it lacks. What WASI lacks is put out with `#if !WASI`,
+  the body of the module emptied so that a use fails to compile: `std::net`, `SubProcess`, the pipes
+  of `core::concurrency`, the reactor, `etc::dl`, the signals, `lockf`, the network interfaces of
+  `std::env`; what creates a thread with `#if !NO_THREADS` (set for a target without threads): `TaskPool`,
+  `delay`, the async reads and writes of `FileHandle`. Their tests are put out the same way, and a
+  doc example using them names the condition on its fence (see "Doc example checking").
   A frame of a stack trace (resolved only when the program is built with `-g`) takes its function from
   `__ELF_LOADER__` and its file and line from `__DWARF_LOADER__`: the ELF of the image and its DWARF on
   Linux; on macOS the Mach-O symbol table of the image (`etc::runtime::macho`, slid as dyld loaded it) and
@@ -536,6 +550,12 @@ A bare ```` ``` ```` fence (or ```` ```ymir ````/```` ```yr ````) is compiled; a
 string is the opt-out marker for a block that is not meant to compile - a grammar in
 `std/format.yr`, the internals of the private `std::syntax::tokenizer::node` module. Use
 ```` ```text ```` for those, and keep them rare: a skipped block is a block free to rot again.
+
+With `-t TRIPLE` the examples are compiled for that target (`--target`), and the extractor evaluates
+the `#if` of the sources against the versions brokkr sets for it (`versions_of`): an example in a part
+an `#if` leaves out is skipped, and so is a block whose fence names a condition that does not hold,
+```` ```ymir !WASI ```` - for the doc of a module, which comes before the `#if` emptying its body, and
+the examples of a symbol kept that use one put out.
 
 Note that `gyc` stops compiling on an unused symbol (it prints it as a `Warning`, then terminates),
 so an example that declares a value it never uses does not compile for a reader either - `println`
