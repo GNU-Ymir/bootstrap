@@ -326,7 +326,9 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   `delay` keeps its timer thread only with threads: under `NO_THREADS` its deadlines are served by the
   run of an async (`_yrt_async_run`), which, while pending and not woken, calls the idle function of
   `_yrt_async_set_idle` that sleeps until the next deadline and fires it. On WebAssembly a pending run
-  with nothing left to wait for is a deadlock, which panics.
+  with nothing left to wait for is a deadlock, which panics. Without `TaskPool`, several asyncs run at once
+  through `gather` (`std::concurrency::gathering`): it polls its asyncs and futures of `void` in turns, and
+  calls no waker when all are pending, so that the run goes idle and serves their deadlines.
   A frame of a stack trace (resolved only when the program is built with `-g`) takes its function from
   `__ELF_LOADER__` and its file and line from `__DWARF_LOADER__`: the ELF of the image and its DWARF on
   Linux; on macOS the Mach-O symbol table of the image (`etc::runtime::macho`, slid as dyld loaded it) and
