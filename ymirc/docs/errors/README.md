@@ -350,7 +350,7 @@ deliberately carry no code, and have no page here.
 | [E4324](E4324.md) | `PART_AFFECT_LENGTH` | a part of <> elements cannot be affected from <> elements |
 | [E4322](E4322.md) | `PART_AFFECT_OPERATOR` | the affectation of a part of <> is only defined for the operator <> |
 | [E4323](E4323.md) | `PART_AFFECT_TYPE` | a part of <> cannot be affected from a value of type <>, an array or a slice was expected |
-| [E4193](E4193.md) | `PATTERN_IS_REFUTABLE` | the pattern <> with value <> is refutable |
+| [E4193](E4193.md) | `PATTERN_IS_REFUTABLE` | the pattern <> is refutable for a value of type <> |
 | [E4357](E4357.md) | `PRAGMA_OVERLOAD_SET` | <> is an overload set, __pragma <> reflects over a single function |
 | [E4358](E4358.md) | `PRAGMA_UNINSTANTIATED` | the parameters of <> are not known, __pragma <> reflects over an instantiated function |
 | [E4340](E4340.md) | `PROTO_CYCLE` | <> is used before its prototype is validated |
