@@ -13,6 +13,14 @@
  */
 void _yrt_async_run (_yrt_delegate_t handle, void * out);
 
+/**
+ * Set the function _yrt_async_run calls, in a program without threads, while the async value is pending and its waker
+ * was not called: it blocks until something is due, wakes it, and returns 0 when nothing is left to wait for
+ * @params:
+ *    - idle: the function, NULL to block on the waker alone
+ */
+void _yrt_async_set_idle (uint8_t (*idle) (void));
+
 /*!
  * ====================================================================================================
  * ====================================================================================================
