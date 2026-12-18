@@ -114,7 +114,7 @@ Mach-O object. brokkr links the object file with `cc`, `libgymidgard-<release|de
 `pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
 
 `--target wasm32-wasip1` (the versions `WebAssembly` and `WASI`, and `NO_THREADS` without the `-threads` of
-`wasm32-wasip1-threads`, pointers of 32 bits) compiles the C sources and links with the
+`wasm32-wasip1-threads`, under which a `spawn` does not compile, pointers of 32 bits) compiles the C sources and links with the
 clang of the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) of `WASI_SDK_PATH` (`/opt/wasi-sdk` when unset), passing it
 the triple and `-fwasm-exceptions`, a stack of 8MiB (wasm-ld gives it 64KiB), the midgard of `<iprefix>/lib/<triple>` before any
 other directory, and no library of the system after midgard but `libunwind` and the `printf` of a `long double`
