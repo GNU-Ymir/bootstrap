@@ -360,6 +360,7 @@ deliberately carry no code, and have no page here.
 | [E4198](E4198.md) | `RETURN_SCOPE_GUARD` | cannot return inside a scope guard |
 | [E4199](E4199.md) | `SHADOWING_DECL` | declaration of <> shadows another declaration |
 | [E4363](E4363.md) | `SHIFT_OUT_OF_RANGE` | shift count <> is out of range for type <>, it must be in [0, <>) |
+| [E4412](E4412.md) | `SPAWN_NO_THREADS` | spawn is prohibited on a target without threads, the version NO_THREADS being active |
 | [E4334](E4334.md) | `TAG_APPLY_IDENTITY` | an apply overload cannot declare <>, the tagged symbol keeps its own |
 | [E4333](E4333.md) | `TAG_APPLY_KIND` | <> is <>, but the overload receiving it is declared as <> |
 | [E4335](E4335.md) | `TAG_APPLY_NOT_TEMPLATE` | an apply overload is a template, whose first parameter receives the tagged symbol |
