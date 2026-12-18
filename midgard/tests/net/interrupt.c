@@ -1,3 +1,4 @@
+#if !defined (__wasi__)
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -80,3 +81,4 @@ void _yrt_test_interrupter_join (void * handle) {
     if (it-> connected >= 0) close (it-> connected);
     free (it);
 }
+#endif // !__wasi__

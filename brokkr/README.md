@@ -113,14 +113,20 @@ what it lowered first. The x86, aarch64 and WebAssembly back ends of LLVM are in
 Mach-O object. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
 
-`--target wasm32-wasip1` (the versions `WebAssembly` and `WASI`, pointers of 32 bits) compiles the C sources and links with the
+`--target wasm32-wasip1` (the versions `WebAssembly` and `WASI`, and `NO_THREADS` without the `-threads` of
+`wasm32-wasip1-threads`, pointers of 32 bits) compiles the C sources and links with the
 clang of the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) of `WASI_SDK_PATH` (`/opt/wasi-sdk` when unset), passing it
-the triple and `-fwasm-exceptions`, and no library of the system after midgard but `libunwind`, its libc holding them; a command line of C sources naming a wasm
-`--target` goes to that clang as well. That clang also compiles the bitcode of the module into the object file, or the
+the triple and `-fwasm-exceptions`, a stack of 8MiB (wasm-ld gives it 64KiB), the midgard of `<iprefix>/lib/<triple>` before any
+other directory, and no library of the system after midgard but `libunwind` and the `printf` of a `long double`
+(`c-printscan-long-double`), its libc holding the others; a command line of C sources naming a wasm
+`--target` goes to that clang as well, never position independent, the directories of the libraries dropped when it only compiles. That clang also compiles the bitcode of the module into the object file, or the
 assembly, with the exceptions in their exnref form (`-mllvm -wasm-use-legacy-eh=false`): a target machine of the C API of LLVM has no exception
 model, and lowers away the exceptions of WebAssembly. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
 the runtime a frame of the type it calls the main of the program with, a WebAssembly indirect call trapping on a callee of another
-type. The output runs under a WASI runtime with the exceptions of WebAssembly, `wasmtime -W exceptions=y main.wasm`.
+type, which catches what the main lets through and hands it to `_yrt_exc_uncaught`: the unwinder of WebAssembly throws an
+exception out of the program when no frame catches it. A function only known by its address (a vtable entry) is declared as
+a function, wasm-ld refusing a function referenced as data. The output runs under a WASI runtime with the exceptions of
+WebAssembly, `wasmtime -W exceptions=y main.wasm`.
 
 The stack of WebAssembly is out of reach of a scan, so a wasm function making a call links its stack slots holding a pointer
 (a pointer, a tuple or an array holding one, a union with one among its fields) to a shadow stack the collector walks from

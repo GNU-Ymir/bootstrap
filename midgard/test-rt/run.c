@@ -2,7 +2,9 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
+#if !defined (__wasi__)
 #include <signal.h>
+#endif
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
@@ -55,6 +57,7 @@ uint8_t _yrt_next_parameter_set (void * closure, uint8_t (*func) (void *, void *
   return func (closure, out);
 }
 
+#if !defined (__wasi__)
 static void terminate_on_signal (int sig) {
   signal (sig, SIG_DFL);
   raise (sig);
@@ -77,23 +80,31 @@ static void keep_terminating_signals () {
   }
 }
 
+#endif
+
 int _yrt_run_unittests (int argc, char ** argv) {
   // The generated main of a unittest binary calls this entry point directly,
   // instead of _yrt_run_main[_debug], so the runtime is still uninitialized
   // here. Test binaries are always compiled with debug enabled, hence the
   // isDebug argument, which is what makes stack traces available in tests.
   _yrt_init_runtime (1);
+#if !defined (__wasi__)
   keep_terminating_signals ();
+#endif
 
   int ret = _yrt_run_unittests_impl (_yrt_create_args_slice (argc, argv));
   _yrt_nh_exit ();
   return ret;
 }
 
-// The number of columns of the terminal stdout is, 0 if it is not a terminal
+// The number of columns of the terminal stdout is, 0 if it is not a terminal or WASI cannot tell
 uint32_t _yrt_test_terminal_width () {
+#if defined (__wasi__)
+  return 0;
+#else
   struct winsize w;
   if (ioctl (STDOUT_FILENO, TIOCGWINSZ, &w) != 0) return 0;
 
   return w.ws_col;
+#endif
 }

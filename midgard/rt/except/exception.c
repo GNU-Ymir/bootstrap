@@ -232,6 +232,10 @@ void _yrt_exc_throw (char *file, char *function, unsigned line, void* data) {
     _yrt_i_exc_terminate ("unwind error ", __FILE__, __FUNCTION__, __LINE__);
 }
 
+void _yrt_exc_uncaught (struct _Unwind_Exception* unwindHeader) {
+    _yrt_i_exc_panic_exception (_yrt_i_to_exception_header (unwindHeader));
+}
+
 void* _yrt_exc_begin_catch (struct _Unwind_Exception* unwindHeader) {
     _yrt_exc_thread_stack_t* stack = _yrt_i_exc_get_thread_stack (pthread_self ());
     _yrt_exception_header_t* header = _yrt_i_to_exception_header (unwindHeader);

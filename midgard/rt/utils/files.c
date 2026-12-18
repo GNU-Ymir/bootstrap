@@ -146,3 +146,34 @@ _yrt_slice_t _yrt_real_path (char * path) {
 
     return result;
 }
+
+#if defined (__wasi__)
+#include <errno.h>
+#include <sys/random.h>
+
+/**
+ * The mkdtemp of POSIX, that the libc of WASI lacks: replace the trailing XXXXXX of `templ` by random letters until
+ * `mkdir` creates the directory
+ */
+char * _yrt_mkdtemp (char * templ) {
+    static const char letters [] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    size_t len = strlen (templ);
+    if (len < 6 || strcmp (templ + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    for (int tries = 0; tries < 100; tries++) {
+        unsigned char bytes [6];
+        if (getentropy (bytes, sizeof (bytes)) != 0) return NULL;
+        for (int i = 0; i < 6; i++) {
+            templ [len - 6 + i] = letters [bytes [i] % (sizeof (letters) - 1)];
+        }
+
+        if (mkdir (templ, 0700) == 0) return templ;
+        if (errno != EEXIST) return NULL;
+    }
+
+    return NULL;
+}
+#endif

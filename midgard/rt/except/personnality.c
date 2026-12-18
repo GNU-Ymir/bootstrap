@@ -1,3 +1,4 @@
+#if !defined (__wasm__)
 #include <rt/except/personnality.h>
 #include <rt/except/stacktrace.h>
 #include <rt/except/panic.h>
@@ -379,3 +380,5 @@ EXCEPTION_DISPOSITION __gyc_personality_seh0 (void* ms_exc, void* this_frame,
                                  ms_disp, &__gyc_personality_v0);
 }
 #endif
+
+#endif // !__wasm__

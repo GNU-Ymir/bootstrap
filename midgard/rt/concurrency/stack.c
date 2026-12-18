@@ -5,10 +5,15 @@
 #include <rt/concurrency/stack.h>
 #include <pthread.h>
 
+#if defined (__wasm__)
+extern char __stack_low;
+#endif
+
 static __thread uintptr_t __YRT_STACK_LOW__ = 0;
 
 /**
- * @returns: the lowest address of the stack of the calling thread, 0 if it is unknown
+ * @returns: the lowest address of the stack of the calling thread, the one wasm-ld gives the stack of a WebAssembly
+ * program, 0 if it is unknown
  * */
 static uintptr_t _yrt_i_stack_low () {
 #if defined (__APPLE__)
@@ -23,6 +28,8 @@ static uintptr_t _yrt_i_stack_low () {
     int res = pthread_attr_getstack (&attr, &addr, &size);
     pthread_attr_destroy (&attr);
     return res != 0 ? 0 : (uintptr_t) addr;
+#elif defined (__wasm__)
+    return (uintptr_t) &__stack_low;
 #else
     return 0;
 #endif
