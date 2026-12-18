@@ -99,6 +99,19 @@ function directive(line,   cond, v) {
     if (nversions == 0) live = 1
 }
 
+# Follow the comment openings and closings of s from its position i, nested as the lexer nests them,
+# a backslash escaping the character after it; returns the depth reached from depth d
+function comment_depth(s, i, d,   c) {
+    while (i <= length(s) && d > 0) {
+        c = substr(s, i, 2)
+        if (substr(c, 1, 1) == "\\") i += 2
+        else if (c == "/*") { d++; i += 2 }
+        else if (c == "*/") { d--; i += 2 }
+        else i++
+    }
+    return d
+}
+
 function reset_block() {
     nlines = 0
     delete lines
@@ -124,11 +137,19 @@ function imports_io(l) {
     return l ~ /^[ \t]*use[ \t].*(^|[^A-Za-z0-9_])io([^A-Za-z0-9_]|$)/
 }
 
-function count_braces(l,   i, c, n) {
-    n = 0
+# The braces l opens less the ones it closes, those of its string and char literals and of its line comment left out;
+# nopen is set to the number of braces it opens
+function count_braces(l,   i, c, n, q) {
+    n = 0; q = ""; nopen = 0
     for (i = 1; i <= length(l); i++) {
         c = substr(l, i, 1)
-        if (c == "{") n++
+        if (q != "") {
+            if (c == "\\") i++
+            else if (c == q) q = ""
+        }
+        else if (c == "\"" || c == "'") q = c
+        else if (c == "/" && substr(l, i + 1, 1) == "/") break
+        else if (c == "{") { n++; nopen++ }
         else if (c == "}") n--
     }
     return n
@@ -146,7 +167,7 @@ function emit_block(src, startline,   i, out, l, depth, indecl, opened, ndecl, n
         if (indecl) {
             dl[ndecl++] = l
             depth += count_braces(l)
-            if (l ~ /\{/) opened = 1
+            if (nopen > 0) opened = 1
             if ((opened && depth <= 0) || (!opened && l ~ /;[ \t]*(\/\/.*)?$/)) indecl = 0
         } else {
             bl[nbody++] = l
@@ -180,14 +201,18 @@ FNR == 1 { indoc = 0; incode = 0; reset_block(); vdepth = 0; live = 1 }
 
     if (!indoc) {
         directive(line)
-        if (line ~ /\/\*\*/) indoc = 1
+        if ((at = index(line, "/**")) > 0) {
+            cdepth = comment_depth(line, at + 3, 1)
+            indoc = cdepth > 0
+        }
         next
     }
 
     stripped = line
     sub(/^[ \t]*\*[ ]?/, "", stripped)
 
-    if (line ~ /\*\//) {
+    cdepth = comment_depth(line, 1, cdepth)
+    if (cdepth == 0) {
         indoc = 0; incode = 0; reset_block()
         next
     }

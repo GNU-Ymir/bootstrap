@@ -539,7 +539,8 @@ fenced block out of every `/** ... */` comment in `midgard/**/*.yr` and writes e
 standalone `.yr` file under `.examples/` (gitignored), which `dev/check-examples.sh` then hands to
 `gyc -fsyntax-only -funittest -nostdinc -nomidgardlib -I midgard` — the working tree, never the
 installed midgard. Compiling is enough; the examples are not run, several of them open sockets,
-spawn processes or write files.
+spawn processes or write files. A doc comment ends where the lexer ends it: a `/* */` inside it
+nests, a backslash escaping the character after it, so an example may open with a comment of its own.
 
 Because an example is a fragment rather than a whole program, the extractor wraps it: top level
 declarations found in the block (`use`, `fn`, `class`, `record`, ...) are hoisted out and the rest
