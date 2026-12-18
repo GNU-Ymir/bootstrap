@@ -321,8 +321,12 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   the body of the module emptied so that a use fails to compile: `std::net`, `SubProcess`, the pipes
   of `core::concurrency`, the reactor, `etc::dl`, the signals, `lockf`, the network interfaces of
   `std::env`; what creates a thread with `#if !NO_THREADS` (set for a target without threads): `TaskPool`,
-  `delay`, the async reads and writes of `FileHandle`. Their tests are put out the same way, and a
+  the async reads and writes of `FileHandle`. Their tests are put out the same way, and a
   doc example using them names the condition on its fence (see "Doc example checking").
+  `delay` keeps its timer thread only with threads: under `NO_THREADS` its deadlines are served by the
+  run of an async (`_yrt_async_run`), which, while pending and not woken, calls the idle function of
+  `_yrt_async_set_idle` that sleeps until the next deadline and fires it. On WebAssembly a pending run
+  with nothing left to wait for is a deadlock, which panics.
   A frame of a stack trace (resolved only when the program is built with `-g`) takes its function from
   `__ELF_LOADER__` and its file and line from `__DWARF_LOADER__`: the ELF of the image and its DWARF on
   Linux; on macOS the Mach-O symbol table of the image (`etc::runtime::macho`, slid as dyld loaded it) and
