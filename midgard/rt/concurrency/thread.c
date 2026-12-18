@@ -20,6 +20,7 @@
 #endif
 #include <rt/utils/gc.h>
 #include <rt/memory/capture.h>
+#include <rt/except/panic.h>
 
 
 _yrt_mutex_t __monitor_mutex__ = PTHREAD_MUTEX_INITIALIZER;
@@ -96,6 +97,11 @@ static void * _thread_main (void * raw) {
 }
 
 void _yrt_i_thread_create (_yrt_thread_t * id, _yrt_attr_t* attr, void*(*call)(void*), void* data) {
+#if defined (__wasm__)
+    (void) id; (void) attr; (void) call; (void) data;
+    _yrt_i_exc_terminate ("a WebAssembly program has a single thread", __FILE__, __FUNCTION__, __LINE__);
+#endif
+
     _yrt_thread_start_t start;
     start.call = call;
     start.data = data;
@@ -119,6 +125,8 @@ void _yrt_i_thread_detach (_yrt_thread_t p) {
     pthread_detach (p);
 }
 
+#if !defined (__wasm__)
+
 void _yrt_i_thread_cancel (_yrt_thread_t p) {
     pthread_cancel (p);
 }
@@ -126,6 +134,8 @@ void _yrt_i_thread_cancel (_yrt_thread_t p) {
 void _yrt_i_thread_exit (_yrt_thread_t p) {
     pthread_exit ((void*) p);
 }
+
+#endif
 
 void _yrt_thread_mutex_init (_yrt_mutex_t* lock, _yrt_mutexattr_t * data) {
     pthread_mutexattr_t attr, *ptr;
@@ -392,14 +402,18 @@ uint32_t _yrt_get_nprocs () {
 #endif
 }
 
-uint64_t _yrt_thread_self_id () {
-    return (uint64_t) (uintptr_t) pthread_self ();
+size_t _yrt_thread_self_id () {
+    return (size_t) pthread_self ();
 }
 
 // The global locks and the ones of the collector are taken before the fork, so that the child,
 // which only has the thread that forked, never finds one held by a thread it does not have
 // (YMI-104, YMI-372). The child collects no more: it is about to exec.
 uint32_t _yrt_fork () {
+#if defined (__wasm__)
+    errno = ENOSYS;
+    return (uint32_t) -1;
+#else
     pthread_mutex_lock (&__global_atom__);
     pthread_mutex_lock (&__monitor_mutex__);
     _yrt_nh_atfork_prepare ();
@@ -414,6 +428,7 @@ uint32_t _yrt_fork () {
     }
 
     return (uint32_t) pid;
+#endif
 }
 
 int32_t _yrt_pidfd_open (uint32_t pid) {

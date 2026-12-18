@@ -27,12 +27,12 @@ _yrt_slice_t _yrt_i_str_create (const char * data);
 /**
  * Create a _yrt_slice_t pointer to data
  */
-_yrt_slice_t _yrt_i_str_create_len (const char * data, unsigned long len);
+_yrt_slice_t _yrt_i_str_create_len (const char * data, size_t len);
 
 /**
  * Create a copy of the data
  */
-_yrt_slice_t _yrt_i_str_copy_len (const char *data, unsigned long len);
+_yrt_slice_t _yrt_i_str_copy_len (const char *data, size_t len);
 
 /**
  * Create a copy of the data

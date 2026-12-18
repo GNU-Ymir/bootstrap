@@ -16,7 +16,7 @@ int _yrt_i_demangle_number (char * data, int * current) {
     return nb;
 }
 					  
-_yrt_slice_t _yrt_i_demangle_symbol (char * data, uint64_t len) {
+_yrt_slice_t _yrt_i_demangle_symbol (char * data, size_t len) {
 
     if (len <= 2 || data [0] != '_' || data [1] != 'Y') {
 		return _yrt_i_str_create_len (data, len);
@@ -50,7 +50,7 @@ _yrt_slice_t _yrt_i_demangle_symbol (char * data, uint64_t len) {
     return ret;    
 }
 
-_yrt_slice_t _yrt_i_demangle_symbol_to_slice (char * data, uint64_t len) {
+_yrt_slice_t _yrt_i_demangle_symbol_to_slice (char * data, size_t len) {
     return _yrt_i_demangle_symbol (data, len);
 }
 

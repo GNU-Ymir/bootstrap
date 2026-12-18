@@ -98,7 +98,7 @@ uint8_t * _yrt_i_map_find_entry (_yrt_map_entry_t * en, uint64_t hash, uint8_t *
 /**
  * Change the size of the map to decrease the complexity of access/insert or to decrease the amount of unused indexes
  */
-void _yrt_i_map_fit (_yrt_map_t * mp, uint64_t newSize);
+void _yrt_i_map_fit (_yrt_map_t * mp, size_t newSize);
 
 /**
  * Insert all the key-> values from old into result
