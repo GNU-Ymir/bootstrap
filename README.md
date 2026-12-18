@@ -2,7 +2,8 @@
 
 The Ymir compiler, self-hosted: `ymirc`, the frontend (`ymirc/`), `brokkr`, the
 compiler that lowers what `ymirc` produces through LLVM (`brokkr/`), and `midgard`, the standard
-library they ship with (`midgard/`). They are released together, as one `brokkr_<version>_amd64.deb`.
+library they ship with (`midgard/`). They are released together, as one `brokkr_<version>_amd64.deb`, the midgard
+of `wasm32-wasip1` beside it as `midgard-wasm32-wasip1_<version>.zip`.
 
 ## Frontend
 
@@ -32,6 +33,7 @@ the root declares as path targets, each building its artifacts in its folder. Th
 | `brokkr` | `brokkr/bin/brokkr`, the compiler |
 | `midgard.gymidgard_release`, `midgard.gymidgard_debug`, `midgard.gymidgard_tests` | `midgard/libgymidgard_*.a`, the runtime of midgard |
 | `midgard.midgard_tests` | midgard's test suite |
+| `midgard.gymidgard_wasm_release`, `midgard.gymidgard_wasm_debug`, `midgard.gymidgard_wasm_tests` | `midgard/libgymidgard_wasm_*.a`, the runtime of midgard for `wasm32-wasip1`, built with the clang of a wasi-sdk |
 
 A command run from the root builds every package with the compiler of the root (its `gyllir.toml`
 and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; one run from
@@ -50,14 +52,17 @@ gyllir build ymirc                        # ymirc/libymirc.a
 gyllir build brokkr --release             # brokkr/bin/brokkr, ymirc included
 gyllir build midgard.gymidgard_release    # midgard, with -nostdinc: a brokkr of these sources builds it
 tools/make-deb.sh <dir> --with-midgard  # <dir>/brokkr_<version>_amd64.deb from what the lines above built
+tools/make-wasm-zip.sh <dir>            # <dir>/midgard-wasm32-wasip1_<version>.zip from the midgard.gymidgard_wasm_* archives
 ```
 
 A release is built in three stages (`Dockerfile`): the compiler `.github/scripts/stage0-version.sh`
 names (gyc 1.18.0 for now, then the last brokkr of the minor before the one being built) builds brokkr, which builds midgard, and that pair
-builds everything again. The version comes from the pull requests merged since the last tag
+builds everything again; the stage `wasm` then has that brokkr build the midgard of `wasm32-wasip1` with the
+wasi-sdk `WASI_SDK_VERSION` names in `YMIR_VERSION`. The version comes from the pull requests merged since the last tag
 (`.github/scripts/next-version.sh`): a minor for a `[feat]` or a `[breaking]`, a patch for `[fix]`
 only. `release.yml` runs on a commit whose CI passed, pushes the `chore: release <version>` commit
-and its tag, and publishes the .deb.
+and its tag, and publishes the .deb and the zip, which `sudo unzip <zip> -d /usr` extracts into the
+`lib/wasm32-wasip1` where brokkr searches the midgard of that target.
 
 ## Testing
 

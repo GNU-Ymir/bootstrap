@@ -5,6 +5,8 @@
 #           (.github/scripts/stage0-version.sh), builds ymirc and brokkr: /deb/stage0, without a std
 #   stage1  that brokkr builds midgard: /deb/stage1, brokkr and midgard
 #   stage2  that one builds every target again: /deb/release, the .deb that is released
+#   wasm    the brokkr of stage2 builds the midgard of wasm32-wasip1 with the clang of a wasi-sdk:
+#           /wasm/release, the zip released beside the .deb
 # `test` installs the stage1 .deb and builds the test executables of ymirc, brokkr and midgard with
 # it, which the CI runs: that brokkr is built from these sources already, so the tests do not wait
 # for stage2, which the CI builds as a check of its own.
@@ -17,6 +19,7 @@
 ARG GYLLIR_VERSION
 ARG LLVM_VERSION
 ARG STAGE0_COMPILER
+ARG WASI_SDK_VERSION
 
 FROM ubuntu:26.04 AS toolchain
 ARG GYLLIR_VERSION
@@ -72,6 +75,26 @@ RUN dpkg -i /deb/stage1/*.deb \
     && gyllir build brokkr --release \
     && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-deb.sh /deb/release --with-midgard
+
+# gyllir archives with the `ar` of the PATH and merges the objects of a target with its `ld -r`: they
+# are the llvm-ar and the wasm-ld of the sdk, `ld` a script since lld picks its flavor from its name.
+# brokkr finds the sdk in /opt/wasi-sdk, its default WASI_SDK_PATH.
+FROM stage2 AS wasm
+ARG WASI_SDK_VERSION
+RUN test -n "$WASI_SDK_VERSION" || (echo "the WASI_SDK_VERSION build-arg is required - see YMIR_VERSION" >&2 && exit 1)
+RUN apt-get update && apt-get install -y --no-install-recommends zip && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/wasi-sdk.tar.gz \
+        "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
+    && mkdir -p /opt/wasi-sdk /opt/wasi-bin \
+    && tar -xzf /tmp/wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components=1 \
+    && rm -f /tmp/wasi-sdk.tar.gz \
+    && ln -s /opt/wasi-sdk/bin/llvm-ar /opt/wasi-bin/ar \
+    && printf '#!/bin/sh\nexec /opt/wasi-sdk/bin/wasm-ld "$@"\n' > /opt/wasi-bin/ld \
+    && chmod 0755 /opt/wasi-bin/ld
+RUN dpkg -i /deb/release/*.deb \
+    && for t in gymidgard_wasm_release gymidgard_wasm_debug gymidgard_wasm_tests; do \
+           PATH="/opt/wasi-bin:$PATH" gyllir build "midgard.$t" || exit 1; done \
+    && tools/make-wasm-zip.sh /wasm/release
 
 # The compiler output is kept in the image rather than only in the build log: a warning is
 # non-fatal in debug, which is how this stage compiles, so CI has to read them back afterwards -
