@@ -5,9 +5,10 @@
  * The spans of a list move between its spans with free objects, its full ones and the ones to
  * sweep under the lock of the list, a thread allocating from a span it took for itself. The page
  * heap is under its own lock, always taken after the one of a list. A span record and its tables
- * are only ever reused by the collector while it sweeps, when no thread reads them. The free
- * pages are always zeroed: the fresh chunks are, and the collector zeroes the ones it frees. A
- * chunk left entirely free by IDLE_CYCLES cycles in a row is unmapped, its page table kept.
+ * are only ever reused by the collector while it sweeps, when no thread reads them. The pages a
+ * span gives back are dirty: a large object is zeroed when it reuses them, a small one is zeroed
+ * anyway, and the dirty spans free for IDLE_CYCLES cycles are given back to the system. A chunk left
+ * entirely free by IDLE_CYCLES cycles in a row is unmapped, its page table kept.
  */
 in heap;
 
@@ -186,25 +187,30 @@ fn freeOver (chunk: usize)-> usize {
 }
 
 /**
- * Unmap the chunks entirely free at the end of IDLE_CYCLES cycles in a row while the ones left
- * hold `goal` bytes, and every entirely free chunk while the heap maps more than `limit` (if not 0),
- * none on WebAssembly
+ * Unmap the chunks entirely free at the end of IDLE_CYCLES cycles in a row while the ones left hold
+ * `goal` bytes, and every entirely free chunk while the heap maps more than `limit` (if not 0); then
+ * give back to the system the dirty free spans free at the end of IDLE_CYCLES cycles in a row, while
+ * the pages in use and the dirty ones hold more than `goal`. If `eager` or under a limit, the free
+ * chunks and spans are given back at once. None on WebAssembly
  * @returns: the number of chunks unmapped
  * @info: called by the collector once its sweep is over, when no thread shades: the page map and
  * the span records are only read under the lock of the heap
  * */
 #if WebAssembly
 @nogc
-pub fn releaseChunks (_: u64, _: u64)-> u64 {
+pub fn releaseChunks (_: u64, _: u64, _: bool)-> u64 {
     0u64
 }
 #else
 @{nogc, unsafe}
-pub fn releaseChunks (goal: u64, limit: u64)-> u64 {
-    let g = G ();
+pub fn releaseChunks (goal: u64, limit: u64, eager: bool)-> u64 {
+    let dmut g = G ();
     let mut released = 0u64;
+    let now = eager || limit != 0u64;
     _yrt_i_nh_mutex_lock ((*g).heapLock);
     {
+        let minIdle = if (now) { 1us } else { IDLE_CYCLES };
+
         let mut c = 0us;
         while (c < (*g).nchunks) {
             let chunk = ld ((*g).chunks + c * WORD);
@@ -219,12 +225,39 @@ pub fn releaseChunks (goal: u64, limit: u64)-> u64 {
             st (idle, ld (idle) + 1us);
             let mapped = cast!u64 ((*g).nchunks * CHUNK);
             let over = limit != 0u64 && mapped > limit;
-            if (over || (ld (idle) >= IDLE_CYCLES && mapped >= goal + cast!u64 (CHUNK))) {
+            if (over || (ld (idle) >= minIdle && mapped >= goal + cast!u64 (CHUNK))) {
                 unmapChunk (c, s);
                 released = released + 1u64;
             } else {
                 c = c + 1us;
             }
+        }
+
+        let mut dirty = 0us;
+        let mut cur = ld ((*g).freeSpans);
+        while (cur != 0us) {
+            let dmut x = span (cur);
+            if ((*x).idle < 255u8) {
+                (*x).idle = (*x).idle + 1u8;
+            }
+
+            if ((*x).dirty == 1u8) {
+                dirty = dirty + (*x).npages;
+            }
+
+            cur = (*x).next;
+        }
+
+        let resident = if (now) { goal } else { goal + cast!u64 (CHUNK) };
+        cur = ld ((*g).freeSpans);
+        while (cur != 0us && cast!u64 (((*g).pagesUsed + dirty) * PAGE) >= resident) {
+            let dmut x = span (cur);
+            if ((*x).dirty == 1u8 && (now || cast!usize ((*x).idle) >= IDLE_CYCLES) && releasePages ((*x).base, (*x).npages)) {
+                (*x).dirty = 0u8;
+                dirty = dirty - (*x).npages;
+            }
+
+            cur = (*x).next;
         }
     }
 
@@ -270,6 +303,8 @@ fn unmapChunk (c: usize, s: usize) {
             (*r).base = after;
             (*r).npages = (end - after) / PAGE;
             (*r).state = SPAN_FREE;
+            (*r).dirty = (*x).dirty;
+            (*r).idle = (*x).idle;
             setPages (rest, after, (*r).npages);
             push (free_, rest);
         }
@@ -378,8 +413,20 @@ fn newRecord ()-> usize {
 }
 
 /**
+ * Count `n` more pages out of the free spans
+ * @info: the lock of the heap is held
+ * */
+@{nogc, unsafe}
+fn usePages (n: usize) {
+    let dmut g = G ();
+    {
+        (*g).pagesUsed = (*g).pagesUsed + n;
+    }
+}
+
+/**
  * Take `n` contiguous pages from the free ones, mapping new chunks if none is large enough
- * @returns: a span of the pages, still free
+ * @returns: a span of the pages, still free, dirty if they may hold non zero words
  * @info: the lock of the heap is held
  * */
 @{nogc, unsafe}
@@ -399,12 +446,15 @@ fn allocPages (n: usize)-> usize {
                         (*r).base = (*s).base + n * PAGE;
                         (*r).npages = (*s).npages - n;
                         (*r).state = SPAN_FREE;
+                        (*r).dirty = (*s).dirty;
+                        (*r).idle = (*s).idle;
                         setPages (rest, (*r).base, (*r).npages);
                         push (free_, rest);
                         (*s).npages = n;
                     }
                 }
 
+                usePages (n);
                 return cur;
             }
 
@@ -428,37 +478,46 @@ fn allocPages (n: usize)-> usize {
     0us
 }
 
+#if WebAssembly
+@nogc
+fn releasePages (_: usize, _: usize)-> bool {
+    false
+}
+#else
 /**
- * Zero the `npages` pages from `base`, the pages of the system the large runs cover being given
- * back to it, which maps them zeroed when they are touched again
+ * Zero the `npages` pages from `base` by giving the pages of the system they cover back to it, which
+ * maps them zeroed when they are touched again
+ * @returns: false iif they are left as they were, the run being too short or the system keeping them
  * */
 @nogc
-fn zeroPages (base: usize, npages: usize) {
-    let end = base + npages * PAGE;
-    if (npages >= 8us) {
-        let sysPage = cast!usize (getpagesize ());
-        let lo = ((base + sysPage - 1us) / sysPage) * sysPage;
-        let hi = (end / sysPage) * sysPage;
-        if (hi > lo && releaseZeroed (lo, hi - lo)) {
-            memset (base, 0, lo - base);
-            memset (hi, 0, end - hi);
-            return;
-        }
-    }
+fn releasePages (base: usize, npages: usize)-> bool {
+    if (npages < 8us) return false;
 
-    memset (base, 0, end - base);
+    let end = base + npages * PAGE;
+    let sysPage = cast!usize (getpagesize ());
+    let lo = ((base + sysPage - 1us) / sysPage) * sysPage;
+    let hi = (end / sysPage) * sysPage;
+    if (hi <= lo || !releaseZeroed (lo, hi - lo)) return false;
+
+    memset (base, 0, lo - base);
+    memset (hi, 0, end - hi);
+    true
 }
+#end
 
 /**
- * Give the pages of the span `s` back to the free ones, zeroed, merged with the free spans around them
+ * Give the pages of the span `s` back to the free ones, dirty unless a limit has them given back to
+ * the system at once, merged with the free spans around them
  * @info: the lock of the heap is held, by the collector while it sweeps
  * */
 @{nogc, unsafe}
 fn freePages (s: usize) {
-    let g = G ();
+    let dmut g = G ();
     let dmut x = span (s);
     {
-        zeroPages ((*x).base, (*x).npages);
+        (*g).pagesUsed = (*g).pagesUsed - (*x).npages;
+        (*x).dirty = cast!u8 ((*g).memLimit == 0u64 || !releasePages ((*x).base, (*x).npages));
+        (*x).idle = 0u8;
         free ((*x).alloc);
         free ((*x).marks);
         (*x).alloc = 0us;
@@ -475,6 +534,7 @@ fn freePages (s: usize) {
                 unlink (free_, p);
                 base = (*span (p)).base;
                 npages = npages + (*span (p)).npages;
+                (*x).dirty = (*x).dirty | (*span (p)).dirty;
                 push ((*g).spareSpans, p);
             }
         }
@@ -485,6 +545,7 @@ fn freePages (s: usize) {
             if (q != 0us && (*span (q)).state == SPAN_FREE) {
                 unlink (free_, q);
                 npages = npages + (*span (q)).npages;
+                (*x).dirty = (*x).dirty | (*span (q)).dirty;
                 push ((*g).spareSpans, q);
             }
         }
@@ -730,8 +791,9 @@ pub fn release (s: usize) {
  * Allocate a large object of `size` bytes in a span of its own, marked if the collector marks or
  * the end of a cycle came across it. Whether it is marked is read once it is allocated, under the
  * lock of the heap: read before, a handshake could scan the stack of the thread before the object
- * is there, and the sweep at the end of the cycle could free it before it is marked
- * @returns: the address of the object, zeroed as every free page is
+ * is there, and the sweep at the end of the cycle could free it before it is marked. Dirty pages
+ * are zeroed out of the lock, the span on no list and its object not allocated yet
+ * @returns: the address of the object, zeroed
  * */
 @{nogc, unsafe}
 pub fn allocLarge (size: usize, noscan: bool)-> usize {
@@ -741,10 +803,17 @@ pub fn allocLarge (size: usize, noscan: bool)-> usize {
 
     _yrt_i_nh_mutex_lock (lock);
     let s = allocPages (npages);
+    let dirty = { (*span (s)).dirty == 1u8 };
     initSpan (s, npages * PAGE, 1us, NLISTS);
+    if (dirty) {
+        _yrt_i_nh_mutex_unlock (lock);
+        memset ({ (*span (s)).base }, 0, npages * PAGE);
+        _yrt_i_nh_mutex_lock (lock);
+    }
 
     let dmut x = span (s);
     {
+        (*x).dirty = 0u8;
         (*x).noscan = cast!u8 (noscan);
         (*x).state = SPAN_LARGE;
         push ((*g).large, s);
