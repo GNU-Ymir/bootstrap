@@ -38,42 +38,47 @@ typedef struct _yrt_dcopy_map_node_t {
     void** to;
 }  _yrt_dcopy_map_node_t ;
 
-typedef struct _yrt_map_entry_t {
-    uint64_t hash;
-    struct _yrt_map_entry_t * next;
-} _yrt_map_entry_t;
+#define _YRT_MAP_KEY_BYTES 1 // a key equal to another when their rawSize bytes are
+#define _YRT_MAP_KEY_SLICE 2 // a slice equal to another when their elements of rawSize bytes are
 
-
-// The map info is a constant placed in the text
+/**
+ * The map info is a constant placed in the text by the compiler (lint/expander/global.yr)
+ * @info: cmp and hash are null for a key compared inline, as kind says; kind and rawSize, absent from the map infos
+ * of the compilers before them, are read only then
+ */
 typedef struct _yrt_map_info_t {
     uint8_t (*cmp) (uint8_t*, uint8_t*);
     uint64_t (*hash) (uint8_t*);
     size_t keySize;
     size_t valueSize;
+    size_t kind;
+    size_t rawSize;
 } _yrt_map_info_t;
 
+/**
+ * An open addressing hash table, as the SwissTable of hashbrown: a slot holds a key followed by its value, and a
+ * control byte per slot tells whether it is empty, deleted, or full with the 7 high bits of the hash of its key
+ * @warning: the compiler reads len, and lays out the five first fields (lint/expander/type.yr)
+ */
 typedef struct _yrt_map_content_t {
     _yrt_map_info_t * minfo;
-    _yrt_map_entry_t ** entries;
-    size_t len;
-    size_t cap;
-    size_t loaded;
-
-    // Bump allocator used to carve entry nodes out of a shared block, instead of
-    // one allocation per entry - see _map_entry_alloc in map.c
-    uint8_t * slabCur;
-    uint8_t * slabEnd;
-    size_t slabSize; // size in bytes of the slab slabCur/slabEnd currently point into
+    uint8_t * entries; // cap slots
+    size_t len;        // the full slots
+    size_t cap;        // the slots, 0 or a power of two
+    size_t loaded;     // the full or deleted slots
+    uint8_t * ctrl;    // cap + MAP_GROUP_WIDTH control bytes, the last ones mirroring the first ones
+    size_t stride;     // the bytes of a slot, from minfo
+    size_t keyKind;    // how the operations hash and compare a key, from minfo (see map.c)
 } _yrt_map_content_t;
 
 typedef struct _yrt_map_t {
-    _yrt_map_content_t * data;     // The number of elements in the map
+    _yrt_map_content_t * data;
 } _yrt_map_t;
 
 typedef struct _yrt_map_iterator_t {
     _yrt_map_t * mp;
-    _yrt_map_entry_t * current;
-    size_t rootIndex;
+    uint8_t * current; // the slot of the current entry
+    size_t rootIndex;  // the index of that slot
     uint8_t notEnd;
 } _yrt_map_iterator_t;
 
