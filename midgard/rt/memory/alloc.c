@@ -18,7 +18,29 @@ uint8_t* _yrt_alloc_block(size_t size) {
     return (uint8_t*) _yrt_i_gc_alloc (size);
 }
 
-void _yrt_alloc_slice_no_set (_yrt_slice_t * result, size_t len, size_t size) {
+// the largest small object of the collector, and its pages (core::nidhogg::state)
+#define YRT_GC_MAX_SMALL 32768
+#define YRT_GC_PAGE 8192
+
+/**
+ * @returns: the capacity of a slice of at least 'len' elements of 'size' bytes, grown from 'old':
+ * a power of two while the block is a small object, else at least twice 'old', filling the pages
+ * of the block once its header and the byte the collector adds past an object are counted
+ * */
+static size_t _yrt_i_slice_cap (size_t len, size_t old, size_t size) {
+	size_t over = sizeof (_yrt_slice_blk_info_t) + 1;
+	size_t cap = _yrt_i_next_pow2 (len);
+	if (cap * size + over <= YRT_GC_MAX_SMALL) return cap;
+
+	if (len < 2 * old) len = 2 * old;
+	size_t pages = (len * size + over + YRT_GC_PAGE - 1) / YRT_GC_PAGE;
+	return (pages * YRT_GC_PAGE - over) / size;
+}
+
+/**
+ * Allocate in 'result' a slice of 'len' elements of 'size' bytes, grown from one of 'old' elements
+ * */
+static void _yrt_i_alloc_slice (_yrt_slice_t * result, size_t len, size_t old, size_t size) {
 	_yrt_slice_t res;
 	if (len == 0) {
 		memset (&res, 0, sizeof (_yrt_slice_t));
@@ -26,7 +48,7 @@ void _yrt_alloc_slice_no_set (_yrt_slice_t * result, size_t len, size_t size) {
 		return;
 	}
 
-	size_t allocLen = _yrt_i_next_pow2 (len);
+	size_t allocLen = _yrt_i_slice_cap (len, old, size);
 	size_t allocSize = allocLen * size;
 	uint8_t* x = (uint8_t*) _yrt_i_gc_alloc (allocSize + sizeof (_yrt_slice_blk_info_t));
 	_yrt_slice_blk_info_t * blk = (_yrt_slice_blk_info_t*) (x);
@@ -38,6 +60,10 @@ void _yrt_alloc_slice_no_set (_yrt_slice_t * result, size_t len, size_t size) {
 	res.data = x + sizeof (_yrt_slice_blk_info_t);
 	res.blk_info = blk;
 	_yrt_i_gc_store (result, &res, sizeof (_yrt_slice_t));
+}
+
+void _yrt_alloc_slice_no_set (_yrt_slice_t * result, size_t len, size_t size) {
+	_yrt_i_alloc_slice (result, len, 0, size);
 }
 
 void _yrt_alloc_slice (_yrt_slice_t * result, uint8_t * addr, size_t len, size_t size) {
@@ -125,7 +151,7 @@ uint8_t* _yrt_i_grow_slice (_yrt_slice_t * result, size_t len, size_t size) {
 
 	if (!inPlace) {
 		void * oldData = result-> data;
-		_yrt_alloc_slice_no_set (result, oldLen + len, size);
+		_yrt_i_alloc_slice (result, oldLen + len, oldLen, size);
 		_yrt_i_gc_copy_new (result-> data, oldData, oldLen * size);
 
 		return (uint8_t*) result-> data + (oldLen * size);
