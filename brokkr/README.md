@@ -38,6 +38,19 @@ of a kind). With `-fyil`, they are instead written again into its directory hold
 blocks of them can be compiled apart and merged with `ld -r`: the clean phase of `gyllir`.
 
 ```sh
+brokkr __lib__.yr a.yil -fylib libx.ylib  # a library of YIL
+brokkr main.yr libx.ylib -I x -o main     # linked at the level of the YIL
+```
+
+`-fylib` writes a library of YIL instead of generating code: a zip archive of stored entries, one per module named
+after its `.yil` file, the `.yr` files given compiled to YIL first and cleaned with the `.yil` files as `-fyil` cleans
+them, and a `MANIFEST` naming the target, its architecture and the version of the encoding of the YIL. It holds no C
+source, whose objects go into a `.a` built apart. A `.ylib` given among the files is imported with the other YIL of
+the compilation, the `.yr` files compiled to YIL then imported with it, so that a symbol is defined once across
+packages, the date of an entry choosing between two definitions as the one of a file does; one compiled for another
+target, architecture or version of the YIL is refused.
+
+```sh
 brokkr main.yr -O1 -fdump-ymir
 ```
 
