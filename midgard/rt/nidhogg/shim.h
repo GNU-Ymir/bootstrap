@@ -255,6 +255,7 @@ void     _yrt_nh_store (void * dst, void * src, size_t size);
 void     _yrt_nh_store_ptr (void ** slot, void * val);
 void     _yrt_nh_clear (void * dst, size_t size);
 void     _yrt_nh_shade_range (void * src, size_t size);
+uint8_t  _yrt_nh_noscan (void * p);
 void     _yrt_nh_add_roots (void * lo, void * hi);
 void     _yrt_nh_remove_roots (void * lo, void * hi);
 void     _yrt_nh_register_thread (void);

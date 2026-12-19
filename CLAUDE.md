@@ -322,9 +322,11 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    (`lint/node`) — desugaring operators, normalizing control flow, scheduling destructors,
    finalizing types (`lint/expander`, `lint/optimizer`), and optionally serializing YIL
    (`lint/serialize`). After the optimizer, at every `-O`, `lint/lowering` checks that the
-   frames of the `@nogc` functions never allocate on the GC heap (on the expander output) and
-   makes every store of a pointer out of the frame a call to the write barrier of the concurrent
-   collector (`_yrt_nh_store_ptr`, `_yrt_nh_store` for an aggregate), which tests whether it marks
+   frames of the `@nogc` functions never allocate on the GC heap (on the expander output), makes
+   the runtime allocate a slice whose elements hold no pointer where the collector never scans it
+   (the `_noscan` variants of the slice functions, `lint/lowering/noscan`, the library testing the
+   same with `__pragma!has_pointers`), and makes every store of a pointer out of the frame a call
+   to the write barrier of the concurrent collector (`_yrt_nh_store_ptr`, `_yrt_nh_store` for an aggregate), which tests whether it marks
    and stores with no handshake in between; that lowered YIL is
    what is exported and compiled.
 

@@ -31,11 +31,11 @@ _yrt_slice_t _yrt_i_demangle_symbol (char * data, size_t len) {
 		if (nb != 0 && nb + current < len) {
 			if (i != 0) {
 				_yrt_slice_t tmp = _yrt_i_str_create ("::");
-				_yrt_append_slice (&ret, &tmp, sizeof (uint8_t));
+				_yrt_append_slice_noscan (&ret, &tmp, sizeof (uint8_t));
 			}
 
             _yrt_slice_t tmp = _yrt_i_str_copy_len (data + current, nb);
-            _yrt_append_slice (&ret, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&ret, &tmp, sizeof (uint8_t));
 
             current += nb;
             i += 1;
@@ -44,7 +44,7 @@ _yrt_slice_t _yrt_i_demangle_symbol (char * data, size_t len) {
 
     if (current < len && (data [current] == 'F' || data [current] == 'M' || data [current] == 'C' || data [current] == 'T')) {
 		_yrt_slice_t tmp = _yrt_i_str_create (" (...)");
-		_yrt_append_slice (&ret, &tmp, sizeof (uint8_t));
+		_yrt_append_slice_noscan (&ret, &tmp, sizeof (uint8_t));
     } 
     
     return ret;    
@@ -62,10 +62,10 @@ _yrt_slice_t _yrt_i_mangle_path (_yrt_slice_t data) {
     while (i < data.len) {
 		if (((uint8_t*) data.data) [i] == ':') {
 			_yrt_slice_t tmp = _yrt_i_str_from_int (current);
-			_yrt_append_slice (&str, &tmp, sizeof (uint8_t));
+			_yrt_append_slice_noscan (&str, &tmp, sizeof (uint8_t));
 
 			tmp = _yrt_i_str_create_len (data.data + start, current);
-			_yrt_append_slice (&str, &tmp, sizeof (uint8_t));
+			_yrt_append_slice_noscan (&str, &tmp, sizeof (uint8_t));
 			start += current + 2; // skip ::
 			current = 0;
 			i += 1;
@@ -78,10 +78,10 @@ _yrt_slice_t _yrt_i_mangle_path (_yrt_slice_t data) {
 
     if (current != 0) {
 		_yrt_slice_t tmp = _yrt_i_str_from_int (current);
-		_yrt_append_slice (&str, &tmp, sizeof (uint8_t));
+		_yrt_append_slice_noscan (&str, &tmp, sizeof (uint8_t));
 
 		tmp = _yrt_i_str_create_len (data.data + start, current);
-		_yrt_append_slice (&str, &tmp, sizeof (uint8_t));
+		_yrt_append_slice_noscan (&str, &tmp, sizeof (uint8_t));
     }
 
 	return str;

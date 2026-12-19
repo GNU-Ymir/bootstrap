@@ -90,7 +90,7 @@ _yrt_slice_t _yrt_capture_end () {
 
     flockfile (c-> file);
     if (c-> len != 0) {
-        _yrt_alloc_slice_no_set (&result, c-> len, 1);
+        _yrt_alloc_slice_no_set_noscan (&result, c-> len, 1);
         memcpy (result.data, c-> data, c-> len);
     }
 

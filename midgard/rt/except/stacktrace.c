@@ -157,49 +157,49 @@ _yrt_slice_t _yrt_exc_resolve_stack_trace (_yrt_slice_t syms) {
                 tmp = _yrt_i_str_create ("\n╞═ bt ═ #");
             }
 
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
             tmp = _yrt_i_str_from_int (i - 1);
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
 
             int need_break = 0;
             if (ref_sym.name.data != NULL) {
                 _yrt_slice_t name = _yrt_i_demangle_symbol (ref_sym.name.data, ref_sym.name.len);
 
                 tmp = _yrt_i_str_create (" in function \e[33m");
-                _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
-                _yrt_append_slice (&result, &name, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &name, sizeof (uint8_t));
                 tmp = _yrt_i_str_create ("\e[0m");
-                _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
                 need_break = (strcmp (name.data, "main (...)") == 0);
             }
 
             if (debugInfo.file.len != 0) {
                 tmp = _yrt_i_str_create ("\n│     ╘═> \e[32m");
-                _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
-                _yrt_append_slice (&result, &debugInfo.file, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &debugInfo.file, sizeof (uint8_t));
                 tmp = _yrt_i_str_create ("\e[0m:");
-                _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
                 tmp = _yrt_i_str_from_int (debugInfo.line);
-                _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+                _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
             }
 
             if (need_break) break;
         } else {
             _yrt_slice_t tmp = _yrt_i_str_create ("\n╞═ bt ╕ #");
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
             tmp = _yrt_i_str_from_int (i - 1);
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
             tmp = _yrt_i_str_create (" in ??\n│     ╘═> \e[32m");
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
             tmp = _yrt_i_str_create (filename);
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
             tmp = _yrt_i_str_create ("\e[0m");
-            _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+            _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
         }
     }
 
     _yrt_slice_t tmp = _yrt_i_str_create ("\n╰\0");
-    _yrt_append_slice (&result, &tmp, sizeof (uint8_t));
+    _yrt_append_slice_noscan (&result, &tmp, sizeof (uint8_t));
     free (messages);
     pthread_mutex_unlock (&__YRT_STACK_TRACE_MUTEX__);
 
