@@ -56,7 +56,7 @@ tools/make-wasm-zip.sh <dir>                      # <dir>/midgard-wasm32-wasip1_
 ```
 
 A release is built in three stages (`Dockerfile`): the compiler `.github/scripts/stage0-version.sh`
-names (gyc 1.18.0 for now, then the last brokkr of the minor before the one being built) builds brokkr, which builds midgard, and that pair
+names (the last brokkr of the minor before the one being built) builds brokkr, which builds midgard, and that pair
 builds everything again; the stage `wasm` then has that brokkr build the midgard of `wasm32-wasip1` with the
 wasi-sdk `WASI_SDK_VERSION` names in `YMIR_VERSION`. The version comes from the pull requests merged since the last tag
 (`.github/scripts/next-version.sh`): a minor for a `[feat]` or a `[breaking]`, a patch for `[fix]`
