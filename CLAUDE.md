@@ -282,7 +282,8 @@ uv run tests --wasm             # compile the cases for wasm32-wasip1 and run th
 (incremental, but it recompiles the changed frontend modules). A case is
 `tests/<suite>/<name>.yr` with its exact stdout in `<name>.out`, and optionally `.status` (exit
 code or `SIGABRT`), `.stderr` (lines it must contain), `.in` (stdin), `.flags` (extra gyc
-flags). A new case: write the `.yr`, run `uv run tests <name> --update`, then **read the `.out`
+flags), `.lib` (packages of the suite built first into a `.ylib` or a `.a`, and compiled with), `.cerr` (lines the
+compilation must print, the case failing to compile). A new case: write the `.yr`, run `uv run tests <name> --update`, then **read the `.out`
 it wrote** — it records what the program did, not what it should do. A failing run leaves its
 outputs in `../../build/tests/`. `--wasm` leaves out the suites a WebAssembly program cannot run
 (`WASM_UNSUPPORTED` of `ymir_dev/tests.py`) and the cases with a `<name>.nowasm`, which says why.
