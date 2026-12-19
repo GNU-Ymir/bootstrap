@@ -1,0 +1,245 @@
+in module_compiler;
+
+use brokkr::{codegen, error, library};
+
+use ymirc::errors;
+use ymirc::lint::serialize;
+
+use std::{fs, io};
+
+/**
+ * Compiles the Ymir files of a command line and its C sources, and writes what it asks for: the YIL of -fyil, an
+ * object file, the assembly, the LLVM IR, or the linked output
+ */
+pub record ModuleCompiler {
+
+    let _options: &BrokkrOptions;
+
+    pub self (options: &BrokkrOptions)
+        with _options = options
+    {}
+
+    /**
+     * Compile the files of the command line, and write what it asks for
+     * @throws:
+     *    - BackendError: if LLVM or the C compiler fails
+     *    - FsError: if a directory of the frontend cannot be created
+     *    - ErrorMsg: if a file does not compile
+     * @warning: exits with a failure status if the YIL has nodes brokkr does not lower yet
+     */
+    pub fn run(self)
+        throws BackendError, FsError, ErrorMsg
+    {
+        let opts = self._options;
+        let dmut tgt = copy Target(opts.triple, opts.optLevel);
+        let dmut gen = copy Generator(alias tgt, opts.files[0], debug-> opts.debug, coverage-> opts.unittest && opts.coverage);
+        let mut importer = serialize::YILImporter();
+        let mut toClean: [[c8]] = [];
+        if !opts.exportYIL() && importsYIL(opts.files) {
+            self.importAll(ref importer, tgt);
+        } else {
+            opts.configureFrontend(tgt, opts.yilDir);
+            for f in opts.files {
+                if frontend::isYIL(f) {
+                    toClean ~= [f];
+                } else {
+                    let nodes = frontend::parse(f);
+                    if !opts.exportYIL() && !opts.syntaxOnly {
+                        gen:.generateAll(nodes);
+                    }
+                }
+            }
+        }
+
+        if toClean.len != 0us {
+            frontend::cleanYIL(toClean);
+        }
+
+        if !importer.isEmpty() {
+            gen:.generateAll(importer.getNodes());
+        }
+
+        if opts.exportYIL() {
+            return;
+        }
+
+        if opts.syntaxOnly {
+            for c in opts.cSources {
+                opts.cCompiler(tgt).compile(c, syntaxOnly-> true);
+            }
+
+            return;
+        }
+
+        gen:.finalize();
+        if gen.unsupported.len != 0us {
+            if opts.emitLLVM {
+                gen.printTo(opts.output);
+            }
+
+            for u in gen.unsupported {
+                eprintln("brokkr: not supported yet: ", u);
+            }
+
+            etc::c::process::_yrt_exit(1i32);
+        }
+
+        gen.verify();
+        tgt.optimize(gen.llvmModule);
+        if opts.emitLLVM {
+            gen.printTo(opts.output);
+        }
+
+        if opts.link() {
+            self.linkExecutable(tgt, gen);
+        } else if !opts.emitLLVM {
+            self.emit(tgt, gen, opts.output, asm-> opts.emitAsm);
+            for c in opts.cSources {
+                opts.cCompiler(tgt).compile(c, asm-> opts.emitAsm);
+            }
+        }
+    }
+
+    /**
+     * Import into `importer` the YIL of the command line: its .yil files, the ones of its libraries, and its .yr
+     * files compiled to YIL, so that the definitions of a symbol they share are chosen among in one importer
+     * @throws:
+     *    - BackendError: if a library cannot be read, or was compiled for another target
+     *    - FsError: if a directory of the frontend cannot be created
+     *    - ErrorMsg: if a file does not compile, or a YIL file is malformed
+     */
+    fn importAll(self, ref mut importer: serialize::YILImporter, tgt: &Target)
+        throws BackendError, FsError, ErrorMsg
+    {
+        let tmp = tempDirectory(prefix-> "brokkr-");
+        {
+            let yilDir = tmp.push("yil");
+            self._options.configureFrontend(tgt, yilDir.toStr());
+            for f in self._options.files {
+                if isLibrary(f) {
+                    frontend::importLibrary(ref importer, f, tgt);
+                } else if frontend::isYIL(f) {
+                    frontend::importYIL(ref importer, f);
+                } else {
+                    frontend::parse(f);
+                }
+            }
+
+            for f in frontend::compiledYIL(yilDir) {
+                frontend::importYIL(ref importer, f);
+            }
+        } catch {
+            err: &BackendError => {
+                removeDir(tmp, recursive-> true);
+                throw err;
+            }
+            err: &FsError => {
+                removeDir(tmp, recursive-> true);
+                throw err;
+            }
+            err: &ErrorMsg => {
+                removeDir(tmp, recursive-> true);
+                throw err;
+            }
+        }
+
+        removeDir(tmp, recursive-> true);
+    }
+
+    /**
+     * Emit the module and compile the C sources to temporary object files, and link them into the output
+     * @throws:
+     *    - BackendError: if an object cannot be emitted or compiled, or the output cannot be linked
+     */
+    fn linkExecutable(self, tgt: &Target, gen: &Generator)
+        throws BackendError
+    {
+        let opts = self._options;
+        let tmp = tempDirectory(prefix-> "brokkr-");
+        {
+            self.emit(tgt, gen, tmp.push("main.o").toStr());
+            let mut objects: [[c8]] = [];
+            for i, c in opts.cSources {
+                let obj = tmp.push(std::conv::to!{[c8]} (i) ~ "-" ~ Path(c).stripExtension().file() ~ ".o").toStr();
+                opts.cCompiler(tgt).compile(c, output-> obj);
+                objects ~= [obj];
+            }
+
+            let inputs = replaceSources(opts.linkerArgs, opts.cSources, objects);
+            opts.linker(tgt, inputs).link(copy [tmp.push("main.o").toStr()], opts.output);
+        } catch {
+            err: &BackendError => {
+                removeDir(tmp, recursive-> true);
+                throw err;
+            }
+        }
+
+        removeDir(tmp, recursive-> true);
+    } catch {
+        err: &BackendError => { throw err; }
+        err: &FsError => { throw copy BackendError(err.msg); }
+    }
+
+    /**
+     * Write the object file, or the assembly, of the module of `gen`: on WebAssembly the clang of a wasi-sdk
+     * compiles its bitcode, the target machines of the C API of LLVM having no exception model
+     * @throws:
+     *    - BackendError: if the object cannot be emitted
+     */
+    fn emit(self, tgt: &Target, gen: &Generator, output: [c8], asm: bool = false)
+        throws BackendError
+    {
+        if !tgt.isWasm() {
+            tgt.emit(gen.llvmModule, output, asm-> asm);
+            return;
+        }
+
+        let tmp = tempDirectory(prefix-> "brokkr-");
+        {
+            let bc = tmp.push("module.bc").toStr();
+            gen.writeBitcode(bc);
+            self._options.cCompiler(tgt).compile(bc, output-> output, asm-> asm);
+        } catch {
+            err: &BackendError => {
+                removeDir(tmp, recursive-> true);
+                throw err;
+            }
+        }
+
+        removeDir(tmp, recursive-> true);
+    } catch {
+        err: &BackendError => { throw err; }
+        err: &FsError => { throw copy BackendError(err.msg); }
+    }
+}
+
+/**
+ * @returns: true if one of `files` is a YIL file or a library of YIL
+ */
+fn importsYIL(files: [[c8]])-> bool {
+    for f in files {
+        if frontend::isYIL(f) || isLibrary(f) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/**
+ * @returns: the inputs of the linker `link`, its C `sources` replaced in their order by their `objects`
+ */
+fn replaceSources(link: [[c8]], sources: [[c8]], objects: [[c8]])-> [[c8]] {
+    let mut res: [[c8]] = [];
+    let mut i = 0us;
+    for a in link {
+        if i < sources.len && a == sources[i] {
+            res ~= [objects[i]];
+            i += 1us;
+        } else {
+            res ~= [a];
+        }
+    }
+
+    res
+}
