@@ -65,6 +65,24 @@ static void _yrt_i_alloc_slice (_yrt_slice_t * result, size_t len, size_t old, s
 }
 
 /**
+ * Copy the 'size' bytes at 'src' into the new memory at 'dst', shading what they point to unless
+ * they hold no pointer ('noscan')
+ * */
+static inline void _yrt_i_copy_new (void * dst, const void * src, size_t size, uint8_t noscan) {
+	if (noscan) memcpy (dst, src, size);
+	else _yrt_i_gc_copy_new (dst, src, size);
+}
+
+/**
+ * Store the 'size' bytes at 'src' into the memory at 'dst', through the write barrier unless they
+ * hold no pointer ('noscan')
+ * */
+static inline void _yrt_i_store_elems (void * dst, const void * src, size_t size, uint8_t noscan) {
+	if (noscan) memmove (dst, src, size);
+	else _yrt_i_gc_store (dst, src, size);
+}
+
+/**
  * @returns: 1 iif the block of the slice 's' is one of the collector never scanned
  * */
 static uint8_t _yrt_i_slice_noscan (_yrt_slice_t * s) {
@@ -131,8 +149,8 @@ static void _yrt_i_concat_slices (_yrt_slice_t * result, _yrt_slice_t * left, _y
 	// filled aside: 'result' may be one of the parts
 	_yrt_slice_t res;
 	_yrt_i_alloc_slice (&res, left-> len + right-> len, 0, size, noscan);
-	_yrt_i_gc_copy_new (res.data, left-> data, left-> len * size);
-	_yrt_i_gc_copy_new ((uint8_t*) res.data + (left-> len * size), right-> data, right-> len * size);
+	_yrt_i_copy_new (res.data, left-> data, left-> len * size, noscan);
+	_yrt_i_copy_new ((uint8_t*) res.data + (left-> len * size), right-> data, right-> len * size, noscan);
 	_yrt_i_gc_store (result, &res, sizeof (_yrt_slice_t));
 }
 
@@ -160,7 +178,7 @@ static void _yrt_i_concat_slices_n (_yrt_slice_t * result, _yrt_slice_t * parts,
 	uint8_t * out = (uint8_t*) res.data;
 	for (size_t i = 0 ; i < nb ; i++) {
 		if (parts [i].len == 0) continue;
-		_yrt_i_gc_copy_new (out, parts [i].data, parts [i].len * size);
+		_yrt_i_copy_new (out, parts [i].data, parts [i].len * size, noscan);
 		out += parts [i].len * size;
 	}
 
@@ -184,7 +202,7 @@ static void _yrt_i_append_slice (_yrt_slice_t * result, _yrt_slice_t * right, si
 	void * rdata = right-> data;
 
 	uint8_t * out = _yrt_i_grow_slice (result, rlen, size, noscan);
-	_yrt_i_gc_store (out, rdata, rlen * size);
+	_yrt_i_store_elems (out, rdata, rlen * size, noscan);
 }
 
 void _yrt_append_slice (_yrt_slice_t * result, _yrt_slice_t * right, size_t size) {
@@ -210,7 +228,7 @@ uint8_t* _yrt_i_grow_slice (_yrt_slice_t * result, size_t len, size_t size, uint
 	if (!inPlace) {
 		void * oldData = result-> data;
 		_yrt_i_alloc_slice (result, oldLen + len, oldLen, size, noscan);
-		_yrt_i_gc_copy_new (result-> data, oldData, oldLen * size);
+		_yrt_i_copy_new (result-> data, oldData, oldLen * size, noscan);
 
 		return (uint8_t*) result-> data + (oldLen * size);
 	}
@@ -240,7 +258,8 @@ static uint8_t _yrt_i_slice_ends_block (_yrt_slice_t * s, size_t size) {
 static void _yrt_i_realloc_slice (_yrt_slice_t * s, size_t cap, size_t size) {
 	_yrt_slice_t res;
 	size_t blockSize = cap * size + sizeof (_yrt_slice_blk_info_t);
-	uint8_t* x = (uint8_t*) (_yrt_i_slice_noscan (s) ? _yrt_i_gc_alloc_atomic (blockSize) : _yrt_i_gc_alloc (blockSize));
+	uint8_t noscan = _yrt_i_slice_noscan (s);
+	uint8_t* x = (uint8_t*) (noscan ? _yrt_i_gc_alloc_atomic (blockSize) : _yrt_i_gc_alloc (blockSize));
 	_yrt_slice_blk_info_t * blk = (_yrt_slice_blk_info_t*) (x);
 
 	blk-> cap = cap;
@@ -249,7 +268,7 @@ static void _yrt_i_realloc_slice (_yrt_slice_t * s, size_t cap, size_t size) {
 	res.len = s-> len;
 	res.data = x + sizeof (_yrt_slice_blk_info_t);
 	res.blk_info = blk;
-	_yrt_i_gc_copy_new (res.data, s-> data, s-> len * size);
+	_yrt_i_copy_new (res.data, s-> data, s-> len * size, noscan);
 	_yrt_i_gc_store (s, &res, sizeof (_yrt_slice_t));
 }
 
