@@ -99,6 +99,7 @@ deliberately carry no code, and have no page here.
 | [E2027](E2027.md) | `POSTFIX_KEYWORD_CALL` | a postfix <> is a keyword, not a member, it cannot be called |
 | [E2028](E2028.md) | `KEYWORD_IDENTIFIER` | <> is a keyword, not an identifier |
 | [E2029](E2029.md) | `OPTION_CTOR_EMPTY` | <> builds an option from the value it holds, but none is given |
+| [E2030](E2030.md) | `NESTING_LIMIT` | the source is nested deeper than its limit of <> levels |
 
 ## E3xxx -- declaration
 
