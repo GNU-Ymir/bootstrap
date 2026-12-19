@@ -425,11 +425,16 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
 - `NIDHOGG_MEMLIMIT` (bytes, or with a `K`/`M`/`G`/`T` suffix, `iB` optional) lowers the goal to
   15/16 of the limit and the hard limit to the limit, never closer to the live heap than 1MiB or a
   sixteenth of it (`limits`): a live heap past the limit makes the cycles run back to back, not
-  fail. At the end of a cycle, a chunk left entirely free by two cycles in a row is unmapped while
-  the chunks left hold the goal, and any entirely free one while the heap maps more than the limit
-  (`releaseChunks`, after the sweep, under the heap lock: Lemma 7 of `doc/nidhogg.md`).
-  A freed run of 8 pages or more is zeroed by giving the system pages it covers back
-  (`releaseZeroed`: `MADV_DONTNEED` on Linux, a new `MAP_FIXED` mapping on macOS, whose
+  fail. The pages a span frees stay mapped and dirty, unless a limit has them given back at once: a
+  large object reusing them zeroes them, out of the heap lock, a small object being zeroed anyway,
+  so that a program allocating a large object at each step does not page fault on every page of it.
+  At the end of a cycle, a chunk left entirely free by two cycles in a row is unmapped while the
+  chunks left hold the goal, and any entirely free one while the heap maps more than the limit; then
+  a dirty free run of 8 pages or more, free for two cycles, is given back to the system while the
+  heap holds more than the goal. A cycle a thread asked for (`_yrt_gc_collect`), a cycle under a
+  limit, and the collector once idle for 100ms give back every free chunk and run past the goal at
+  once (`releaseChunks`, after the sweep, under the heap lock: Lemma 7 of `doc/nidhogg.md`;
+  `releaseZeroed`: `MADV_DONTNEED` on Linux, a new `MAP_FIXED` mapping on macOS, whose
   `MADV_DONTNEED` keeps the content, and whose pages are 16KiB, twice the ones of the heap).
 - On WebAssembly (`#if WebAssembly`, wasm32-wasi, brokkr's `--target wasm32-wasip1`) a program has one
   thread and nidhogg collects with it stopped: `rt/nidhogg/wasm.c` replaces the threaded parts of the

@@ -242,7 +242,9 @@ cycle (handled in [§6](#6-the-sweep)).
 *Large objects* (`allocLarge`) get a span of their own, pushed onto `large`, which `sweepAll` walks
 under the heap lock. The same decision is made after `spanAlloc` and **under the heap lock**, so
 the same two cases apply, and the end-of-cycle sweep cannot run between the allocation and the
-decision.
+decision. Dirty pages are zeroed before, out of the lock, in a span on no list whose object is not
+allocated yet: no sweep or release reaches it, and a word pointing into it finds no object
+(`findObject`).
 
 The proof is what exposed a defect of the code before this branch. `allocLarge` was given
 `black = marking()`, read before taking the heap lock. A thread reading 0 and then waiting on that
@@ -331,7 +333,8 @@ by the collector, and by allocations under the heap lock (`allocPages`) only. A 
 when a free span covers all of it (`freeOver`), so it holds no object. `unmapChunk` takes its pages
 out of the free spans and clears its page table before `munmap`: no allocation gets them again,
 and a word pointing into it, a stale one scanned conservatively, finds no span (`spanOf`) and shades
-nothing. A page table is never freed: a chunk mapped later at that address reuses the cleared one
+nothing. The pages it gives back to the system (`releasePages`) lie in free spans, which hold no
+object. A page table is never freed: a chunk mapped later at that address reuses the cleared one
 (`registerChunk`). `clearAllMarks`, `rescan` and `verifyHeap` walk the chunks still listed, which
 only the collector removes. ∎
 
