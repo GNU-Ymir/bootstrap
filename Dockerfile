@@ -61,19 +61,22 @@ RUN set -- $STAGE0_COMPILER \
     && gyllir build brokkr --release \
     && tools/make-deb.sh /deb/stage0
 
-# Every later stage builds with the brokkr the stage before installed.
+# Every later stage builds with the brokkr the stage before installed. The release midgard is built
+# --release, so that its modules are compiled together and may inline one another.
 FROM stage0 AS stage1
 RUN dpkg -i /deb/stage0/*.deb \
     && printf '[compiler]\nbin = "brokkr"\n' > gyllir.toml.override \
     && sh tools/set-version.sh \
-    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
+    && gyllir build midgard.gymidgard_release --release \
+    && for t in gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-deb.sh /deb/stage1 --with-midgard
 
 FROM stage1 AS stage2
 RUN dpkg -i /deb/stage1/*.deb \
     && rm -rf ymirc/.target brokkr/.target midgard/.target \
     && gyllir build brokkr --release \
-    && for t in gymidgard_release gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
+    && gyllir build midgard.gymidgard_release --release \
+    && for t in gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-deb.sh /deb/release --with-midgard
 
 # gyllir archives with the `ar` of the PATH and merges the objects of a target with its `ld -r`: they
@@ -92,7 +95,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends zip && rm -rf /
     && printf '#!/bin/sh\nexec /opt/wasi-sdk/bin/wasm-ld "$@"\n' > /opt/wasi-bin/ld \
     && chmod 0755 /opt/wasi-bin/ld
 RUN dpkg -i /deb/release/*.deb \
-    && for t in gymidgard_wasm_release gymidgard_wasm_debug gymidgard_wasm_tests; do \
+    && PATH="/opt/wasi-bin:$PATH" gyllir build midgard.gymidgard_wasm_release --release \
+    && for t in gymidgard_wasm_debug gymidgard_wasm_tests; do \
            PATH="/opt/wasi-bin:$PATH" gyllir build "midgard.$t" || exit 1; done \
     && tools/make-wasm-zip.sh /wasm/release
 
