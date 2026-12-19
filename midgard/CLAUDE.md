@@ -429,9 +429,10 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
   large object reusing them zeroes them, out of the heap lock, a small object being zeroed anyway,
   so that a program allocating a large object at each step does not page fault on every page of it.
   At the end of a cycle, a chunk left entirely free by two cycles in a row is unmapped while the
-  chunks left hold the goal, and any entirely free one while the heap maps more than the limit; then
-  a dirty free run of 8 pages or more, free for two cycles, is given back to the system while the
-  heap holds more than the goal. A cycle a thread asked for (`_yrt_gc_collect`), a cycle under a
+  chunks left hold the goal and the most pages the heap used during the last two windows of 16
+  cycles (the garbage of a cycle takes them again, a peak coming back every few cycles), and any
+  entirely free one while the heap maps more than the limit; then a dirty free run of 8 pages or
+  more, free for two cycles, is given back to the system while the heap holds more than that. A cycle a thread asked for (`_yrt_gc_collect`), a cycle under a
   limit, and the collector once idle for 100ms give back every free chunk and run past the goal at
   once (`releaseChunks`, after the sweep, under the heap lock: Lemma 7 of `doc/nidhogg.md`;
   `releaseZeroed`: `MADV_DONTNEED` on Linux, a new `MAP_FIXED` mapping on macOS, whose
