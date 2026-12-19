@@ -402,6 +402,12 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
   handler, threads, `dl_iterate_phdr` or the images of dyld on macOS, and the stores through the barrier, built on its thread
   locals and inlined there, since a call per store of a pointer is what they cost). Building midgard therefore needs a `gyc` that knows
   `@nogc` and emits the barriers (YMI-269).
+- A slice whose elements hold no pointer is allocated where the collector never scans it
+  (`NH_NOSCAN`): ymirc lowers its allocations, copies, concatenations and appends to the `_noscan`
+  variants of the slice functions of `rt/memory/alloc.c`, `allocArray!T` tests
+  `__pragma!has_pointers (T)`, the byte strings of the rt call the variants, and a block grown,
+  reserved or shrunk keeps the flag of the old one (`_yrt_nh_noscan`). An address held only as an
+  integer keeps nothing alive, as a store of one takes no barrier anyway.
 - C code storing a pointer into collected memory goes through the barrier too: the helpers of
   `rt/utils/gc.h` (`_yrt_i_gc_store`, `_yrt_i_gc_store_ptr`, `_yrt_i_gc_clear`, calling the stores
   of the shim, and
