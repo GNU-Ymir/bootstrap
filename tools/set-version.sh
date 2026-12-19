@@ -35,7 +35,7 @@ rewrite ymirc/src/ymirc/global/common.yr \
     -e "s/^pub lazy __YMIR_VERSION__ = \"[^\"]*\";/pub lazy __YMIR_VERSION__ = \"$SHORT\";/" \
     -e "s/^pub lazy MIDGARD_VERSION = \"[^\"]*\";/pub lazy MIDGARD_VERSION = \"$SHORT\";/"
 
-rewrite brokkr/src/brokkr/driver/arguments.yr \
+rewrite brokkr/src/brokkr/driver/version.yr \
     -e "s/^pub lazy VERSION = \"[^\"]*\";/pub lazy VERSION = \"$VERSION\";/"
 
 # The short commit (-dirty when a tracked file differs from it) and the UTC date of the checkout,

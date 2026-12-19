@@ -28,7 +28,9 @@ Code layout:
 - a package (`codegen`, `driver`) declares its modules private (`mod ::x;`) and exports through
   `pub def X: x::X;` in its root module only what other packages or the tests use; its modules see
   those aliases without importing one another for them
-- `main.yr` only creates the `BrokkrManager` of the command line and runs it, as gyllir does
+- `main.yr` only creates the `BrokkrManager` of the command line and runs it, as gyllir does; the manager only
+  dispatches on the `BrokkrAction` of its `BrokkrOptions`, to one record per job (`ModuleCompiler`,
+  `LibraryWriter`, `CRunner`), as `GyllirManager` does to its `Repo*` records
 
 Concise comments:
 - only describe what the functions do, not what the current work is adding

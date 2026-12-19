@@ -3,330 +3,70 @@ in manager;
 use brokkr::{codegen, error};
 
 use ymirc::errors;
-use ymirc::global::common;
-use ymirc::lint::serialize;
 use ymirc::utils::format;
 
-use std::{concurrency, env, fs, io};
+use std::{fs, io};
 
 /**
- * Runs what the command line of brokkr asks: a compilation, a link, or the C compiler on a command line of C sources
+ * Runs what the command line of brokkr asks: a compilation, a library of YIL, a link, or the C compiler on a
+ * command line of C sources
  */
 pub class BrokkrManager {
 
-    let _options: BrokkrOptions;
+    let _options: &BrokkrOptions;
 
     /**
      * @params:
      *    - args: the command line
-     * @warning: exits when the command line is malformed, or only asks for the help or the version
+     * @warning: exits when the command line is malformed
      */
     pub self (args: [[c8]])
-        with _options = BrokkrArgumentParser().parse(args)
+        with _options = readOptions(args)
     {}
 
     /**
      * Run the command line, and exit with a failure status if it fails
      */
     pub fn run(self) {
-        if self._options.ccArgs.len != 0us {
-            self.compileC();
-        } else if self._options.files.len == 0us {
-            let tgt = copy Target(self._options.triple, 0u32);
-            self.linker(tgt, self._options.linkerArgs).link(copy [], self._options.output);
-        } else {
-            self.compile();
-        }
-    } catch {
-        err: &BackendError => { self.fail("brokkr: " ~ err.msg); }
-        err: &FsError => { self.fail("brokkr: " ~ err.msg); }
-        err: &ErrorMsg => { self.fail(ymirc::utils::format::format("%", err)); }
-    }
-
-    /**
-     * Compile the files of the command line, the C sources with the C compiler, and write what it asks for
-     * @throws:
-     *    - BackendError: if LLVM or the C compiler fails, or the YIL has nodes brokkr does not lower yet
-     *    - FsError: if a directory of the frontend cannot be created
-     *    - ErrorMsg: if a file does not compile
-     */
-    fn compile(self)
-        throws BackendError, FsError, ErrorMsg
-    {
         let opts = self._options;
-        let dmut tgt = copy Target(opts.triple, opts.optLevel);
-        frontend::configure(tgt,
-                            prefix-> opts.prefix,
-                            includes-> opts.includes,
-                            versions-> opts.versions,
-                            modules-> opts.modules,
-                            yilDir-> opts.yilDir,
-                            depsDir-> opts.depsDir,
-                            docFile-> opts.docFile,
-                            debug-> opts.debug,
-                            standalone-> opts.standalone,
-                            unittest-> opts.unittest,
-                            coverage-> opts.coverage,
-                            verbose-> opts.verbose,
-                            optLevel-> opts.optLevel,
-                            dumpYmir-> opts.dumpYmir);
-
-        let dmut gen = copy Generator(alias tgt, opts.files[0], debug-> opts.debug, coverage-> opts.unittest && opts.coverage);
-        let mut importer = serialize::YILImporter();
-        let mut toClean: [[c8]] = [];
-        for f in opts.files {
-            if frontend::isYIL(f) {
-                if opts.exportYIL() {
-                    toClean ~= [f];
-                } else {
-                    frontend::importYIL(ref importer, f);
-                }
-            } else {
-                let nodes = frontend::parse(f);
-                if !opts.exportYIL() && !opts.syntaxOnly {
-                    gen:.generateAll(nodes);
-                }
-            }
-        }
-
-        if toClean.len != 0us {
-            frontend::cleanYIL(toClean);
-        }
-
-        if !importer.isEmpty() {
-            gen:.generateAll(importer.getNodes());
-        }
-
-        if opts.exportYIL() {
-            return;
-        }
-
-        if opts.syntaxOnly {
-            for c in opts.cSources {
-                self.cCompiler(tgt).compile(c, syntaxOnly-> true);
-            }
-
-            return;
-        }
-
-        gen:.finalize();
-        if gen.unsupported.len != 0us {
-            if opts.emitLLVM {
-                gen.printTo(opts.output);
-            }
-
-            for u in gen.unsupported {
-                eprintln("brokkr: not supported yet: ", u);
-            }
-
-            etc::c::process::_yrt_exit(1i32);
-        }
-
-        gen.verify();
-        tgt.optimize(gen.llvmModule);
-        if opts.emitLLVM {
-            gen.printTo(opts.output);
-        }
-
-        if opts.link() {
-            self.linkExecutable(tgt, gen);
-        } else if !opts.emitLLVM {
-            self.emit(tgt, gen, opts.output, asm-> opts.emitAsm);
-            for c in opts.cSources {
-                self.cCompiler(tgt).compile(c, asm-> opts.emitAsm);
-            }
-        }
-    }
-
-    /**
-     * Emit the module and compile the C sources to temporary object files, and link them into the output
-     * @throws:
-     *    - BackendError: if an object cannot be emitted or compiled, or the output cannot be linked
-     */
-    fn linkExecutable(self, tgt: &Target, gen: &Generator)
-        throws BackendError
-    {
-        let tmp = tempDirectory(prefix-> "brokkr-");
-        {
-            self.emit(tgt, gen, tmp.push("main.o").toStr());
-            let mut objects: [[c8]] = [];
-            for i, c in self._options.cSources {
-                let obj = tmp.push(std::conv::to!{[c8]} (i) ~ "-" ~ Path(c).stripExtension().file() ~ ".o").toStr();
-                self.cCompiler(tgt).compile(c, output-> obj);
-                objects ~= [obj];
-            }
-
-            let inputs = replaceSources(self._options.linkerArgs, self._options.cSources, objects);
-            self.linker(tgt, inputs).link(copy [tmp.push("main.o").toStr()], self._options.output);
-        } catch {
-            err: &BackendError => {
-                removeDir(tmp, recursive-> true);
-                throw err;
-            }
-        }
-
-        removeDir(tmp, recursive-> true);
-    } catch {
-        err: &BackendError => { throw err; }
-        err: &FsError => { throw copy BackendError(err.msg); }
-    }
-
-    /**
-     * Write the object file, or the assembly, of the module of `gen`: on WebAssembly the clang of a wasi-sdk
-     * compiles its bitcode, the target machines of the C API of LLVM having no exception model
-     * @throws:
-     *    - BackendError: if the object cannot be emitted
-     */
-    fn emit(self, tgt: &Target, gen: &Generator, output: [c8], asm: bool = false)
-        throws BackendError
-    {
-        if !tgt.isWasm() {
-            tgt.emit(gen.llvmModule, output, asm-> asm);
-            return;
-        }
-
-        let tmp = tempDirectory(prefix-> "brokkr-");
-        {
-            let bc = tmp.push("module.bc").toStr();
-            gen.writeBitcode(bc);
-            self.cCompiler(tgt).compile(bc, output-> output, asm-> asm);
-        } catch {
-            err: &BackendError => {
-                removeDir(tmp, recursive-> true);
-                throw err;
-            }
-        }
-
-        removeDir(tmp, recursive-> true);
-    } catch {
-        err: &BackendError => { throw err; }
-        err: &FsError => { throw copy BackendError(err.msg); }
-    }
-
-    /**
-     * @returns: the linker of `inputs` to `tgt`, the objects, libraries and options of the command line, with the midgard of brokkr
-     */
-    fn linker(self, tgt: &Target, inputs: [[c8]])-> &Linker {
-        copy Linker(common::MIDGARD_VERSION,
-                    debug-> self._options.debug,
-                    noMidgard-> self._options.noMidgard,
-                    inputs-> inputs,
-                    unittest-> self._options.unittest,
-                    darwin-> tgt.isDarwin(),
-                    cc-> cCompilerOf(tgt.isWasm()),
-                    wasmTarget-> wasmTriple(tgt),
-                    prefix-> self._options.prefix)
-    }
-
-    /**
-     * @returns: the compiler of the C sources of the command line, for `tgt`
-     */
-    fn cCompiler(self, tgt: &Target)-> &CCompiler {
-        copy CCompiler(self._options.optLevel,
-                       debug-> self._options.debug,
-                       pic-> self._options.pic,
-                       includes-> self._options.includes,
-                       cc-> cCompilerOf(tgt.isWasm()),
-                       wasmTarget-> wasmTriple(tgt))
-    }
-
-    /**
-     * Compile C sources with the C compiler, as gyc does, and exit with its status, with the clang of a wasi-sdk
-     * when the command line targets WebAssembly
-     */
-    fn compileC(self) {
-        let (triple, rest) = splitTarget(self._options.ccArgs);
-        let wasm = isWasmTriple(triple);
-        let cc = cCompilerOf(wasm);
-        let args = if wasm { wasmCommandLine(triple, rest) } else { self._options.ccArgs };
-        let dmut proc = copy SubProcess(cc, args);
-        {
-            proc:.start(redirect-> false);
-        } catch {
-            _ => { self.fail("brokkr: cannot run " ~ cc); }
-        }
-
-        etc::c::process::_yrt_exit(proc:.waitBlocking());
-    }
-
-    /**
-     * Print `msg` on the error output, and exit with a failure status
-     */
-    fn fail(self, msg: [c8]) {
-        eprintln(msg);
-        etc::c::process::_yrt_exit(1i32);
-    }
-}
-
-/**
- * @returns: the triple of `tgt` if it is WebAssembly, empty otherwise
- */
-fn wasmTriple(tgt: &Target)-> [c8] {
-    if tgt.isWasm() { tgt.triple } else { "" }
-}
-
-/**
- * @returns: the triple of the `--target` of a command line, `--target=<triple>` or `--target <triple>`, and the
- *           command line without it
- */
-fn splitTarget(args: [[c8]])-> ([c8], [[c8]]) {
-    let mut triple: [c8] = "";
-    let mut rest: [[c8]] = [];
-    let mut i = 0us;
-    while i < args.len {
-        let a = args[i];
-        if a == "--target" && i + 1us < args.len {
-            triple = args[i + 1us];
-            i += 2us;
-            continue;
-        }
-
-        if a.len > 9us && a[0us .. 9us] == "--target=" {
-            triple = a[9us .. $];
+        if opts.action == BrokkrAction::HELP {
+            println(opts.help);
+        } else if opts.action == BrokkrAction::VERSION {
+            println(versionLine());
+        } else if opts.action == BrokkrAction::CC {
+            etc::c::process::_yrt_exit(CRunner(opts.ccArgs).run());
+        } else if opts.action == BrokkrAction::LINK {
+            opts.linker(copy Target(opts.triple, 0u32), opts.linkerArgs).link(copy [], opts.output);
+        } else if opts.action == BrokkrAction::LIBRARY {
+            LibraryWriter(opts).run();
         } else {
-            rest ~= [a];
+            ModuleCompiler(opts).run();
         }
-
-        i += 1us;
+    } catch {
+        err: &BackendError => { fail("brokkr: " ~ err.msg); }
+        err: &FsError => { fail("brokkr: " ~ err.msg); }
+        err: &ErrorMsg => { fail(ymirc::utils::format::format("%", err)); }
     }
-
-    (triple, rest)
 }
 
 /**
- * @returns: true if `triple` names a WebAssembly architecture
+ * @returns: the options of the command line `args`
+ * @warning: exits with the status 2 when it is malformed, printing why
  */
-fn isWasmTriple(triple: [c8])-> bool {
-    triple.len >= 4us && triple[0us .. 4us] == "wasm"
+fn readOptions(args: [[c8]])-> &BrokkrOptions {
+    copy BrokkrOptions(args)
+} catch {
+    err: &OptionError => {
+        eprintln(err.msg);
+        etc::c::process::_yrt_exit(2i32);
+        panic;
+    }
 }
 
 /**
- * @returns: the C compiler of a target, the clang of the wasi-sdk of `WASI_SDK_PATH` (`/opt/wasi-sdk` when unset) for
- *           WebAssembly, `cc` otherwise
+ * Print `msg` on the error output, and exit with a failure status
  */
-fn cCompilerOf(wasm: bool)-> [c8] {
-    if !wasm {
-        return "cc";
-    }
-
-    let sdk = unsafe { std::env::getVar("WASI_SDK_PATH") };
-    (if sdk.len == 0us { "/opt/wasi-sdk" } else { sdk }) ~ "/bin/clang"
-}
-
-/**
- * @returns: the inputs of the linker `link`, its C `sources` replaced in their order by their `objects`
- */
-fn replaceSources(link: [[c8]], sources: [[c8]], objects: [[c8]])-> [[c8]] {
-    let mut res: [[c8]] = [];
-    let mut i = 0us;
-    for a in link {
-        if i < sources.len && a == sources[i] {
-            res ~= [objects[i]];
-            i += 1us;
-        } else {
-            res ~= [a];
-        }
-    }
-
-    res
+fn fail(msg: [c8]) {
+    eprintln(msg);
+    etc::c::process::_yrt_exit(1i32);
 }

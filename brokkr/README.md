@@ -26,7 +26,8 @@ brokkr main.yr -fmodule main.yr -fmodule util.yr -fyil yil -fdump-deps deps
 
 writes `yil/<module>.yil` for each `-fmodule` (the whole package when there is none), and their
 `.deps` / `.syms` files into `deps/`, without generating code: it is the way `gyllir` compiles the
-modules of a package apart, a `brokkr` being usable as its `compiler`. `-fPIC` and `-fv` are accepted as gyc does.
+modules of a package apart, a `brokkr` being usable as its `compiler`. `-fPIC` and `-fv` are accepted as gyc does, `-c` and `-o`
+refused, `-fyil` and `-fylib` writing no object file.
 
 ```sh
 brokkr a.yil b.yil -c -o x.o          # YIL files generated in one module
@@ -38,6 +39,19 @@ of a kind). With `-fyil`, they are instead written again into its directory hold
 blocks of them can be compiled apart and merged with `ld -r`: the clean phase of `gyllir`.
 
 ```sh
+brokkr __lib__.yr a.yil -fylib libx.ylib  # a library of YIL
+brokkr main.yr libx.ylib -I x -o main     # linked at the level of the YIL
+```
+
+`-fylib` writes a library of YIL instead of generating code: a zip archive of stored entries, one per module named
+after its `.yil` file, the `.yr` files given compiled to YIL first and cleaned with the `.yil` files as `-fyil` cleans
+them, and a `MANIFEST` naming the target, its architecture and the version of the encoding of the YIL. It holds no C
+source, whose objects go into a `.a` built apart. A `.ylib` given among the files is imported with the other YIL of
+the compilation, the `.yr` files compiled to YIL then imported with it, so that a symbol is defined once across
+packages, the date of an entry choosing between two definitions as the one of a file does; one compiled for another
+target, architecture or version of the YIL is refused.
+
+```sh
 brokkr main.yr -O1 -fdump-ymir
 ```
 
@@ -45,12 +59,14 @@ writes, as gyc does, the text of what the frontend makes of `main.yr` next to it
 validation (`main.yr.ydump-decls.1`, `.2`), the semantic generators (`.ydump-sem`), the expanded YIL (`.ydump-yil`),
 the YIL after each optimization pass (`.ydump-yil.<n>.<pass>`) and once optimized (`.ydump-yil-opt`).
 
-Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>`, `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
+Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>` (or `g`, `s`, `z` and `fast`, as gcc reads them, the last `-O` winning), `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-v`; `brokkr --help` lists them.
 
 The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
-`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. `--version` prints `brokkr <version> (<commit> <date>)`, the versions `BROKKR_COMMIT` and `BROKKR_COMMIT_DATE` of the brokkr target, which `tools/set-version.sh` writes into `gyllir.toml.override` (`-dirty` when a tracked file differs from the commit, no parenthesis when they are empty); midgard is released with brokkr, under its version, which gyllir reads from that line.
+`-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. The argument
+after an option taking a value is that value, whatever it looks like (`-fyil out.o`). A command line that is malformed, or asks for
+what brokkr cannot do, is refused with the status 2. `--version` prints `brokkr <version> (<commit> <date>)`, the versions `BROKKR_COMMIT` and `BROKKR_COMMIT_DATE` of the brokkr target, which `tools/set-version.sh` writes into `gyllir.toml.override` (`-dirty` when a tracked file differs from the commit, no parenthesis when they are empty); midgard is released with brokkr, under its version, which gyllir reads from that line.
 
 `-funittest` compiles the `__test` frames and the test main of the frontend, with the code coverage instrumentation it adds
 unless `-fno-coverage` is given, which `libgymidgard-tests` reads: `gyllir test` runs the tests of midgard with a `brokkr` compiler,
@@ -66,7 +82,7 @@ Each package exports through its root module only what the others use, one class
 | module | role |
 |---|---|
 | `main.yr` | creates the `BrokkrManager` of the command line, and runs it |
-| `brokkr::driver` | the `BrokkrManager` running a compilation, a link or `cc`, the `BrokkrArgumentParser` reading the command line of gyc into `BrokkrOptions`, the `CCompiler` of the C sources along Ymir ones, and the `Linker` of the object files with midgard |
+| `brokkr::driver` | the `BrokkrOptions` read and checked from the command line of gyc, the `BrokkrManager` dispatching on the `BrokkrAction` they ask for to the `ModuleCompiler`, the `LibraryWriter` of `-fylib`, the `Linker` of the object files with midgard, or the `CRunner` handing a command line of C sources to `cc`, and the `CCompiler` of the C sources along Ymir ones |
 | `brokkr::frontend` | sets the ymirc state for the target, and parses a file into YIL |
 | `brokkr::codegen` | the `Generator` lowering the YIL nodes and types into an LLVM module, the `Target` machine and its data layout, and the `Abi` passing tuples and arrays to functions |
 | `brokkr::codegen::frame` | lowers the body of a frame into an LLVM function |
