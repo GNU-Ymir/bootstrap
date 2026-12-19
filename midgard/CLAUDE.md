@@ -203,8 +203,10 @@ Two separate versions live at the repo root, and mixing them up is the classic b
   `midgard_tests`) are copied to the repo root — unversioned names, unlike the old CMake
   `gymidgard-*_<midgardShortVersion>` scheme.
 - The optimization of the libraries is in their flags, Ymir and C alike: `-O3` for
-  `gymidgard_release`, `-O1 -g` for `gymidgard_debug`. gyllir passes `-O3` only to a `--release`
-  build, which neither the `Dockerfile` nor the preview asks: without them, the collector runs at `-O0`.
+  `gymidgard_release`, `-O1 -g` for `gymidgard_debug`. The `Dockerfile` and the preview build
+  `gymidgard_release` (and `gymidgard_wasm_release`) with `--release`, gyllir then compiling the YIL
+  of every module in one brokkr: without it, it compiles blocks of modules apart, with `-g`, and a
+  call from a block to another is never inlined.
 - Run tests: `./midgard_tests` (add `-f <pattern>` to filter, `-sf` to stop on first failure,
   `--resume` to re-run only previously-failed tests, `-cov` for a coverage report, `-ct` for a
   call-tree report, `-m` to list each file's uncovered lines under the coverage report, `-d` to

@@ -48,11 +48,11 @@ and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; 
 ## Building
 
 ```sh
-gyllir build ymirc                        # ymirc/libymirc.a
-gyllir build brokkr --release             # brokkr/bin/brokkr, ymirc included
-gyllir build midgard.gymidgard_release    # midgard, with -nostdinc: a brokkr of these sources builds it
-tools/make-deb.sh <dir> --with-midgard  # <dir>/brokkr_<version>_amd64.deb from what the lines above built
-tools/make-wasm-zip.sh <dir>            # <dir>/midgard-wasm32-wasip1_<version>.zip from the midgard.gymidgard_wasm_* archives
+gyllir build ymirc                                # ymirc/libymirc.a
+gyllir build brokkr --release                     # brokkr/bin/brokkr, ymirc included
+gyllir build midgard.gymidgard_release --release  # midgard, with -nostdinc: a brokkr of these sources builds it
+tools/make-deb.sh <dir> --with-midgard            # <dir>/brokkr_<version>_amd64.deb from what the lines above built
+tools/make-wasm-zip.sh <dir>                      # <dir>/midgard-wasm32-wasip1_<version>.zip from the midgard.gymidgard_wasm_* archives
 ```
 
 A release is built in three stages (`Dockerfile`): the compiler `.github/scripts/stage0-version.sh`
