@@ -32,6 +32,16 @@ void _yrt_alloc_slice (_yrt_slice_t * result, uint8_t * addr, size_t len, size_t
 void _yrt_alloc_slice_no_set (_yrt_slice_t * result, size_t len, size_t size);
 
 /**
+ * The functions of a slice suffixed _noscan do what the one of their name does, their elements
+ * holding no pointer: the block they allocate is never scanned by the collector
+ * */
+void _yrt_alloc_slice_noscan (_yrt_slice_t * result, uint8_t * addr, size_t len, size_t size);
+void _yrt_alloc_slice_no_set_noscan (_yrt_slice_t * result, size_t len, size_t size);
+void _yrt_concat_slices_noscan (_yrt_slice_t * result, _yrt_slice_t * left, _yrt_slice_t * right, size_t size);
+void _yrt_concat_slices_n_noscan (_yrt_slice_t * result, _yrt_slice_t * parts, size_t nb, size_t size);
+void _yrt_append_slice_noscan (_yrt_slice_t * result, _yrt_slice_t * right, size_t size);
+
+/**
  * Allocate a new block without setting the data
  * @info: allocation made with the gc
  */
@@ -53,11 +63,11 @@ void _yrt_concat_slices_n (_yrt_slice_t * result, _yrt_slice_t * parts, size_t n
 void _yrt_append_slice (_yrt_slice_t * result, _yrt_slice_t * right, size_t size);
 
 /**
- * Extend a slice by 'len' uninitialized elements
+ * Extend a slice by 'len' uninitialized elements, holding no pointer if 'noscan'
  * @returns: the address of the first appended element
  * @info: reallocates with the gc when the block has no room left
  *  */
-uint8_t* _yrt_i_grow_slice (_yrt_slice_t * result, size_t len, size_t size);
+uint8_t* _yrt_i_grow_slice (_yrt_slice_t * result, size_t len, size_t size, uint8_t noscan);
 
 /**
  * Extend a slice by 'len' uninitialized elements, and view them

@@ -124,7 +124,7 @@ _yrt_slice_t _yrt_read_link (char * path) {
 
         ssize_t len = readlink (path, buf, size);
         if (len >= 0 && (size_t) len < size) {
-            _yrt_alloc_slice_no_set (&result, len, 1);
+            _yrt_alloc_slice_no_set_noscan (&result, len, 1);
             memcpy (result.data, buf, len);
         }
 
@@ -140,7 +140,7 @@ _yrt_slice_t _yrt_real_path (char * path) {
     char * resolved = realpath (path, NULL);
     if (resolved == NULL) return result;
 
-    _yrt_alloc_slice_no_set (&result, strlen (resolved), 1);
+    _yrt_alloc_slice_no_set_noscan (&result, strlen (resolved), 1);
     memcpy (result.data, resolved, result.len);
     free (resolved);
 

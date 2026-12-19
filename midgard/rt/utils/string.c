@@ -54,7 +54,7 @@ _yrt_slice_t _yrt_i_str_create_len (const char * data, size_t len) {
 
 _yrt_slice_t _yrt_i_str_copy_len (const char *data, size_t len) {
     _yrt_slice_t result;
-    _yrt_alloc_slice_no_set (&result, len, 1);
+    _yrt_alloc_slice_no_set_noscan (&result, len, 1);
     memcpy (result.data, data, len);
 
     return result;
