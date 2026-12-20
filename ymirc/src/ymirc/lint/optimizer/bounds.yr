@@ -9,11 +9,18 @@
  *
  *   - the length a slice was built with, a literal one above all, followed
  *     through its copies and the runtime calls duplicating or allocating it;
- *   - the value of an integer assigned a literal, and the bounds a comparison
- *     taken or not taken puts on it;
- *   - the orderings a comparison taken or not taken proves, `i < a.len` on
- *     the path an access to `a[i]` survived, and `#_iter < #_nb_iters` in the
- *     body of a loop whose bound is the length of the slice it walks.
+ *   - the difference bounds between those integers and lengths (a zone), that a
+ *     literal assigned, a copy, or a comparison taken or not taken puts on them:
+ *     `x - y <= c`, the bounds of `x` alone being the ones of `x - 0`. Chained,
+ *     `best < i` and `i <= a.len` give `best < a.len`;
+ *   - `x = x + c` shifting the bounds of `x`, iif the facts prove the addition
+ *     does not wrap around the width of its type, `x < y` being enough for
+ *     `x + 1`: the bounds of `x` are forgotten otherwise.
+ *
+ * Only the integers a comparison or the length of a slice reads are bounded,
+ * the cost of a zone growing with the square of its terms. The head of a loop
+ * forgets the bounds its iterations keep loosening, so that a counter growing
+ * forever does not keep the facts from converging.
  *
  * A check the facts decide is replaced by its answer, and the dead code
  * elimination removes the branch it guarded. A check always taken is an access
@@ -55,7 +62,7 @@ use ymirc::errors;
 use ymirc::global::core_;
 use ymirc::lexing::{keys, word};
 use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
-use ymirc::lint::optimizer::{errors, pass_};
+use ymirc::lint::optimizer::{errors, pass_, zone};
 use ymirc::utils::{bigint, format};
 
 /**
@@ -65,9 +72,9 @@ use ymirc::utils::{bigint, format};
 def MAX_SWEEPS = 16us;
 
 /**
- * The number of orderings kept per path, the oldest being forgotten first.
+ * The number of terms a zone bounds, a term met once it is full being left unbounded.
  * */
-def MAX_RELS = 32us;
+def MAX_TERMS = 32us;
 
 /**
  * The pass deciding the bounds checks the control flow already answers.
@@ -183,69 +190,32 @@ pub class Interval {
     {}
 
     /**
-     * @returns: the interval of a length nothing is known of, which is never negative
-     * */
-    pub self length()
-        with lo = copy BigInt(0us)
-        , hi = copy BigInt(0us)
-        , hasLo = true
-        , hasHi = false
-    {}
-
-    /**
      * @returns: true iif the interval holds a single value
      * */
     pub fn isExact(self)-> bool {
         self.hasLo && self.hasHi && self.lo == self.hi
     }
 
-    /**
-     * @returns: true iif no value lies in the interval, on a path no execution takes
-     * */
-    pub fn isEmpty(self)-> bool {
-        self.hasLo && self.hasHi && self.lo > self.hi
+}
+
+/**
+ * An integer value written as a term of a zone plus a constant, the value being
+ * the constant alone when it has no term.
+ * */
+pub class Linear {
+
+    pub {
+        // The term, none for a constant
+        let term: (&YILValue)?;
+
+        // The constant added to the term
+        let offset: &BigInt;
     }
 
-    /**
-     * @returns: the smallest interval holding both, what is known on either of two paths
-     * */
-    pub fn hull(self, o: &Interval)-> &Interval {
-        let hasLo = self.hasLo && o.hasLo;
-        let hasHi = self.hasHi && o.hasHi;
-        let lo = if (hasLo && o.lo < self.lo) { o.lo } else { self.lo };
-        let hi = if (hasHi && o.hi > self.hi) { o.hi } else { self.hi };
-
-        copy Interval(lo, hi, hasLo, hasHi)
-    }
-
-    /**
-     * @returns: the interval, its upper bound lowered to `hi` if that is lower
-     * */
-    pub fn capHi(self, hi: &BigInt)-> &Interval {
-        if (self.hasHi && self.hi <= hi) return self;
-
-        copy Interval(self.lo, hi, self.hasLo, true)
-    }
-
-    /**
-     * @returns: the interval, its lower bound raised to `lo` if that is higher
-     * */
-    pub fn capLo(self, lo: &BigInt)-> &Interval {
-        if (self.hasLo && self.lo >= lo) return self;
-
-        copy Interval(lo, self.hi, true, self.hasHi)
-    }
-
-    /**
-     * @returns: true iif both intervals hold the same values
-     * */
-    pub fn sameAs(self, o: &Interval)-> bool {
-        if (self.hasLo != o.hasLo || self.hasHi != o.hasHi) return false;
-        if (self.hasLo && self.lo != o.lo) return false;
-        if (self.hasHi && self.hi != o.hi) return false;
-
-        true
-    }
+    pub self (term: (&YILValue)?, offset: &BigInt)
+        with term = term
+        , offset = offset
+    {}
 
 }
 
@@ -258,71 +228,25 @@ pub class Interval {
 pub class Facts {
 
     pub {
-        // The interval of the length of a slice, by variable
-        let lens: [(usize, &Interval)];
-
-        // The interval of an integer, by variable
-        let ints: [(usize, &Interval)];
-
-        // The length of a slice an integer was assigned, `n = a.len`, by variable
-        let lenOf: [(usize, &YILValue)];
+        // The difference bounds between the integers and the lengths of the slices
+        let zone: &Zone;
 
         // The comparison a variable was assigned, by variable
         let conds: [(usize, &YILValue)];
-
-        // The orderings known to hold: `(x, y, true)` is `x < y`, `(x, y, false)` is `x <= y`
-        let rels: [(&YILValue, &YILValue, bool)];
     }
 
-    pub self (lens: [(usize, &Interval)],
-              ints: [(usize, &Interval)],
-              lenOf: [(usize, &YILValue)],
-              conds: [(usize, &YILValue)],
-              rels: [(&YILValue, &YILValue, bool)])
-        with lens = lens
-        , ints = ints
-        , lenOf = lenOf
+    pub self (zone: &Zone, conds: [(usize, &YILValue)])
+        with zone = zone
         , conds = conds
-        , rels = rels
     {}
 
     /**
      * @returns: the facts of a point nothing is known of
      * */
     pub self empty()
-        with lens = []
-        , ints = []
-        , lenOf = []
+        with zone = copy Zone()
         , conds = []
-        , rels = []
     {}
-
-    /**
-     * @returns: the interval of the length of the slice held by a variable
-     * */
-    pub fn lenIn(self, id: usize)-> (&Interval)? {
-        for e in self.lens { if (e.0 == id) return e.1?; }
-
-        none
-    }
-
-    /**
-     * @returns: the interval of the integer held by a variable
-     * */
-    pub fn intIn(self, id: usize)-> (&Interval)? {
-        for e in self.ints { if (e.0 == id) return e.1?; }
-
-        none
-    }
-
-    /**
-     * @returns: the length of a slice the variable holds, `a.len` for `n = a.len`
-     * */
-    pub fn lenHeldBy(self, id: usize)-> (&YILValue)? {
-        for e in self.lenOf { if (e.0 == id) return e.1?; }
-
-        none
-    }
 
     /**
      * @returns: the comparison the variable holds the result of
@@ -334,44 +258,10 @@ pub class Facts {
     }
 
     /**
-     * @returns: true iif `x < y` is known to hold, or `x <= y` when `strict` is false
+     * @returns: the facts, the difference bounds being `zone`
      * */
-    pub fn holds(self, x: &YILValue, y: &YILValue, strict: bool)-> bool {
-        for r in self.rels {
-            if ((r.2 || !strict) && r.0 == x && r.1 == y) return true;
-        }
-
-        false
-    }
-
-    /**
-     * @returns: the facts, the length of the slice held by `id` being `iv`
-     * */
-    pub fn withLen(self, id: usize, iv: &Interval)-> &Facts {
-        let mut res: [(usize, &Interval)] = [];
-        for e in self.lens { if (e.0 != id) res ~= [e]; }
-
-        copy Facts(res ~ [(id, iv)], self.ints, self.lenOf, self.conds, self.rels)
-    }
-
-    /**
-     * @returns: the facts, the integer held by `id` being in `iv`
-     * */
-    pub fn withInt(self, id: usize, iv: &Interval)-> &Facts {
-        let mut res: [(usize, &Interval)] = [];
-        for e in self.ints { if (e.0 != id) res ~= [e]; }
-
-        copy Facts(self.lens, res ~ [(id, iv)], self.lenOf, self.conds, self.rels)
-    }
-
-    /**
-     * @returns: the facts, `id` holding the length `len`
-     * */
-    pub fn withLenOf(self, id: usize, len: &YILValue)-> &Facts {
-        let mut res: [(usize, &YILValue)] = [];
-        for e in self.lenOf { if (e.0 != id) res ~= [e]; }
-
-        copy Facts(self.lens, self.ints, res ~ [(id, len)], self.conds, self.rels)
+    pub fn withZone(self, zone: &Zone)-> &Facts {
+        copy Facts(zone, self.conds)
     }
 
     /**
@@ -381,65 +271,33 @@ pub class Facts {
         let mut res: [(usize, &YILValue)] = [];
         for e in self.conds { if (e.0 != id) res ~= [e]; }
 
-        copy Facts(self.lens, self.ints, self.lenOf, res ~ [(id, cmp)], self.rels)
+        copy Facts(self.zone, res ~ [(id, cmp)])
     }
 
     /**
-     * @returns: the facts, `x < y` holding if `strict`, `x <= y` otherwise
-     * */
-    pub fn withRel(self, x: &YILValue, y: &YILValue, strict: bool)-> &Facts {
-        if (self.holds(x, y, strict)) return self;
-
-        let mut res: [(&YILValue, &YILValue, bool)] = [];
-        let start = if (self.rels.len >= MAX_RELS) { self.rels.len - MAX_RELS + 1us } else { 0us };
-        for i in start .. self.rels.len {
-            let r = self.rels[i];
-            if (r.0 != x || r.1 != y) res ~= [r];
-        }
-
-        copy Facts(self.lens, self.ints, self.lenOf, self.conds, res ~ [(x, y, strict)])
-    }
-
-    /**
+     * @params:
+     *    - ids:  the variables written
+     *    - keep: the row of the zone whose term stays, a write shifting it
      * @returns: the facts that do not name any of the variables, which a write
      * to them leaves standing
      * */
-    pub fn kill(self, ids: [usize])-> &Facts {
+    pub fn kill(self, ids: [usize], keep: usize = 0us)-> &Facts {
         if (ids.len == 0us || !self.namesAny(ids)) return self;
-
-        let mut lens: [(usize, &Interval)] = [];
-        for e in self.lens { if (!defuse::containsId(ids, e.0)) lens ~= [e]; }
-
-        let mut ints: [(usize, &Interval)] = [];
-        for e in self.ints { if (!defuse::containsId(ids, e.0)) ints ~= [e]; }
-
-        let mut lenOf: [(usize, &YILValue)] = [];
-        for e in self.lenOf {
-            if (!defuse::containsId(ids, e.0) && !names(e.1, ids)) lenOf ~= [e];
-        }
 
         let mut conds: [(usize, &YILValue)] = [];
         for e in self.conds {
             if (!defuse::containsId(ids, e.0) && !names(e.1, ids)) conds ~= [e];
         }
 
-        let mut rels: [(&YILValue, &YILValue, bool)] = [];
-        for r in self.rels {
-            if (!names(r.0, ids) && !names(r.1, ids)) rels ~= [r];
-        }
-
-        copy Facts(lens, ints, lenOf, conds, rels)
+        copy Facts(self.zone.forget(ids, keep-> keep), conds)
     }
 
     /**
      * @returns: true iif a fact names one of the variables
      * */
     pub fn namesAny(self, ids: [usize])-> bool {
-        for e in self.lens { if (defuse::containsId(ids, e.0)) return true; }
-        for e in self.ints { if (defuse::containsId(ids, e.0)) return true; }
-        for e in self.lenOf { if (defuse::containsId(ids, e.0) || names(e.1, ids)) return true; }
+        if (self.zone.namesAny(ids)) return true;
         for e in self.conds { if (defuse::containsId(ids, e.0) || names(e.1, ids)) return true; }
-        for r in self.rels { if (names(r.0, ids) || names(r.1, ids)) return true; }
 
         false
     }
@@ -448,69 +306,57 @@ pub class Facts {
      * @returns: what is known on both paths, the one `self` describes and `o`
      * */
     pub fn meet(self, o: &Facts)-> &Facts {
-        let mut lens: [(usize, &Interval)] = [];
-        for e in self.lens {
-            if let Ok(iv) = o.lenIn(e.0) { lens ~= [(e.0, (e.1).hull(iv))]; }
-        }
+        let (a, b) = self.aligned(o);
 
-        let mut ints: [(usize, &Interval)] = [];
-        for e in self.ints {
-            if let Ok(iv) = o.intIn(e.0) { ints ~= [(e.0, (e.1).hull(iv))]; }
-        }
+        copy Facts(a.meet(b), self.meetConds(o))
+    }
 
-        let mut lenOf: [(usize, &YILValue)] = [];
-        for e in self.lenOf {
-            if let Ok(v) = o.lenHeldBy(e.0) { if (v == e.1) lenOf ~= [e]; }
-        }
+    /**
+     * @returns: the facts of the head of a loop `self` describes, widened by the
+     * ones `o` its paths bring
+     * */
+    pub fn widen(self, o: &Facts)-> &Facts {
+        let (a, b) = self.aligned(o);
 
-        let mut conds: [(usize, &YILValue)] = [];
-        for e in self.conds {
-            if let Ok(v) = o.condIn(e.0) { if (v == e.1) conds ~= [e]; }
-        }
-
-        let mut rels: [(&YILValue, &YILValue, bool)] = [];
-        for r in self.rels {
-            if (o.holds(r.0, r.1, r.2)) { rels ~= [r]; }
-            else if (r.2 && o.holds(r.0, r.1, false)) { rels ~= [(r.0, r.1, false)]; }
-        }
-
-        copy Facts(lens, ints, lenOf, conds, rels)
+        copy Facts(a.widen(b), self.meetConds(o))
     }
 
     /**
      * @returns: true iif both sets hold the same facts
      * */
     pub fn sameAs(self, o: &Facts)-> bool {
-        if (self.lens.len != o.lens.len || self.ints.len != o.ints.len) return false;
-        if (self.lenOf.len != o.lenOf.len || self.conds.len != o.conds.len) return false;
-        if (self.rels.len != o.rels.len) return false;
-
-        for e in self.lens {
-            if let Ok(iv) = o.lenIn(e.0) { if (!iv.sameAs(e.1)) return false; }
-            else return false;
-        }
-
-        for e in self.ints {
-            if let Ok(iv) = o.intIn(e.0) { if (!iv.sameAs(e.1)) return false; }
-            else return false;
-        }
-
-        for e in self.lenOf {
-            if let Ok(v) = o.lenHeldBy(e.0) { if (v != e.1) return false; }
-            else return false;
-        }
+        if (self.conds.len != o.conds.len) return false;
 
         for e in self.conds {
             if let Ok(v) = o.condIn(e.0) { if (v != e.1) return false; }
             else return false;
         }
 
-        for r in self.rels {
-            if (!o.holds(r.0, r.1, r.2)) return false;
-            if (!r.2 && o.holds(r.0, r.1, true)) return false;
+        self.zone.sameAs(o.zone)
+    }
+
+    /**
+     * @returns: the comparisons both sets know a variable holds
+     * */
+    fn meetConds(self, o: &Facts)-> [(usize, &YILValue)] {
+        let mut conds: [(usize, &YILValue)] = [];
+        for e in self.conds {
+            if let Ok(v) = o.condIn(e.0) { if (v == e.1) conds ~= [e]; }
         }
 
-        true
+        conds
+    }
+
+    /**
+     * @returns: the zones of both sets, each constraining the lengths the other
+     * does, which are never negative whatever else is known of them
+     * */
+    fn aligned(self, o: &Facts)-> (&Zone, &Zone) {
+        let mut a = self.zone, mut b = o.zone;
+        for t in o.zone.getTerms() { if (isLenField(t)) a = withTerm(a, t); }
+        for t in self.zone.getTerms() { if (isLenField(t)) b = withTerm(b, t); }
+
+        (a, b)
     }
 
 }
@@ -545,6 +391,13 @@ pub class Checker {
 
     // The variables whose address escaped
     let mut _escaped: [usize => mut ()] = copy [];
+
+    // The variables feeding a comparison or the length of a slice, the only ones
+    // the zones constrain
+    let mut _relevant: [usize => mut ()] = copy [];
+
+    // The blocks a path enters again, by block, where the facts are widened
+    let mut _heads: [usize => mut ()] = copy [];
 
     // The facts entering every block the solver reached, by block
     let mut _in: [usize => mut &Facts] = copy [];
@@ -597,6 +450,7 @@ pub class Checker {
      * */
     pub fn run(mut self)-> &YILInstr {
         self:.findPanicGuards();
+        self:.findRelevant();
         if (!self:.solve()) return self._frame.body;
 
         self:.vote();
@@ -641,8 +495,8 @@ pub class Checker {
             let cmp = g.0;
             if let Ok(c) = compareOf(cmp) {
                 let (x, y, strict) = c;
-                let len = describe(g.1, x, upper-> true);
-                let index = describe(g.1, y, upper-> false);
+                let len = self.describe(g.1, x, upper-> true);
+                let index = self.describe(g.1, y, upper-> false);
                 let op = if (strict) { BinaryOperators::INF } else { BinaryOperators::INF_EQUAL };
                 let msg = format(OptimizerErrorMessage::ALWAYS_OVERFLOW, len, op, index);
 
@@ -668,7 +522,9 @@ pub class Checker {
      *
      * The blocks start from knowing everything, and lose what a path into them
      * does not know until nothing moves: a fact still standing at the end holds
-     * on every path, loops included.
+     * on every path, loops included. The head of a loop forgets a bound its
+     * paths loosen instead of loosening it on each sweep, so that a counter
+     * growing forever does not keep the facts from converging.
      *
      * @returns: false iif the facts did not converge, nothing being decided then
      * */
@@ -685,10 +541,16 @@ pub class Checker {
             if (b.getUid() !in skip) order ~= [b];
         }
 
+        self:.findHeads(order);
+
         for _ in 0us .. MAX_SWEEPS {
             let mut changed = false;
             for b in order {
-                let entering = self.enteringOf(b);
+                let mut entering = self.enteringOf(b);
+                if (b.getUid() in self._heads) {
+                    if let Ok(old) = self._in[b.getUid()] { entering = old.widen(entering); }
+                }
+
                 let leaving = self:.transferBlock(b, entering, collect-> false);
 
                 if let Ok(old) = self._out[b.getUid()] {
@@ -705,6 +567,23 @@ pub class Checker {
         }
 
         false
+    }
+
+    /**
+     * Find the blocks entered by an edge leaving a block the sweep reaches after
+     * them, the heads of the loops of the frame.
+     * */
+    fn findHeads(mut self, order: [&BasicBlock]) {
+        let mut rank: [usize => mut usize] = copy [];
+        for i, b in order { rank[b.getUid()] = i; }
+
+        for i, b in order {
+            for p in b.getPrevious() {
+                if let Ok(r) = rank[(p.0).getUid()] {
+                    if (r >= i) self._heads[b.getUid()] = ();
+                }
+            }
+        }
     }
 
     /**
@@ -772,57 +651,11 @@ pub class Checker {
      * @returns: the facts, `x < y` holding if `strict`, `x <= y` otherwise
      * */
     fn refine(self, facts: &Facts, x: &YILValue, y: &YILValue, strict: bool)-> &Facts {
-        let mut res = facts;
-        if (self.isTrackable(x) && self.isTrackable(y)) {
-            res = res.withRel(x, y, strict);
-            if let v: &YILVar = y {
-                if let Ok(l) = res.lenHeldBy(v.id) { res = res.withRel(x, l, strict); }
+        if let Ok(lx) = self.linear(facts, x) {
+            if let Ok(ly) = self.linear(facts, y) {
+                let s = if (strict) { 1us } else { 0us };
+                return self.constrain(facts, lx.term, ly.term, ly.offset - lx.offset - s);
             }
-
-            if let v: &YILVar = x {
-                if let Ok(l) = res.lenHeldBy(v.id) { res = res.withRel(l, y, strict); }
-            }
-        }
-
-        if let Ok(iy) = self.evalInt(res, y) {
-            if (iy.hasHi) {
-                let hi = if (strict) { iy.hi - 1us } else { iy.hi };
-                res = self.bound(res, x, hi, upper-> true);
-            }
-        }
-
-        if let Ok(ix) = self.evalInt(res, x) {
-            if (ix.hasLo) {
-                let lo = if (strict) { ix.lo + 1us } else { ix.lo };
-                res = self.bound(res, y, lo, upper-> false);
-            }
-        }
-
-        res
-    }
-
-    /**
-     * @params:
-     *    - facts: the facts to update
-     *    - value: the value bounded, an integer or the length of a slice
-     *    - b:     the bound
-     *    - upper: true iif the bound is an upper one
-     * @returns: the facts, the value bounded by `b`
-     * */
-    fn bound(self, facts: &Facts, value: &YILValue, b: &BigInt, upper: bool)-> &Facts {
-        if let Ok(id) = self.lenVar(value) {
-            let old = if let Ok(iv) = facts.lenIn(id) { iv } else { copy Interval::length() };
-            return facts.withLen(id, if (upper) { old.capHi(b) } else { old.capLo(b) });
-        }
-
-        if let v: &YILVar = value {
-            if (!self.isOwned(v.id) || !isInt(v.type)) return facts;
-
-            let mut res = facts;
-            if let Ok(l) = facts.lenHeldBy(v.id) { res = self.bound(res, l, b, upper-> upper); }
-
-            let old = if let Ok(iv) = res.intIn(v.id) { iv } else { copy Interval(b, b, false, false) };
-            return res.withInt(v.id, if (upper) { old.capHi(b) } else { old.capLo(b) });
         }
 
         facts
@@ -874,42 +707,42 @@ pub class Checker {
      * @returns: the facts true after it
      * */
     fn transfer(self, facts: &Facts, instr: &YILInstr, answer: (bool)?, cmp: (&YILValue)?)-> &Facts {
-        let killed = facts.kill(self._du.ofInstr(instr).getAllDefs());
+        let defs = self._du.ofInstr(instr).getAllDefs();
 
         match instr {
             a: &YILAffect => {
                 if let v: &YILVar = a.left {
-                    if (self.isOwned(v.id)) return self.assign(facts, killed, v, a.right, answer, cmp);
+                    if (self.isOwned(v.id)) return self.assign(facts, defs, v, a.right, answer, cmp);
                 }
             }
             c: &YILCall => {
                 if let n: &YILNameCallValue = c.content {
-                    return self.runtimeCall(facts, killed, n);
+                    return self.runtimeCall(facts, facts.kill(defs), n);
                 }
             }
             _ => {}
         }
 
-        killed
+        facts.kill(defs)
     }
 
     /**
      * @params:
      *    - pre:    the facts true before the assignment
-     *    - facts:  the same, the ones naming the variable written taken out
+     *    - defs:   the variables the assignment writes
      *    - v:      the variable assigned
      *    - right:  the value assigned
      *    - answer: the answer of the comparison assigned, if decided
      *    - cmp:    the comparison assigned, if it is a candidate
      * @returns: the facts true after the assignment
      * */
-    fn assign(self, pre: &Facts, facts: &Facts, v: &YILVar, right: &YILValue, answer: (bool)?, cmp: (&YILValue)?)-> &Facts {
-        let mut res = facts;
+    fn assign(self, pre: &Facts, defs: [usize], v: &YILVar, right: &YILValue, answer: (bool)?, cmp: (&YILValue)?)-> &Facts {
         let reads = copyprop::varsIn(right);
         let selfRead = defuse::containsId(reads, v.id);
+        let mut res = pre.kill(defs);
 
         if let Ok(a) = answer {
-            res = res.withInt(v.id, copy Interval::exact(copy BigInt(if (a) { 1us } else { 0us })));
+            res = self.assignTo(res, v, copy Linear(none, copy BigInt(if (a) { 1us } else { 0us })));
         }
 
         if let Ok(c) = cmp {
@@ -917,36 +750,21 @@ pub class Checker {
             return res;
         }
 
-        match right {
-            i: &YILIntValue => { return res.withInt(v.id, copy Interval::exact(i.value)); }
-            w: &YILVar => {
-                if (w.id == v.id || !self.isOwned(w.id)) return res;
+        if (isSlice(v.type)) return self.assignSlice(pre, res, v, right);
 
-                if let Ok(iv) = facts.lenIn(w.id) { res = res.withLen(v.id, iv); }
-                if let Ok(iv) = facts.intIn(w.id) { res = res.withInt(v.id, iv); }
-                if let Ok(l) = facts.lenHeldBy(w.id) { res = res.withLenOf(v.id, l); }
-                if let Ok(c) = facts.condIn(w.id) { res = res.withCond(v.id, c); }
-
-                for r in facts.rels {
-                    if (r.0 == w) res = res.withRel(v, r.1, r.2);
-                    if (r.1 == w) res = res.withRel(r.0, v, r.2);
-                }
-
-                return res;
+        if let w: &YILVar = right {
+            if (w.id != v.id && self.isOwned(w.id)) {
+                if let Ok(c) = pre.condIn(w.id) { res = res.withCond(v.id, c); }
             }
-            t: &YILTupleValue => {
-                if let Ok(l) = sliceLenOf(t) {
-                    if let Ok(iv) = self.evalInt(pre, l) { res = res.withLen(v.id, iv); }
-                }
-
-                return res;
-            }
-            _ => {}
         }
 
-        if (!selfRead && isLenField(right)) {
-            if let Ok(iv) = self.evalInt(pre, right) { res = res.withInt(v.id, iv); }
-            if (self.isTrackable(right)) res = res.withLenOf(v.id, right);
+        if let Ok(l) = self.linear(pre, right) {
+            if let Ok(t) = l.term {
+                if (t == v) return self.shift(pre, res, defs, v, l.offset);
+                if (selfRead) return res;
+            }
+
+            return self.assignTo(res, v, l);
         }
 
         if (!selfRead && isCompare(right) && self.isTrackable(right)) {
@@ -954,6 +772,51 @@ pub class Checker {
         }
 
         res
+    }
+
+    /**
+     * @params:
+     *    - pre:    the facts true before `v = v + c`
+     *    - killed: the same, the ones naming `v` taken out
+     *    - defs:   the variables the assignment writes
+     *    - v:      the variable increased
+     *    - c:      what it is increased by, proven not to wrap
+     * @returns: the facts true after the assignment, the bounds of `v` shifted by `c`
+     * */
+    fn shift(self, pre: &Facts, killed: &Facts, defs: [usize], v: &YILVar, c: &BigInt)-> &Facts {
+        if let Ok(row) = pre.zone.rowOf(v) {
+            if let Ok(k) = toI64(c) {
+                let kept = pre.kill(defs, keep-> row);
+                if let Ok(r) = kept.zone.rowOf(v) { return kept.withZone(kept.zone.shift(r, k)); }
+            }
+        }
+
+        killed
+    }
+
+    /**
+     * @params:
+     *    - pre:   the facts true before the assignment
+     *    - facts: the same, the ones naming the slice assigned taken out
+     *    - v:     the slice assigned
+     *    - right: the value assigned
+     * @returns: the facts true after the assignment, the length of `v` included
+     * */
+    fn assignSlice(self, pre: &Facts, facts: &Facts, v: &YILVar, right: &YILValue)-> &Facts {
+        match right {
+            w: &YILVar => {
+                if (w.id == v.id || !self.isOwned(w.id) || !isSlice(w.type)) return facts;
+                if let Ok(l) = self.linear(pre, lenOf(w)) { return self.assignTo(facts, lenOf(v), l); }
+            }
+            t: &YILTupleValue => {
+                if let Ok(len) = sliceLenOf(t) {
+                    if let Ok(l) = self.linear(pre, len) { return self.assignTo(facts, lenOf(v), l); }
+                }
+            }
+            _ => {}
+        }
+
+        facts
     }
 
     /**
@@ -974,18 +837,67 @@ pub class Checker {
 
         if (params.len <= lenIdx || params.len <= fromIdx) return facts;
 
-        if let Ok(out) = defuse::addressedVar(params[0us]) {
-            if (!self.isOwned(out)) return facts;
+        if let Ok(out) = addressedSlice(params[0us]) {
+            if (!self.isOwned(out.id)) return facts;
 
             if (fromIdx != 0us) {
-                if let Ok(from) = defuse::addressedVar(params[fromIdx]) {
-                    if let Ok(iv) = pre.lenIn(from) { return facts.withLen(out, iv); }
+                if let Ok(from) = addressedSlice(params[fromIdx]) {
+                    if (!self.isOwned(from.id)) return facts;
+                    if let Ok(l) = self.linear(pre, lenOf(from)) { return self.assignTo(facts, lenOf(out), l); }
                 }
 
                 return facts;
             }
 
-            if let Ok(iv) = self.evalInt(pre, params[lenIdx]) { return facts.withLen(out, iv); }
+            if let Ok(l) = self.linear(pre, params[lenIdx]) { return self.assignTo(facts, lenOf(out), l); }
+        }
+
+        facts
+    }
+
+    /**
+     * @params:
+     *    - facts: the facts the term was taken out of
+     *    - term:  the term assigned, a variable or the length of a slice
+     *    - l:     the value it is assigned
+     * @returns: the facts, `term` being equal to `l`
+     * */
+    fn assignTo(self, facts: &Facts, term: &YILValue, l: &Linear)-> &Facts {
+        if (!self.isTerm(term)) return facts;
+
+        let res = self.ensure(self.ensure(facts, term?), l.term);
+        if let Ok(i) = res.zone.rowOf(term) {
+            if let Ok(j) = rowOf(res.zone, l.term) {
+                let z = res.zone.constrain(i, j, toBound(l.offset));
+                return res.withZone(z.constrain(j, i, toBound(0 - l.offset)));
+            }
+        }
+
+        facts
+    }
+
+    /**
+     * @returns: the facts, `x - y <= c` holding, a missing term being the zero one
+     * */
+    fn constrain(self, facts: &Facts, x: (&YILValue)?, y: (&YILValue)?, c: &BigInt)-> &Facts {
+        let res = self.ensure(self.ensure(facts, x), y);
+        if let Ok(i) = rowOf(res.zone, x) {
+            if let Ok(j) = rowOf(res.zone, y) { return res.withZone(res.zone.constrain(i, j, toBound(c))); }
+        }
+
+        facts
+    }
+
+    /**
+     * @returns: the facts, their zone constraining `t`, unless it constrains as
+     * many terms as it may
+     * */
+    fn ensure(self, facts: &Facts, t: (&YILValue)?)-> &Facts {
+        if let Ok(v) = t {
+            if let Ok(_) = facts.zone.rowOf(v) { return facts; }
+            if (facts.zone.getTerms().len >= MAX_TERMS) return facts;
+
+            return facts.withZone(withTerm(facts.zone, v));
         }
 
         facts
@@ -1040,24 +952,23 @@ pub class Checker {
     fn decide(self, facts: &Facts, cmp: &YILValue)-> (bool)? {
         if let Ok(c) = compareOf(cmp) {
             let (x, y, strict) = c;
-            if (facts.holds(x, y, strict)) return true?;
-            if (facts.holds(y, x, !strict)) return false?;
+            let lx = if let Ok(l) = self.linear(facts, x) { l } else { return none; };
+            let ly = if let Ok(l) = self.linear(facts, y) { l } else { return none; };
 
-            if let Ok(ix) = self.evalInt(facts, x) {
-                if let Ok(iy) = self.evalInt(facts, y) {
-                    if (ix.isEmpty() || iy.isEmpty()) return none;
+            let res = self.ensure(self.ensure(facts, lx.term), ly.term);
+            if (res.zone.isEmpty()) return none;
 
-                    if (ix.hasHi && iy.hasLo) {
-                        if (strict && ix.hi < iy.lo) return true?;
-                        if (!strict && ix.hi <= iy.lo) return true?;
-                    }
+            let i = if let Ok(r) = rowOf(res.zone, lx.term) { r } else { return none; };
+            let j = if let Ok(r) = rowOf(res.zone, ly.term) { r } else { return none; };
 
-                    if (ix.hasLo && iy.hasHi) {
-                        if (strict && ix.lo >= iy.hi) return false?;
-                        if (!strict && ix.lo > iy.hi) return false?;
-                    }
-                }
-            }
+            // `x < y` is `tx - ty <= d - 1`, and `y <= x` is `ty - tx <= -d`
+            let d = ly.offset - lx.offset;
+            let s = if (strict) { 1us } else { 0us };
+            let xy = res.zone.bound(i, j);
+            if (xy != zone::INF && copy BigInt(xy) <= d - s) return true?;
+
+            let yx = res.zone.bound(j, i);
+            if (yx != zone::INF && copy BigInt(yx) <= 0 - d - (1us - s)) return false?;
         }
 
         none
@@ -1083,6 +994,79 @@ pub class Checker {
                 }
             }
         }
+    }
+
+    /**
+     * Find the variables the zones constrain: the ones a comparison or the length
+     * of a slice reads, and the ones assigned to them, or whose length is.
+     * */
+    fn findRelevant(mut self) {
+        let mut instrs: [&YILInstr] = [];
+        for b in self._graph.getBlocks() { instrs ~= b.getInstrs(); }
+
+        for i in instrs {
+            match i {
+                a: &YILAffect => {
+                    if let Ok(c) = compareOf(a.right) { self:.markRelevant(c.0); self:.markRelevant(c.1); }
+                    if let t: &YILTupleValue = a.right {
+                        if let Ok(l) = sliceLenOf(t) { self:.markRelevant(l); }
+                    }
+                }
+                c: &YILCondJmp => {
+                    let mut cond = c.cond;
+                    while let Ok(v) = negationOf(cond) { cond = v; }
+                    if let Ok(cmp) = compareOf(cond) { self:.markRelevant(cmp.0); self:.markRelevant(cmp.1); }
+                }
+                c: &YILCall => {
+                    if let n: &YILNameCallValue = c.content {
+                        if (n.funcName == YRuntimeFuncs::ALLOC_SET_SLICE && n.params.len > 2us) self:.markRelevant(n.params[2us]);
+                        if (n.funcName == YRuntimeFuncs::ALLOC_NO_SET_SLICE && n.params.len > 1us) self:.markRelevant(n.params[1us]);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in instrs {
+                match i {
+                    a: &YILAffect => {
+                        if let v: &YILVar = a.left {
+                            if (v.id in self._relevant) changed = self:.markRelevant(a.right) || changed;
+                        }
+                    }
+                    c: &YILCall => {
+                        if let n: &YILNameCallValue = c.content {
+                            if (n.funcName == YRuntimeFuncs::DUPLICATE_SLICE && n.params.len > 1us) {
+                                if let Ok(out) = defuse::addressedVar(n.params[0us]) {
+                                    if (out in self._relevant) changed = self:.markRelevant(n.params[1us]) || changed;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /**
+     * Mark the variables a value reads as relevant.
+     *
+     * @returns: true iif one of them was not already
+     * */
+    fn markRelevant(mut self, value: &YILValue)-> bool {
+        let mut res = false;
+        for id in copyprop::varsIn(value) {
+            if (id !in self._relevant) {
+                self._relevant[id] = ();
+                res = true;
+            }
+        }
+
+        res
     }
 
     /*!
@@ -1228,49 +1212,132 @@ pub class Checker {
      */
 
     /**
-     * @returns: the interval an integer value is known to lie in
+     * @returns: the value as a term plus a constant, the sum being taken apart
+     * only when it is proven not to wrap, and kept as a term of its own otherwise
      * */
-    fn evalInt(self, facts: &Facts, value: &YILValue)-> (&Interval)? {
+    fn linear(self, facts: &Facts, value: &YILValue)-> (&Linear)? {
         match value {
-            i: &YILIntValue => { return (copy Interval::exact(i.value))?; }
-            v: &YILVar => {
-                if (!self.isOwned(v.id)) return none;
-                return facts.intIn(v.id);
-            }
+            i: &YILIntValue => { return (copy Linear(none, i.value))?; }
             f: &YILFieldValue => {
-                if (f.name != SliceKeys::LEN) return none;
+                if let t: &YILTupleValue = f.tuple {
+                    if (f.name != SliceKeys::LEN) return none;
+                    if let Ok(l) = sliceLenOf(t) { return self.linear(facts, l); }
 
-                match f.tuple {
-                    t: &YILTupleValue => {
-                        if let Ok(l) = sliceLenOf(t) { return self.evalInt(facts, l); }
-                    }
-                    v: &YILVar => {
-                        if (!self.isOwned(v.id) || !isSlice(v.type)) return none;
-                        if let Ok(iv) = facts.lenIn(v.id) { return iv?; }
-
-                        return (copy Interval::length())?;
-                    }
-                    _ => {}
+                    return none;
                 }
             }
+            b: &YILBinaryValue => {
+                if let Ok(l) = self.sumOf(facts, b) { return l?; }
+            }
             _ => {}
+        }
+
+        if (self.isTerm(value)) return (copy Linear(value?, copy BigInt(0us)))?;
+
+        none
+    }
+
+    /**
+     * @returns: the sum of a value and a constant as a term plus a constant, iif
+     * the facts prove the sum does not wrap around the width of its type
+     * */
+    fn sumOf(self, facts: &Facts, b: &YILBinaryValue)-> (&Linear)? {
+        if let type: &YILInt = b.type {
+            let (base, c) = if let Ok(sc) = splitSum(b) { sc } else { return none; };
+            if (!sameInt(base.type, type)) return none;
+
+            if let Ok(l) = self.linear(facts, base) {
+                if let Ok(iv) = self.rangeOf(facts, l) {
+                    if (iv.lo + c >= typeMin(type) && iv.hi + c <= typeMax(type)) {
+                        return (copy Linear(l.term, l.offset + c))?;
+                    }
+                }
+            }
         }
 
         none
     }
 
     /**
-     * @returns: the variable a value is the length of, `a` for `a.len`
+     * @returns: the values a term plus a constant may take, bounded by the facts
+     * and by the type of every term they relate it to
      * */
-    fn lenVar(self, value: &YILValue)-> (usize)? {
-        if let f: &YILFieldValue = value {
-            if (f.name != SliceKeys::LEN) return none;
-            if let v: &YILVar = f.tuple {
-                if (self.isOwned(v.id) && isSlice(v.type)) return v.id?;
+    fn rangeOf(self, facts: &Facts, l: &Linear)-> (&Interval)? {
+        let t = if let Ok(t) = l.term { t } else { return (copy Interval::exact(l.offset))?; };
+        let type = if let ty: &YILInt = t.type { ty } else { return none; };
+
+        let mut lo = typeMin(type), mut hi = typeMax(type);
+        let z = facts.zone;
+        if let Ok(r) = z.rowOf(t) {
+            for j in 0us .. z.getTerms().len + 1us {
+                if (j == r) continue;
+
+                let up = z.bound(r, j);
+                if (up != zone::INF) {
+                    if let Ok(m) = maxOfRow(z, j) { if (m + up < hi) hi = m + up; }
+                }
+
+                let down = z.bound(j, r);
+                if (down != zone::INF) {
+                    if let Ok(m) = minOfRow(z, j) { if (m - down > lo) lo = m - down; }
+                }
             }
         }
 
+        (copy Interval(lo + l.offset, hi + l.offset, true, true))?
+    }
+
+    /**
+     * @returns: the interval the facts alone put a value in, the bounds of its
+     * type left out
+     * */
+    fn intervalOf(self, facts: &Facts, value: &YILValue)-> (&Interval)? {
+        if let Ok(l) = self.linear(facts, value) {
+            if let Ok(t) = l.term {
+                if let Ok(r) = facts.zone.rowOf(t) {
+                    let hi = facts.zone.bound(r, 0us), lo = facts.zone.bound(0us, r);
+                    let hasLo = lo != zone::INF;
+                    let low = if (hasLo) { 0 - copy BigInt(lo) + l.offset } else { l.offset };
+                    let high = if (hi != zone::INF) { copy BigInt(hi) + l.offset } else { l.offset };
+
+                    return (copy Interval(low, high, hasLo, hi != zone::INF))?;
+                }
+
+                return none;
+            }
+
+            return (copy Interval::exact(l.offset))?;
+        }
+
         none
+    }
+
+    /**
+     * @returns: how a side of a comparison always taken is written in the warning,
+     * the value itself when it is known exactly, its bound otherwise
+     * */
+    fn describe(self, facts: &Facts, value: &YILValue, upper: bool)-> [c8] {
+        if let Ok(i) = self.intervalOf(facts, value) {
+            if (i.isExact()) return format("%", i.lo);
+            if (upper && i.hasHi) return format("at most %", i.hi);
+            if (!upper && i.hasLo) return format("at least %", i.lo);
+        }
+
+        format("%", value)
+    }
+
+    /**
+     * @returns: true iif the value may be a term of a zone: an integer the frame
+     * owns, that only reads relevant variables
+     * */
+    fn isTerm(self, value: &YILValue)-> bool {
+        if (!isInt(value.type) || !self.isTrackable(value)) return false;
+
+        for id in copyprop::varsIn(value) {
+            if (id !in self._relevant) return false;
+        }
+
+        true
     }
 
     /**
@@ -1423,37 +1490,124 @@ fn literal(cmp: &YILValue, answer: bool)-> &YILValue {
 }
 
 /**
- * @returns: how a side of a comparison always taken is written in the warning,
- * the value itself when it is known exactly, its bound otherwise
+ * @returns: the value and the constant a sum of a constant is, `x - c` being `x + (-c)`
  * */
-fn describe(facts: &Facts, value: &YILValue, upper: bool)-> [c8] {
-    let iv = boundOf(facts, value);
-    if let Ok(i) = iv {
-        if (i.isExact()) return format("%", i.lo);
-        if (upper && i.hasHi) return format("at most %", i.hi);
-        if (!upper && i.hasLo) return format("at least %", i.lo);
+fn splitSum(b: &YILBinaryValue)-> ((&YILValue, &BigInt))? {
+    if let i: &YILIntValue = b.right {
+        if (b.op == BinaryOperators::PLUS) return (b.left, i.value)?;
+        if (b.op == BinaryOperators::MINUS) return (b.left, 0 - i.value)?;
+
+        return none;
     }
 
-    format("%", value)
+    if let i: &YILIntValue = b.left {
+        if (b.op == BinaryOperators::PLUS) return (b.right, i.value)?;
+    }
+
+    none
 }
 
 /**
- * @returns: the interval of a side of a comparison, read off the facts alone
+ * @returns: true iif both types are integers of the same width and signedness
  * */
-fn boundOf(facts: &Facts, value: &YILValue)-> (&Interval)? {
-    match value {
-        i: &YILIntValue => { return (copy Interval::exact(i.value))?; }
-        v: &YILVar => { return facts.intIn(v.id); }
-        f: &YILFieldValue => {
-            match f.tuple {
-                v: &YILVar => { return facts.lenIn(v.id); }
-                t: &YILTupleValue => {
-                    if let Ok(l) = sliceLenOf(t) { return boundOf(facts, l); }
-                }
-                _ => {}
-            }
-        }
-        _ => {}
+fn sameInt(a: &YILType, b: &YILType)-> bool {
+    if let x: &YILInt = a {
+        if let y: &YILInt = b { return x.size == y.size && x.signed == y.signed; }
+    }
+
+    false
+}
+
+/**
+ * @returns: the largest value of an integer type
+ * */
+fn typeMax(type: &YILInt)-> &BigInt {
+    let bits = cast!u64(type.size * 8u32);
+    if (type.signed) return (copy BigInt(1us) << (bits - 1u64)) - 1us;
+
+    (copy BigInt(1us) << bits) - 1us
+}
+
+/**
+ * @returns: the smallest value of an integer type
+ * */
+fn typeMin(type: &YILInt)-> &BigInt {
+    if (!type.signed) return copy BigInt(0us);
+
+    0 - (copy BigInt(1us) << (cast!u64(type.size * 8u32) - 1u64))
+}
+
+/**
+ * @returns: the largest value the term of a row of the zone may take, by its type
+ * */
+fn maxOfRow(z: &Zone, row: usize)-> (&BigInt)? {
+    if (row == 0us) return (copy BigInt(0us))?;
+    if let t: &YILInt = z.getTerms()[row - 1us].type { return typeMax(t)?; }
+
+    none
+}
+
+/**
+ * @returns: the smallest value the term of a row of the zone may take, by its type
+ * */
+fn minOfRow(z: &Zone, row: usize)-> (&BigInt)? {
+    if (row == 0us) return (copy BigInt(0us))?;
+    if let t: &YILInt = z.getTerms()[row - 1us].type { return typeMin(t)?; }
+
+    none
+}
+
+/**
+ * @returns: the integer a zone holds the value as, none when it does not fit
+ * */
+fn toI64(v: &BigInt)-> (i64)? {
+    if (v < i64::min || v >= zone::INF) return none;
+
+    v.toN!{i64} ()?
+}
+
+/**
+ * @returns: the bound a zone holds `x - y <= v` with, `INF` above the largest
+ * one it holds, the smallest one below it: both are weaker than `v`
+ * */
+fn toBound(v: &BigInt)-> i64 {
+    if (v >= zone::INF) return zone::INF;
+    if (v < i64::min) return i64::min;
+
+    v.toN!{i64} ()
+}
+
+/**
+ * @returns: the row of a term in the zone, the zero term when there is none
+ * */
+fn rowOf(z: &Zone, t: (&YILValue)?)-> (usize)? {
+    if let Ok(v) = t { return z.rowOf(v); }
+
+    0us?
+}
+
+/**
+ * @returns: the zone constraining the term, a length being never negative
+ * */
+fn withTerm(z: &Zone, t: &YILValue)-> &Zone {
+    z.withTerm(t, hasLo-> isLenField(t))
+}
+
+/**
+ * @returns: the length of the slice a variable holds, as a field read of it
+ * */
+fn lenOf(v: &YILVar)-> &YILValue {
+    if let t: &YILTuple = v.type { return copy YILFieldValue(v.loc, t.inners[0us], v, SliceKeys::LEN); }
+
+    v
+}
+
+/**
+ * @returns: the slice variable whose address the value is
+ * */
+fn addressedSlice(value: &YILValue)-> (&YILVar)? {
+    if let a: &YILAddrValue = value {
+        if let v: &YILVar = a.value { if (isSlice(v.type)) return v?; }
     }
 
     none
