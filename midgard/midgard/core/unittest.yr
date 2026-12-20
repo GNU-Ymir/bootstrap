@@ -2,7 +2,8 @@
  * The domains of the unit tests whose parameters range over intervals. The compiler hands a
  * domain to `points` as one interval per parameter, a bound possibly naming the parameters
  * before it, and the test is run on each point it yields: every point of a domain within the
- * limit, a sample of a larger one, its boundaries first.
+ * limit, a sample of a larger one, its boundaries first. A failing point of a sample is then
+ * reduced to a minimal one(`reduce`).
  * @Authors: Emile Cadorel
  * @License: GPLv3
  */
@@ -25,11 +26,30 @@ pub def DEFAULT_CASES = 256u64;
  */
 def RANDOM_ATTEMPTS = 64u64;
 
+/**
+ * The most runs the reduction of a failing point takes
+ */
+pub def REDUCE_BUDGET = 1_000u64;
+
 lazy mut __CASES__ = 0u64;
 
 lazy mut __SEED__ = 0u64;
 
 lazy mut __SAMPLED__ = 0u64;
+
+lazy mut __REDUCE__ = 0u64;
+
+lazy mut __FAILED__ = false;
+
+lazy mut __REDUCED__: (Reduction)? = none;
+
+/**
+ * What the values of a parameter are, to print them
+ */
+pub enum Kind : u8
+| INT  = 0u8
+| BOOL = 1u8
+| CHAR = 2u8;
 
 /**
  * The interval a parameter ranges over. Its values are handled as the bits of a u64: those of
@@ -37,6 +57,12 @@ lazy mut __SAMPLED__ = 0u64;
  * unsigned.
  */
 pub record Interval {
+
+    // The name of the parameter
+    pub let name: [c8];
+
+    // What its values are
+    pub let kind: Kind;
 
     // True iff the values are signed integers
     pub let signed: bool;
@@ -47,10 +73,37 @@ pub record Interval {
     // True iff the upper bound is in the interval
     pub let inclusive: bool;
 
-    pub self (signed: bool, width: u32, inclusive: bool)
-        with signed = signed
+    pub self (name: [c8], kind: Kind, signed: bool, width: u32, inclusive: bool)
+        with name = name
+        , kind = kind
+        , signed = signed
         , width = width
         , inclusive = inclusive
+    {}
+}
+
+/**
+ * A failing point reduced to a minimal one
+ */
+pub record Reduction {
+
+    // The interval of each parameter
+    pub let intervals: [Interval];
+
+    // The point that failed first
+    pub let initial: [u64];
+
+    // The smallest point found failing
+    pub let minimal: [u64];
+
+    // The number of points run to find it
+    pub let runs: u64;
+
+    pub self (intervals: [Interval], initial: [u64], minimal: [u64], runs: u64)
+        with intervals = intervals
+        , initial = initial
+        , minimal = minimal
+        , runs = runs
     {}
 }
 
@@ -76,6 +129,36 @@ pub fn takeSampled()-> u64 {
 }
 
 /**
+ * Make the next domain `points` starts on reduce its point `case` instead of yielding its points:
+ * it yields that point, then, if it failed, the smaller points the reduction runs, each one
+ * reported by `setFailed` before the generator is resumed
+ * @params:
+ *    - case: the index of the failing point among those the domain yields
+ */
+pub fn reduce(case: u64) {
+    __REDUCE__ = case + 1u64;
+    __FAILED__ = false;
+    __REDUCED__ = none;
+}
+
+/**
+ * Report whether the test failed on the last point yielded by a domain being reduced
+ */
+pub fn setFailed(failed: bool) {
+    __FAILED__ = failed;
+}
+
+/**
+ * @returns: the result of the last reduction, none if the point to reduce did not fail again
+ */
+pub fn takeReduction()-> (Reduction)? {
+    let r = __REDUCED__;
+    __REDUCE__ = 0u64;
+    __REDUCED__ = none;
+    r
+}
+
+/**
  * @returns: the bits of `x`, which a cast of a constant would refuse when `x` is negative
  */
 pub fn signedBits(x: i64)-> u64 {
@@ -91,9 +174,43 @@ pub fn signedBits(x: i64)-> u64 {
  *    - limit: the most points run exhaustively, 0 for `DEFAULT_LIMIT`
  *    - cases: the number of points sampled from a domain over the limit, 0 for the one of the run
  * @returns: a generator yielding every point of the domain within the limit, in order;
- *           otherwise its boundaries first, then random points, `cases` in all
+ *           otherwise its boundaries first, then random points, `cases` in all; the points of
+ *           a reduction when one was asked(`reduce`)
  */
 pub yield points (name: [c8], intervals: [Interval], bounds: dg (usize, [u64])-> (u64, u64), limit: u64, cases: u64)-> [u64] {
+    let reducing = __REDUCE__;
+    __REDUCE__ = 0u64;
+    if reducing == 0u64 {
+        for p in sample(name, intervals, bounds, limit, cases) {
+            yield p;
+        }
+    } else {
+        let mut k = 1u64;
+        for p in sample(name, intervals, bounds, limit, cases) {
+            if k == reducing {
+                yield p;
+                if __FAILED__ {
+                    let dmut reducer = copy Reducer(intervals, bounds, p, REDUCE_BUDGET);
+                    while let Ok(c) = reducer:.next() {
+                        yield c;
+                        reducer:.report(__FAILED__);
+                    }
+
+                    __REDUCED__ = Reduction(intervals, p, reducer.minimal(), reducer.runs())?;
+                }
+
+                break;
+            }
+
+            k += 1u64;
+        }
+    }
+}
+
+/**
+ * The points of a domain, as `points` yields them when it reduces none
+ */
+yield sample (name: [c8], intervals: [Interval], bounds: dg (usize, [u64])-> (u64, u64), limit: u64, cases: u64)-> [u64] {
     let lim = if limit == 0u64 { DEFAULT_LIMIT } else { limit };
     let cap = if lim == u64::max { lim } else { lim + 1u64 };
     let dmut cursor = copy Cursor(intervals, bounds);
@@ -276,20 +393,13 @@ class Cursor {
      * @returns: false iff the interval is empty
      */
     fn enter(mut self, i: usize)-> bool {
-        let interval = self._intervals[i];
-        let (lo, hi) = self._bounds(i, self._values[0us .. i]);
-        let empty = if interval.signed {
-            if interval.inclusive { cast!i64(hi) < cast!i64(lo) } else { cast!i64(hi) <= cast!i64(lo) }
-        } else {
-            if interval.inclusive { hi < lo } else { hi <= lo }
-        };
+        if let Ok(r) = rangeOf(self._intervals[i], self._bounds(i, self._values[0us .. i])) {
+            self._los[i] = r._0;
+            self._spans[i] = r._1 - r._0;
+            return true;
+        }
 
-        if empty return false;
-
-        let last = if interval.inclusive { hi } else { hi - 1u64 };
-        self._los[i] = lo;
-        self._spans[i] = last - lo;
-        true
+        false
     }
 
     /**
@@ -314,6 +424,197 @@ class Cursor {
 
         result
     }
+}
+
+/**
+ * The reduction of a failing point: each parameter in turn is brought towards the target of its
+ * interval, 0 if it holds it and its lower bound otherwise, by halving its distance to it as
+ * long as the test still fails, the parameters after it kept within their bounds. The passes
+ * are repeated until one moves no parameter, or the budget of runs is spent.
+ */
+@final
+pub class Reducer {
+
+    let _intervals: [Interval];
+
+    let _bounds: dg (usize, [u64])-> (u64, u64);
+
+    // The most points run
+    let _budget: u64;
+
+    // The number of points run
+    let mut _runs: u64;
+
+    // The smallest point known to fail
+    let mut _best: [u64];
+
+    // The point being run
+    let mut _candidate: [u64];
+
+    // The parameter being moved, and the next one
+    let mut _param: usize;
+    let mut _next: usize;
+
+    // True iff a parameter moved during the current pass
+    let mut _moved: bool;
+
+    // The target of the parameter being moved, and whether its value is below it
+    let mut _target: u64;
+    let mut _below: bool;
+
+    // The distances to the target: the least not known to pass, the least known to fail, and the one being run
+    let mut _lo: u64;
+    let mut _hi: u64;
+    let mut _mid: u64;
+
+    /**
+     * @params:
+     *    - intervals: the interval of each parameter
+     *    - bounds: the bounds of the interval of the parameter `i`, given the values of the parameters before it
+     *    - point: a point of the domain the test fails on
+     *    - budget: the most points run
+     */
+    pub self (intervals: [Interval], bounds: dg (usize, [u64])-> (u64, u64), point: [u64], budget: u64)
+        with _intervals = intervals
+        , _bounds = bounds
+        , _budget = budget
+        , _runs = 0u64
+        , _best = point
+        , _candidate = point
+        , _param = 0us
+        , _next = 0us
+        , _moved = false
+        , _target = 0u64
+        , _below = false
+        , _lo = 0u64
+        , _hi = 0u64
+        , _mid = 0u64
+    {}
+
+    /**
+     * @returns: the smallest point found failing
+     */
+    pub fn minimal(self)-> [u64] {
+        self._best
+    }
+
+    /**
+     * @returns: the number of points run
+     */
+    pub fn runs(self)-> u64 {
+        self._runs
+    }
+
+    /**
+     * @returns: the next point to run, whose outcome is told to `report`, none once the reduction is over
+     */
+    pub fn next(mut self)-> ([u64])? {
+        while self._runs < self._budget {
+            if self._lo < self._hi {
+                let mid = self._lo + (self._hi - self._lo) / 2u64;
+                if let Ok(c) = self.moved(mid) {
+                    self._candidate = c;
+                    self._mid = mid;
+                    self._runs += 1u64;
+                    return c?;
+                }
+
+                self._lo = mid + 1u64;
+            } else if !self:.nextParam() {
+                return none;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * Tell whether the test failed on the last point `next` returned
+     */
+    pub fn report(mut self, failed: bool) {
+        if failed {
+            self._best = self._candidate;
+            self._hi = self._mid;
+            self._moved = true;
+        } else {
+            self._lo = self._mid + 1u64;
+        }
+    }
+
+    /**
+     * Start moving the next parameter towards its target
+     * @returns: false iff the last pass moved no parameter
+     */
+    fn nextParam(mut self)-> bool {
+        if self._next == self._intervals.len {
+            if !self._moved return false;
+            self._next = 0us;
+            self._moved = false;
+        }
+
+        let i = self._next;
+        self._next += 1us;
+        self._param = i;
+
+        let interval = self._intervals[i];
+        let mut target = 0u64;
+        if let Ok(r) = rangeOf(interval, self._bounds(i, self._best[0us .. i])) {
+            if before(interval, 0u64, r._0) || before(interval, r._1, 0u64) {
+                target = r._0;
+            }
+        }
+
+        let v = self._best[i];
+        self._target = target;
+        self._below = before(interval, v, target);
+        self._lo = 0u64;
+        self._hi = if self._below { target - v } else { v - target };
+        true
+    }
+
+    /**
+     * @returns: the best point, the parameter being moved at the distance `d` of its target, the
+     *           ones after it brought within their bounds; none if one of their intervals is empty
+     */
+    fn moved(self, d: u64)-> ([u64])? {
+        let i = self._param;
+        let dmut c = copy self._best;
+        c[i] = if self._below { self._target - d } else { self._target + d };
+        for j in i + 1us .. self._intervals.len {
+            let interval = self._intervals[j];
+            if let Ok(r) = rangeOf(interval, self._bounds(j, c[0us .. j])) {
+                if before(interval, c[j], r._0) {
+                    c[j] = r._0;
+                } else if before(interval, r._1, c[j]) {
+                    c[j] = r._1;
+                }
+            } else {
+                return none;
+            }
+        }
+
+        let res: [u64] = c;
+        res?
+    }
+}
+
+/**
+ * @returns: the least and the greatest values of `interval`, whose bounds are `bounds`, none if it is empty
+ */
+fn rangeOf(interval: Interval, bounds: (u64, u64))-> ((u64, u64))? {
+    let (lo, hi) = bounds;
+    let empty = if interval.inclusive { before(interval, hi, lo) } else { !before(interval, lo, hi) };
+    if empty return none;
+
+    let last = if interval.inclusive { hi } else { hi - 1u64 };
+    (lo, last)?
+}
+
+/**
+ * @returns: true iff the value `a` of `interval` is below its value `b`
+ */
+fn before(interval: Interval, a: u64, b: u64)-> bool {
+    if interval.signed { cast!i64(a) < cast!i64(b) } else { a < b }
 }
 
 /**

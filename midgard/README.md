@@ -95,7 +95,10 @@ Useful flags (see `test-rt/utils/args.yr`):
   over intervals, when it is too large to run point by point and the test sets no `@cases` (256
   by default).
 - `--seed <s>` — the seed those points are drawn from (0 by default). A failing sampled test names
-  it, and the run ends with a `[SAMPLED]` line per sampled test.
+  it, and the run ends with a `[SAMPLED]` line per sampled test. Its first failing case is then
+  reduced, each parameter in turn brought towards 0 (or the lower bound of its interval) as long
+  as the test still fails, within at most 1000 runs: it is reported once, by its initial case, the
+  minimal one, and the number of its other failing cases.
 - `-cov, --coverage` — print a branch/line coverage report after the run.
 - `-ct, --call-tree` — print a call-tree report after the run.
 - `-m, --missing` — list the uncovered lines (and half taken branches) of each file, as line
