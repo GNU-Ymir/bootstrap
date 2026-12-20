@@ -27,6 +27,12 @@
  * that panics on every execution reaching it: it is still folded, the panic
  * staying where it was, and reported as a warning.
  *
+ * The clauses of the contracts are decided the same way. An assumption, a clause
+ * known to hold, is a fact, as a comparison taken is. An obligation, a clause
+ * that must hold, is decided on the facts: proven, it is removed, refuted on
+ * every path reaching it, it is an error, and its clause holds after it either
+ * way, the violation never returning.
+ *
  * <hr>
  *
  * @Package: ymirc
@@ -120,7 +126,7 @@ pub class BoundsCheckPass over OptimizerPass {
      * @returns: the transformed frame, or `frame` itself when nothing moved
      * */
     fn check(mut self, frame: &YILFrame)-> &YILFrame {
-        if (!hasPanic(frame.body)) return frame;
+        if (!hasDecidable(frame.body)) return frame;
 
         let dmut ck = copy Checker(frame);
         let body = ck:.run();
@@ -134,11 +140,20 @@ pub class BoundsCheckPass over OptimizerPass {
             self:.report(w.1);
         }
 
-        if (ck.getRemoved() == 0us && ck.getTaken() == 0us && ck.getFolded() == 0us) return frame;
+        for o in ck.getRefuted() {
+            let key = format("%:%:%:%", o.loc.filename, o.loc.line, o.loc.col, o.clause);
+            if (key in self._warned) continue;
+
+            self._warned[key] = ();
+            self:.report(refutedError(o));
+        }
+
+        if (ck.getRemoved() == 0us && ck.getTaken() == 0us && ck.getFolded() == 0us && ck.getProven() == 0us) return frame;
 
         self:.count("checks removed", nb-> ck.getRemoved());
         self:.count("checks always taken", nb-> ck.getTaken());
         self:.count("comparisons folded", nb-> ck.getFolded());
+        self:.count("obligations proven", nb-> ck.getProven());
 
         frame.withBody(body)
     }
@@ -431,14 +446,28 @@ pub class Checker {
     // The number of comparisons assigned to a variable replaced by their answer
     let mut _folded: usize = 0us;
 
+    // True iif only the obligations are decided, the bounds checks and the comparisons left as they are
+    let _onlyObligations: bool;
+
+    // The obligations of the frame, by rank
+    let mut _obligations: [usize => mut &YILObligation] = copy [];
+
+    // The variables holding the test of an obligation or of an assumption
+    let mut _contractConds: [usize => mut ()] = copy [];
+
+    // The number of obligations proven, and removed
+    let mut _proven: usize = 0us;
+
     /**
      * @params:
-     *    - frame: the frame to rewrite
+     *    - frame:           the frame to rewrite
+     *    - onlyObligations: decide the obligations alone, as the lowering does when no pass ran
      * */
-    pub self (frame: &YILFrame)
+    pub self (frame: &YILFrame, onlyObligations: bool = false)
         with _frame = frame
         , _graph = copy CFG(frame)
         , _du = copy DefUse(frame)
+        , _onlyObligations = onlyObligations
     {
         for id in self._du.getEscaped() { self._escaped[id] = (); }
     }
@@ -479,6 +508,27 @@ pub class Checker {
      * */
     pub fn getFolded(self)-> usize {
         self._folded
+    }
+
+    /**
+     * @returns: the number of obligations proven, and removed
+     * */
+    pub fn getProven(self)-> usize {
+        self._proven
+    }
+
+    /**
+     * @returns: the obligations that never hold, on every path reaching them
+     * */
+    pub fn getRefuted(self)-> [&YILObligation] {
+        let mut res: [&YILObligation] = [];
+        for ord, o in self._obligations {
+            if let Ok(f) = self._folds[ord] {
+                if (!f) res ~= [o];
+            }
+        }
+
+        res
     }
 
     /**
@@ -678,9 +728,12 @@ pub class Checker {
         for i in 0us .. instrs.len {
             let cmp = self.candidateOf(facts, instrs[i], ords[i]);
             let mut answer: (bool)? = none;
-            if let Ok(c) = cmp { answer = self.decide(facts, c); }
+            if let Ok(c) = cmp {
+                answer = if (instrs[i] of YILObligation) { self.decideCond(facts, c) } else { self.decide(facts, c) };
+            }
 
             if (collect && ords[i] != bblock::NO_ORD) {
+                if let o: &YILObligation = instrs[i] { self._obligations[ords[i]] = o; }
                 self:.collectAnswer(ords[i], answer, cmp, facts);
             }
 
@@ -720,6 +773,8 @@ pub class Checker {
                     return self.runtimeCall(facts, facts.kill(defs), n);
                 }
             }
+            o: &YILObligation => { return self.assumeCond(facts, o.test); }
+            a: &YILAssume => { return self.assumeCond(facts, a.test); }
             _ => {}
         }
 
@@ -748,6 +803,10 @@ pub class Checker {
         if let Ok(c) = cmp {
             if (!selfRead && self.isTrackable(c)) res = res.withCond(v.id, c);
             return res;
+        }
+
+        if (v.id in self._contractConds && !selfRead && (isCompare(right) || isEquality(right)) && self.isTrackable(right)) {
+            return res.withCond(v.id, right);
         }
 
         if (isSlice(v.type)) return self.assignSlice(pre, res, v, right);
@@ -930,6 +989,7 @@ pub class Checker {
                 let cmp = self.resolveCond(facts, c.cond);
                 if (isCompare(cmp) && (readsLen(cmp) || self.isBoundsCheck(ord, cmp))) return cmp?;
             }
+            o: &YILObligation => { return o.test?; }
             _ => {}
         }
 
@@ -950,28 +1010,94 @@ pub class Checker {
      * @returns: the answer of a comparison, when the facts decide it
      * */
     fn decide(self, facts: &Facts, cmp: &YILValue)-> (bool)? {
-        if let Ok(c) = compareOf(cmp) {
-            let (x, y, strict) = c;
-            let lx = if let Ok(l) = self.linear(facts, x) { l } else { return none; };
-            let ly = if let Ok(l) = self.linear(facts, y) { l } else { return none; };
-
-            let res = self.ensure(self.ensure(facts, lx.term), ly.term);
-            if (res.zone.isEmpty()) return none;
-
-            let i = if let Ok(r) = rowOf(res.zone, lx.term) { r } else { return none; };
-            let j = if let Ok(r) = rowOf(res.zone, ly.term) { r } else { return none; };
-
-            // `x < y` is `tx - ty <= d - 1`, and `y <= x` is `ty - tx <= -d`
-            let d = ly.offset - lx.offset;
-            let s = if (strict) { 1us } else { 0us };
-            let xy = res.zone.bound(i, j);
-            if (xy != zone::INF && copy BigInt(xy) <= d - s) return true?;
-
-            let yx = res.zone.bound(j, i);
-            if (yx != zone::INF && copy BigInt(yx) <= 0 - d - (1us - s)) return false?;
-        }
+        if let Ok(c) = compareOf(cmp) { return self.decideOrder(facts, c.0, c.1, c.2); }
 
         none
+    }
+
+    /**
+     * @returns: the answer of `x < y` if `strict`, of `x <= y` otherwise, when the facts decide it
+     * */
+    fn decideOrder(self, facts: &Facts, x: &YILValue, y: &YILValue, strict: bool)-> (bool)? {
+        let lx = if let Ok(l) = self.linear(facts, x) { l } else { return none; };
+        let ly = if let Ok(l) = self.linear(facts, y) { l } else { return none; };
+
+        let res = self.ensure(self.ensure(facts, lx.term), ly.term);
+        if (res.zone.isEmpty()) return none;
+
+        let i = if let Ok(r) = rowOf(res.zone, lx.term) { r } else { return none; };
+        let j = if let Ok(r) = rowOf(res.zone, ly.term) { r } else { return none; };
+
+        // `x < y` is `tx - ty <= d - 1`, and `y <= x` is `ty - tx <= -d`
+        let d = ly.offset - lx.offset;
+        let s = if (strict) { 1us } else { 0us };
+        let xy = res.zone.bound(i, j);
+        if (xy != zone::INF && copy BigInt(xy) <= d - s) return true?;
+
+        let yx = res.zone.bound(j, i);
+        if (yx != zone::INF && copy BigInt(yx) <= 0 - d - (1us - s)) return false?;
+
+        none
+    }
+
+    /**
+     * @returns: the answer of the test of a contract clause, when the facts decide it: a
+     * literal, an ordering or an equality of integers, negated or not
+     * */
+    fn decideCond(self, facts: &Facts, cond: &YILValue)-> (bool)? {
+        let mut value = self.resolveCond(facts, cond);
+        let mut negated = false;
+        while let Ok(v) = negationOf(value) {
+            value = self.resolveCond(facts, v);
+            negated = !negated;
+        }
+
+        let mut res: (bool)? = none;
+        if let i: &YILIntValue = value {
+            res = (i.value != 0)?;
+        } else if let Ok(c) = compareOf(value) {
+            res = self.decideOrder(facts, c.0, c.1, c.2);
+        } else if let Ok(e) = equalityOf(value) {
+            let (x, y, isEq) = e;
+            let le = self.decideOrder(facts, x, y, false);
+            let ge = self.decideOrder(facts, y, x, false);
+            let mut eq: (bool)? = none;
+            if let Ok(a) = le { if let Ok(b) = ge { if (a && b) eq = true?; } }
+            if let Ok(a) = le { if (!a) eq = false?; }
+            if let Ok(b) = ge { if (!b) eq = false?; }
+            if let Ok(r) = eq { res = (r == isEq)?; }
+        }
+
+        if let Ok(r) = res { return (r != negated)?; }
+
+        none
+    }
+
+    /**
+     * @returns: the facts, the test of a contract clause holding: an ordering or an equality
+     * of integers, negated or not, the other tests adding nothing
+     * */
+    fn assumeCond(self, facts: &Facts, cond: &YILValue)-> &Facts {
+        let mut value = self.resolveCond(facts, cond);
+        let mut taken = true;
+        while let Ok(v) = negationOf(value) {
+            value = self.resolveCond(facts, v);
+            taken = !taken;
+        }
+
+        if let Ok(c) = compareOf(value) {
+            let (x, y, strict) = c;
+            if (taken) return self.refine(facts, x, y, strict);
+
+            return self.refine(facts, y, x, !strict);
+        }
+
+        if let Ok(e) = equalityOf(value) {
+            let (x, y, isEq) = e;
+            if (isEq == taken) return self.refine(self.refine(facts, x, y, false), y, x, false);
+        }
+
+        facts
     }
 
     /**
@@ -1006,8 +1132,19 @@ pub class Checker {
 
         for i in instrs {
             match i {
+                o: &YILObligation => { self:.markContractCond(o.test); }
+                a: &YILAssume => { self:.markContractCond(a.test); }
+                _ => {}
+            }
+        }
+
+        for i in instrs {
+            match i {
                 a: &YILAffect => {
                     if let Ok(c) = compareOf(a.right) { self:.markRelevant(c.0); self:.markRelevant(c.1); }
+                    if let v: &YILVar = a.left {
+                        if (v.id in self._contractConds) { self:.markCond(a.right); }
+                    }
                     if let t: &YILTupleValue = a.right {
                         if let Ok(l) = sliceLenOf(t) { self:.markRelevant(l); }
                     }
@@ -1050,6 +1187,29 @@ pub class Checker {
                 }
             }
         }
+    }
+
+    /**
+     * Mark as relevant what the test of a contract clause compares, and remember the variables
+     * holding it, the equality they are assigned being a fact as an ordering is.
+     * */
+    fn markContractCond(mut self, test: &YILValue) {
+        let mut value = test;
+        while let Ok(v) = negationOf(value) { value = v; }
+
+        if let v: &YILVar = value { self._contractConds[v.id] = (); }
+        self:.markCond(value);
+    }
+
+    /**
+     * Mark as relevant the operands of an ordering or of an equality of integers, negated or not.
+     * */
+    fn markCond(mut self, cond: &YILValue) {
+        let mut value = cond;
+        while let Ok(v) = negationOf(value) { value = v; }
+
+        if let Ok(c) = compareOf(value) { self:.markRelevant(c.0); self:.markRelevant(c.1); }
+        if let Ok(e) = equalityOf(value) { self:.markRelevant(e.0); self:.markRelevant(e.1); }
     }
 
     /**
@@ -1115,7 +1275,7 @@ pub class Checker {
             }
 
             if let Ok(r) = res {
-                if (agree) self._folds[o] = r;
+                if (agree && (!self._onlyObligations || o in self._obligations)) self._folds[o] = r;
             }
         }
     }
@@ -1131,7 +1291,7 @@ pub class Checker {
             self:.addVote(ord, answer);
 
             if let Ok(a) = answer {
-                if (a && self.isBoundsCheck(ord, c)) self._guards[ord] = (c, facts);
+                if (a && !self._onlyObligations && self.isBoundsCheck(ord, c)) self._guards[ord] = (c, facts);
             }
         }
     }
@@ -1198,7 +1358,19 @@ pub class Checker {
      * */
     fn rewriteList(mut self, instrs: [&YILInstr])-> [&YILInstr] {
         let mut res: [&YILInstr] = [];
-        for i in instrs { res ~= [self:.rewrite(i)]; }
+        for i in instrs {
+            if (i of YILObligation) {
+                if let Ok(answer) = self._folds[self._ord] {
+                    if (answer) {
+                        self._ord += 1us;
+                        self._proven += 1us;
+                        continue;
+                    }
+                }
+            }
+
+            res ~= [self:.rewrite(i)];
+        }
 
         res
     }
@@ -1387,6 +1559,36 @@ fn compareOf(value: &YILValue)-> ((&YILValue, &YILValue, bool))? {
     }
 
     none
+}
+
+/**
+ * @returns: `(x, y, true)` for an equality of integers `x == y`, `(x, y, false)` for `x != y`
+ * */
+fn equalityOf(value: &YILValue)-> ((&YILValue, &YILValue, bool))? {
+    if let b: &YILBinaryValue = value {
+        if (!isInt(b.left.type) || !isInt(b.right.type)) return none;
+
+        if (b.op == BinaryOperators::DEQUAL) return (b.left, b.right, true)?;
+        if (b.op == BinaryOperators::NOT_EQUAL) return (b.left, b.right, false)?;
+    }
+
+    none
+}
+
+/**
+ * @returns: true iif the value is an equality or an inequality of integers
+ * */
+fn isEquality(value: &YILValue)-> bool {
+    if let Ok(_) = equalityOf(value) { return true; }
+
+    false
+}
+
+/**
+ * @returns: the error of an obligation that never holds
+ * */
+pub fn refutedError(o: &YILObligation)-> &ErrorMsg {
+    copy ErrorMsg::fatal(o.loc, format(OptimizerErrorMessage::OBLIGATION_REFUTED, o.clause, o.callee))
 }
 
 /**
@@ -1627,19 +1829,22 @@ fn isPanic(instr: &YILInstr)-> bool {
 }
 
 /**
- * @returns: true iif an instruction calls the runtime panic, the ones it holds included
+ * @returns: true iif an instruction calls the runtime panic, or is an obligation or an
+ * assumption of a contract, the ones it holds included
  * */
-fn hasPanic(instr: &YILInstr)-> bool {
+pub fn hasDecidable(instr: &YILInstr)-> bool {
     match instr {
-        b: &YILBlock => { for i in b.instrs { if (hasPanic(i)) return true; } }
+        b: &YILBlock => { for i in b.instrs { if (hasDecidable(i)) return true; } }
         t: &YILTryCatch => {
-            for i in t.tryPart { if (hasPanic(i)) return true; }
-            for i in t.catchPart { if (hasPanic(i)) return true; }
+            for i in t.tryPart { if (hasDecidable(i)) return true; }
+            for i in t.catchPart { if (hasDecidable(i)) return true; }
         }
         t: &YILTryFinally => {
-            for i in t.tryPart { if (hasPanic(i)) return true; }
-            for i in t.finPart { if (hasPanic(i)) return true; }
+            for i in t.tryPart { if (hasDecidable(i)) return true; }
+            for i in t.finPart { if (hasDecidable(i)) return true; }
         }
+        _: &YILObligation => { return true; }
+        _: &YILAssume => { return true; }
         _ => { return isPanic(instr); }
     }
 
