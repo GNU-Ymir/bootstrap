@@ -45,11 +45,13 @@
 in unittest;
 
 use ymirc::errors;
+use ymirc::global::core_;
 use ymirc::lexing::{keys, tokens, word};
-use ymirc::semantic::symbol;
+use ymirc::semantic::{interpret, symbol, template_};
 use ymirc::semantic::generator::{_, type::_, value::_};
+use ymirc::semantic::validator::value::operator::cast_::implicit;
 use ymirc::syntax::{declaration::_, expression::_, expression::instruction};
-use ymirc::utils::format;
+use ymirc::utils::{format, string};
 
 
 
@@ -95,12 +97,18 @@ pub mod UnittestValidation {
         context:.enterBlock();
         context:.setFunctionReturn(VOID_TYPE);
 
+        let path = if sym.decl.name.isEof {
+            sym.path.push(format("%", uid))
+        } else {
+            sym.path
+        };
+
         let mut errors: (&ErrorMsg)? = none;
         let mut body: &Value = UNIT_VALUE;
         let mut params: [&ProtoVarDeclValue] = [];
         let mut provider: &Value = UNIT_VALUE;
         {
-            let (provider_, params_, preamble) = UnittestValidation::validateParameters(alias context, sym.decl);
+            let (provider_, params_, preamble) = UnittestValidation::validateParameters(alias context, sym.decl, path);
             provider = provider_;
             params = params_;
 
@@ -131,12 +139,6 @@ pub mod UnittestValidation {
             throw err;
         }
 
-        let path = if sym.decl.name.isEof {
-            sym.path.push(format("%", uid))
-        } else {
-            sym.path
-        };
-
         let gen = copy UnitTestGenerator(sym.loc, path, body,
                                          params-> params,
                                          provider-> provider);
@@ -144,15 +146,17 @@ pub mod UnittestValidation {
     }
 
     /**
-     * Validate the parameter list of a unittest and the `@parameters` attribute feeding it.
+     * Validate the parameter list of a unittest and what feeds it: the `@parameters` attribute,
+     * or the interval each parameter ranges over.
      *
-     * The test is called once per parameter set the attribute yields, with a pointer to a
+     * The test is called once per parameter set the provider yields, with a pointer to a
      * copy of that set, so its parameters are declared as locals unwrapped from the
      * pointed set in front of the original body.
      *
      * @params:
      *   - context: validation context
      *   - decl:    the unittest declaration
+     *   - path:    the path of the unittest
      *
      * @returns:
      *   - .0: the generator yielding the parameter sets(UNIT_VALUE if the test takes none)
@@ -160,14 +164,29 @@ pub mod UnittestValidation {
      *   - .2: the declaration of the parameters, to run in front of the body
      *
      * @throws:
-     *   - ErrorMsg if the test and the `@parameters` attribute disagree, or if the
-     *     produced values do not match the declared parameters
+     *   - ErrorMsg if the test and what feeds it disagree, or if the produced values do not
+     *     match the declared parameters
      */
-    fn validateParameters(dmut context: &ValidationContext, decl: &UnitTestDecl)-> (&Value, [&ProtoVarDeclValue], [&Value])
+    fn validateParameters(dmut context: &ValidationContext, decl: &UnitTestDecl, path: &SymbolPath)-> (&Value, [&ProtoVarDeclValue], [&Value])
         throws ErrorMsg
     {
+        let hasIntervals = decl.intervals.len != 0us;
+        for a in decl.attrs if (a.attr == Attributes::LIMIT || a.attr == Attributes::CASES) && !hasIntervals {
+            throw copy ErrorMsg::fatal(a.loc, format(ValidateErrorMessage::UNITTEST_SAMPLING_NO_INTERVALS, a.attr));
+        }
+
         for a in decl.attrs if a.attr == Attributes::PARAMETERS {
+            if hasIntervals {
+                let fst = UnittestValidation::firstInterval(decl);
+                throw copy ErrorMsg::fatal(a.loc, format(ValidateErrorMessage::UNITTEST_INTERVALS_AND_PROVIDER),
+                                           notes-> copy [copy ErrorMsg::note(fst.loc, format(ValidateErrorMessage::UNITTEST_INTERVAL_NOTE))]);
+            }
+
             return UnittestValidation::validateParameterized(alias context, decl, a);
+        }
+
+        if hasIntervals {
+            return UnittestValidation::validateIntervals(alias context, decl, path);
         }
 
         if decl.params.len != 0us {
@@ -205,11 +224,441 @@ pub mod UnittestValidation {
             throw copy ErrorMsg::fatal(param.args[0].loc, format(ValidateErrorMessage::UNITTEST_PROVIDER_NOT_A_GENERATOR, provider.type));
         }
 
-        let boxed = UnittestValidation::createBoxedProvider(alias context, param, provider);
+        return UnittestValidation::validateProvided(alias context, decl, param.loc, param.args[0].loc, provider);
+    }
+
+    /**
+     * Validate a unittest whose parameters range over intervals. It is fed by
+     * `::core::unittest::points`, each point converted back into the types of the parameters,
+     * a bound naming a parameter before its own reading it from the point.
+     *
+     * @params:
+     *   - context: validation context
+     *   - decl:    the unittest declaration
+     *   - path:    the path of the unittest, the sampled points depending on it
+     *
+     * @returns: cf. `validateParameters`
+     *
+     * @throws:
+     *   - ErrorMsg if a parameter has no interval or cannot range over one, if a bound names its
+     *     own parameter or a later one, or if a constant interval is empty
+     */
+    fn validateIntervals(dmut context: &ValidationContext, decl: &UnitTestDecl, path: &SymbolPath)-> (&Value, [&ProtoVarDeclValue], [&Value])
+        throws ErrorMsg
+    {
+        let types = UnittestValidation::validateIntervalTypes(alias context, decl);
+        UnittestValidation::verifyBounds(alias context, decl, types);
+
+        let loc = UnittestValidation::firstInterval(decl).loc;
+        let limit = UnittestValidation::validateSampling(alias context, decl, loc, Attributes::LIMIT);
+        let cases = UnittestValidation::validateSampling(alias context, decl, loc, Attributes::CASES);
+
+        let values = copy [UnittestValidation::fromBits(p.loc, types[i], UnittestValidation::pointAt(p.loc, i)) for i, p in decl.params];
+        let set = if values.len == 1us { values[0] } else { copy ListExpr(loc, loc, values, isArray-> false) };
+
+        let point = loc.locate(UnitTestKeys::POINT);
+        let var = copy VarDeclExpr(loc-> point,
+                                   name-> point,
+                                   isLazyOrRef-> EOF_WORD,
+                                   isMutOrDmut-> EOF_WORD,
+                                   type-> EMPTY_EXPR,
+                                   value-> EMPTY_EXPR);
+
+        let name = copy ValueWrapperExpr(loc, copy StringValue(loc, path.toStr()));
+        let call = copy MultOperatorExpr(loc.locate(Tokens::LPAR), loc.locate(Tokens::RPAR), MultOperators::CALL,
+                                         VariableCreation::createSyntaxVarFromPath(loc, UnittestUtils::POINTS_FUNC),
+                                         copy [name,
+                                               UnittestValidation::createIntervals(loc, decl, types),
+                                               UnittestValidation::createBounds(loc, decl, types),
+                                               limit,
+                                               cases],
+                                         canBeDotCall-> false);
+
+        let compr = copy SliceForAllocatorExpr(loc, loc, set, copy [var], call,
+                                               isArray-> false,
+                                               isYield-> true);
+
+        let provider = ValueValidation::validate(alias context, compr);
+        return UnittestValidation::validateProvided(alias context, decl, decl.loc, loc, provider);
+    }
+
+    /**
+     * Validate the types of the parameters of a unittest ranging over intervals.
+     *
+     * @returns: the type of each parameter
+     *
+     * @throws:
+     *   - ErrorMsg::list of the parameters with no interval, and of those that are neither an
+     *     integer, a bool nor a character
+     */
+    fn validateIntervalTypes(dmut context: &ValidationContext, decl: &UnitTestDecl)-> [&Type]
+        throws ErrorMsg
+    {
+        let fst = UnittestValidation::firstInterval(decl);
+        let mut types: [&Type] = [];
+        let mut errors: [&ErrorMsg] = [];
+        for i, p in decl.params {
+            if decl.intervals[i] of EmptyExpr {
+                errors ~= [copy ErrorMsg::fatal(p.loc, format(ValidateErrorMessage::UNITTEST_INTERVAL_MISSING, p.name.str),
+                                                notes-> copy [copy ErrorMsg::note(fst.loc, ValidateErrorMessage::UNITTEST_INTERVAL_NOTE)])];
+                continue;
+            }
+
+            {
+                let type = TypeValidation::validate(alias context, p.type);
+                if type of IntType || type of BoolType || type of CharType {
+                    types ~= [type];
+                } else {
+                    errors ~= [copy ErrorMsg::fatal(p.type.loc, format(ValidateErrorMessage::UNITTEST_INTERVAL_TYPE, p.name.str, type))];
+                }
+            } catch {
+                err: &ErrorMsg => { errors ~= [err]; }
+            }
+        }
+
+        if errors.len != 0us {
+            throw copy ErrorMsg::list(errors);
+        }
+
+        types
+    }
+
+    /**
+     * Verify that every bound of an interval names the parameters before its own only, and that
+     * an interval whose bounds name none and are known at compile time is not empty.
+     *
+     * @throws:
+     *   - ErrorMsg::list of the bounds naming their own parameter or a later one, and of the
+     *     empty intervals
+     */
+    fn verifyBounds(dmut context: &ValidationContext, decl: &UnitTestDecl, types: [&Type])
+        throws ErrorMsg
+    {
+        let mut errors: [&ErrorMsg] = [];
+        for i, p in decl.params {
+            let interval = UnittestValidation::intervalOf(decl, i);
+            let mut constant = true;
+            for bound in [interval.left, interval.right] {
+                for j in UnittestValidation::namedParams(decl, bound) {
+                    constant = false;
+                    if j >= i {
+                        errors ~= [copy ErrorMsg::fatal(bound.loc, format(ValidateErrorMessage::UNITTEST_INTERVAL_FORWARD, p.name.str, decl.params[j].name.str),
+                                                        notes-> copy [copy ErrorMsg::note(decl.params[j].loc, ValidateErrorMessage::DECLARED_HERE)])];
+                    }
+                }
+            }
+
+            if constant {
+                {
+                    UnittestValidation::verifyNotEmpty(alias context, p, types[i], interval);
+                } catch {
+                    err: &ErrorMsg => { errors ~= [err]; }
+                }
+            }
+        }
+
+        if errors.len != 0us {
+            throw copy ErrorMsg::list(errors);
+        }
+    }
+
+    /**
+     * Verify that the interval of a parameter is not empty, when its bounds are known at
+     * compile time.
+     *
+     * @throws:
+     *   - ErrorMsg if the interval is empty, or if a bound is not a value of the type of the parameter
+     */
+    fn verifyNotEmpty(dmut context: &ValidationContext, param: &VarDeclExpr, type: &Type, interval: &BinaryExpr)
+        throws ErrorMsg
+    {
+        let lo = UnittestValidation::orderOf(interval.left.loc, type, UnittestValidation::typedBound(interval.left, type, UnitTestKeys::LOW));
+        let hi = UnittestValidation::orderOf(interval.right.loc, type, UnittestValidation::typedBound(interval.right, type, UnitTestKeys::HIGH));
+        let op = if interval.op == BinaryOperators::TDOT { Tokens::INF_EQUAL } else { Tokens::INF };
+
+        let test = ValueValidation::validate(alias context, copy BinaryExpr(interval.loc.locate(op), lo, hi));
+        let mut notes: [&ErrorMsg] = [];
+        match CompileTimeExecution::execute(alias context, test, ref notes) {
+            Ok(b: &BoolValue) => {
+                if !b.isTrue {
+                    throw copy ErrorMsg::fatal(interval.loc, format(ValidateErrorMessage::UNITTEST_INTERVAL_EMPTY, param.name.str));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /**
+     * Validate the `@limit` or `@cases` attribute of a unittest ranging over intervals.
+     *
+     * @returns: the number it gives, as a u64 known at compile time, 0 when the test has no such attribute
+     *
+     * @throws:
+     *   - ErrorMsg if the number is not a u64 greater than zero known at compile time
+     */
+    fn validateSampling(dmut context: &ValidationContext, decl: &UnitTestDecl, loc: &Word, attr: [c8])-> &Expression
+        throws ErrorMsg
+    {
+        for a in decl.attrs if a.attr == attr {
+            let value = ValueValidation::validate(alias context, a.args[0]);
+            let casted = CastImplicitValidation::validate(alias context, a.args[0].loc, value, UnittestValidation::u64Type());
+            let count = CompileTimeExecution::require(alias context, casted);
+            if let i: &IntValue = count && i.value <= 0 {
+                throw copy ErrorMsg::fatal(a.args[0].loc, format(ValidateErrorMessage::UNITTEST_SAMPLING_ZERO, attr));
+            }
+
+            return copy ValueWrapperExpr(a.args[0].loc, count);
+        }
+
+        copy ValueWrapperExpr(loc, copy IntValue(loc, UnittestValidation::u64Type(), 0us))
+    }
+
+    /**
+     * Create the interval of each parameter, as `::core::unittest::points` takes them,
+     * `copy [Interval(signed, width, inclusive), ...]`.
+     */
+    fn createIntervals(loc: &Word, decl: &UnitTestDecl, types: [&Type])-> &Expression {
+        let mut items: [&Expression] = [];
+        for i, t in types {
+            let (signed, width) = match t {
+                n: &IntType => { (n.isSigned, if n.size == 0u16 { 64us } else { cast!usize(n.size) }) }
+                c: &CharType => { (false, cast!usize(c.size)) }
+                _ => { (false, 8us) }
+            };
+
+            let inclusive = UnittestValidation::intervalOf(decl, i).op == BinaryOperators::TDOT;
+            items ~= [copy MultOperatorExpr(loc.locate(Tokens::LPAR), loc.locate(Tokens::RPAR), MultOperators::CALL,
+                                            VariableCreation::createSyntaxVarFromPath(loc, UnittestUtils::INTERVAL),
+                                            copy [copy ValueWrapperExpr(loc, copy BoolValue(loc, BOOL_TYPE, signed)),
+                                                  copy ValueWrapperExpr(loc, copy IntValue(loc, U32_TYPE, width)),
+                                                  copy ValueWrapperExpr(loc, copy BoolValue(loc, BOOL_TYPE, inclusive))],
+                                            canBeDotCall-> false)];
+        }
+
+        copy CopyExpr(loc, copy ListExpr(loc, loc, items, isArray-> true), isDeep-> false)
+    }
+
+    /**
+     * Create the bounds of the intervals, as `::core::unittest::points` takes them: a lambda
+     * returning the bits of the bounds of the parameter `#_index`, the parameters before it
+     * read from `#_point`.
+     */
+    fn createBounds(loc: &Word, decl: &UnitTestDecl, types: [&Type])-> &Expression
+        throws ErrorMsg
+    {
+        let index = loc.locate(UnitTestKeys::INDEX);
+        let point = loc.locate(UnitTestKeys::POINT);
+        let bits = UnittestValidation::u64Type();
+
+        let params = copy [copy VarDeclExpr(loc-> index, name-> index, value-> EMPTY_EXPR,
+                                            type-> copy TypeWrapperExpr(loc, USIZE_TYPE),
+                                            isMutOrDmut-> EOF_WORD, isLazyOrRef-> EOF_WORD),
+                           copy VarDeclExpr(loc-> point, name-> point, value-> EMPTY_EXPR,
+                                            type-> copy TypeWrapperExpr(loc, copy SliceType(loc, bits, isMutable-> false)),
+                                            isMutOrDmut-> EOF_WORD, isLazyOrRef-> EOF_WORD)];
+        let retType = copy TypeWrapperExpr(loc, copy TupleType(loc, copy [bits, bits], isMutable-> false));
+
+        let mut mapper = TemplateMapper();
+        for j, p in decl.params {
+            mapper:.insert(p.name.str, UnittestValidation::fromBits(p.loc, types[j], UnittestValidation::pointAt(p.loc, j)), identOnly-> true);
+        }
+
+        let n = decl.params.len;
+        let mut body: &Expression = EMPTY_EXPR;
+        for k in 0us .. n {
+            let i = n - 1us - k;
+            let interval = UnittestValidation::intervalOf(decl, i);
+            let lo = UnittestValidation::toBits(interval.left.loc, types[i],
+                                                UnittestValidation::typedBound(TemplateRewriting::rewrite(mapper, interval.left), types[i], UnitTestKeys::LOW));
+            let hi = UnittestValidation::toBits(interval.right.loc, types[i],
+                                                UnittestValidation::typedBound(TemplateRewriting::rewrite(mapper, interval.right), types[i], UnitTestKeys::HIGH));
+
+            let bounds = copy BlockExpr(interval.loc, interval.loc, content-> copy [copy ListExpr(interval.loc, interval.loc, copy [lo, hi], isArray-> false)]);
+            body = if k == 0us {
+                bounds
+            } else {
+                copy ConditionalExpr(interval.loc, EOF_WORD,
+                                     copy BinaryExpr(interval.loc.locate(Tokens::DEQUAL), copy VarExpr(index, isQuoted-> false), UnittestValidation::usizeAt(interval.loc, i)),
+                                     bounds,
+                                     else_-> body)
+            };
+        }
+
+        copy LambdaExpr(decl.params[0].loc, FunctionPrototype(params, retType, isVariadic-> false), copy BlockExpr(loc, loc, content-> copy [body]))
+    }
+
+    /**
+     * @returns: the indexes of the parameters of the unittest `bound` names
+     */
+    fn namedParams(decl: &UnitTestDecl, bound: &Expression)-> [usize] {
+        let mut mapper = TemplateMapper();
+        for j, p in decl.params {
+            mapper:.insert(p.name.str, copy VarExpr(p.name.locate(UnittestValidation::markerOf(j)), isQuoted-> false), identOnly-> true);
+        }
+
+        let dmut stream = copy Formatter();
+        TemplateRewriting::rewrite(mapper, bound).format(alias stream);
+
+        let txt = stream[];
+        copy [j for j in 0us .. decl.params.len if contains(txt, UnittestValidation::markerOf(j))]
+    }
+
+    /**
+     * @returns: the name replacing the parameter `j` in a bound, to find which parameters it names
+     */
+    fn markerOf(j: usize)-> [c8] {
+        format("#_param_%_", j)
+    }
+
+    /**
+     * @returns: `{ let name: type = bound; name }`, the bound as a value of the type of its parameter
+     */
+    fn typedBound(bound: &Expression, type: &Type, name: [c8])-> &Expression {
+        let word = bound.loc.locate(name);
+        let decl = copy VarDeclExpr(loc-> word,
+                                    name-> word,
+                                    value-> bound,
+                                    type-> copy TypeWrapperExpr(bound.loc, type),
+                                    isMutOrDmut-> EOF_WORD,
+                                    isLazyOrRef-> EOF_WORD);
+
+        copy BlockExpr(bound.loc, bound.loc, content-> copy [decl, copy VarExpr(word, isQuoted-> false)])
+    }
+
+    /**
+     * @returns: the bits of `value`, of type `type`, as `::core::unittest::points` takes them, sign
+     *           extended for a signed integer
+     */
+    fn toBits(loc: &Word, type: &Type, value: &Expression)-> &Expression {
+        let bits = UnittestValidation::u64Type();
+        match type {
+            i: &IntType => {
+                if i.isSigned {
+                    let wide = copy IntType(loc, size-> 64u16, isSigned-> true, isMutable-> false);
+                    return copy MultOperatorExpr(loc.locate(Tokens::LPAR), loc.locate(Tokens::RPAR), MultOperators::CALL,
+                                                 VariableCreation::createSyntaxVarFromPath(loc, UnittestUtils::SIGNED_BITS_FUNC),
+                                                 copy [UnittestValidation::castTo(loc, wide, value)],
+                                                 canBeDotCall-> false);
+                }
+
+                return UnittestValidation::castTo(loc, bits, value);
+            }
+            c: &CharType => {
+                let u = copy IntType(loc, size-> c.size, isSigned-> false, isMutable-> false);
+                return UnittestValidation::castTo(loc, bits, UnittestValidation::castTo(loc, u, value));
+            }
+            _ => {
+                let byte = copy IntType(loc, size-> 8u16, isSigned-> false, isMutable-> false);
+                return UnittestValidation::castTo(loc, bits, UnittestValidation::castTo(loc, byte, value));
+            }
+        }
+    }
+
+    /**
+     * @returns: `value`, of type `type`, as a value ordered like the bits of an interval of that type
+     */
+    fn orderOf(loc: &Word, type: &Type, value: &Expression)-> &Expression {
+        if let i: &IntType = type && i.isSigned {
+            return UnittestValidation::castTo(loc, copy IntType(loc, size-> 64u16, isSigned-> true, isMutable-> false), value);
+        }
+
+        UnittestValidation::toBits(loc, type, value)
+    }
+
+    /**
+     * @returns: the value of type `type` whose bits are `bits`
+     */
+    fn fromBits(loc: &Word, type: &Type, bits: &Expression)-> &Expression {
+        match type {
+            BoolType() => {
+                return copy BinaryExpr(loc.locate(Tokens::NOT_EQUAL), bits,
+                                       copy ValueWrapperExpr(loc, copy IntValue(loc, UnittestValidation::u64Type(), 0us)));
+            }
+            c: &CharType => {
+                let u = copy IntType(loc, size-> c.size, isSigned-> false, isMutable-> false);
+                return UnittestValidation::castTo(loc, type, UnittestValidation::castTo(loc, u, bits));
+            }
+            _ => {
+                return UnittestValidation::castTo(loc, type, bits);
+            }
+        }
+    }
+
+    /**
+     * @returns: `cast!type(value)`
+     */
+    fn castTo(loc: &Word, type: &Type, value: &Expression)-> &Expression {
+        copy CastExpr(loc, copy TypeWrapperExpr(loc, type), value)
+    }
+
+    /**
+     * @returns: `#_point[i]`, the bits of the parameter `i`
+     */
+    fn pointAt(loc: &Word, i: usize)-> &Expression {
+        copy MultOperatorExpr(loc.locate(Tokens::LCRO), loc.locate(Tokens::RCRO), MultOperators::INDEX,
+                              copy VarExpr(loc.locate(UnitTestKeys::POINT), isQuoted-> false),
+                              copy [UnittestValidation::usizeAt(loc, i)])
+    }
+
+    /**
+     * @returns: the literal `i` of type usize
+     */
+    fn usizeAt(loc: &Word, i: usize)-> &Expression {
+        copy ValueWrapperExpr(loc, copy IntValue(loc, USIZE_TYPE, i))
+    }
+
+    /**
+     * @returns: the type u64
+     */
+    fn u64Type()-> &IntType {
+        copy IntType(EOF_WORD, size-> 64u16, isSigned-> false, isMutable-> false)
+    }
+
+    /**
+     * @returns: the interval of the parameter `i` of a unittest ranging over intervals
+     */
+    fn intervalOf(decl: &UnitTestDecl, i: usize)-> &BinaryExpr {
+        if let b: &BinaryExpr = decl.intervals[i] {
+            return b;
+        }
+
+        panic;
+    }
+
+    /**
+     * @returns: the first interval of a unittest ranging over intervals
+     */
+    fn firstInterval(decl: &UnitTestDecl)-> &Expression {
+        for e in decl.intervals if e !of EmptyExpr {
+            return e;
+        }
+
+        panic;
+    }
+
+    /**
+     * Validate a unittest fed by the generator of its parameter sets.
+     *
+     * @params:
+     *   - context:  validation context
+     *   - decl:     the unittest declaration
+     *   - loc:      the location of what feeds the test
+     *   - provLoc:  the location of the generator
+     *   - provider: the generator of the parameter sets
+     *
+     * @returns: cf. `validateParameters`
+     *
+     * @throws:
+     *   - ErrorMsg if the produced values do not match the parameters the test takes
+     */
+    fn validateProvided(dmut context: &ValidationContext, decl: &UnitTestDecl, loc: &Word, provLoc: &Word, provider: &Value)-> (&Value, [&ProtoVarDeclValue], [&Value])
+        throws ErrorMsg
+    {
+        let boxed = UnittestValidation::createBoxedProvider(alias context, loc, provLoc, provider);
         let boxType = if let y: &YieldType = boxed.type { y.retType } else { panic; };
         let setType = if let p: &PointerType = boxType { p.inners[0] } else { panic; };
 
-        let paramsDecl = copy ProtoVarDeclValue(param.loc.locate(UnitTestKeys::PARAMS), boxType, UNIT_VALUE,
+        let paramsDecl = copy ProtoVarDeclValue(loc.locate(UnitTestKeys::PARAMS), boxType, UNIT_VALUE,
                                                 isMutable-> false,
                                                 isReference-> false,
                                                 isLazy-> false,
@@ -217,8 +666,8 @@ pub mod UnittestValidation {
                                                 nbConsume-> 1u32,
                                                 isForcedNamed-> false);
 
-        let elem: &Value = copy DereferencerValue(param.loc, setType, VariableCreation::createVarFromDecl(paramsDecl));
-        let preamble = UnittestValidation::validateParamDecls(alias context, decl, param, setType, elem);
+        let elem: &Value = copy DereferencerValue(loc, setType, VariableCreation::createVarFromDecl(paramsDecl));
+        let preamble = UnittestValidation::validateParamDecls(alias context, decl, loc, setType, elem);
 
         return (boxed, copy [paramsDecl], preamble);
     }
@@ -230,15 +679,15 @@ pub mod UnittestValidation {
      *
      * @params:
      *   - context:  validation context
-     *   - param:    the `@parameters` attribute producing the parameter sets
+     *   - provLoc:  the location of what feeds the test
+     *   - loc:      the location of the generator
      *   - provider: the generator of the parameter sets
      *
      * @returns: the wrapping generator, of type `yield-> *T`
      */
-    fn createBoxedProvider(dmut context: &ValidationContext, param: AttributeWord, provider: &Value)-> &Value
+    fn createBoxedProvider(dmut context: &ValidationContext, provLoc: &Word, loc: &Word, provider: &Value)-> &Value
         throws ErrorMsg
     {
-        let loc = param.args[0].loc;
         let set = loc.locate(UnitTestKeys::SET);
         let var = copy VarDeclExpr(loc-> set,
                                    name-> set,
@@ -251,7 +700,7 @@ pub mod UnittestValidation {
                                   copy CopyExpr(loc, copy ListExpr(loc, loc, copy [copy VarExpr(set, isQuoted-> false)], isArray-> true), isDeep-> false),
                                   copy VarExpr(loc.locate(SliceKeys::PTR), isQuoted-> false));
 
-        let compr = copy SliceForAllocatorExpr(param.loc, param.loc, box, copy [var], copy ValueWrapperExpr(loc, provider),
+        let compr = copy SliceForAllocatorExpr(provLoc, provLoc, box, copy [var], copy ValueWrapperExpr(loc, provider),
                                                isArray-> false,
                                                isYield-> true);
 
@@ -269,7 +718,7 @@ pub mod UnittestValidation {
      * @params:
      *   - context:  validation context
      *   - decl:     the unittest declaration
-     *   - param:    the `@parameters` attribute producing the parameter sets
+     *   - loc:      the location of what produces the parameter sets
      *   - elemType: the type of a parameter set
      *   - elem:     the parameter set the test is called with
      *
@@ -279,7 +728,7 @@ pub mod UnittestValidation {
      * @throws:
      *   - ErrorMsg if a parameter set cannot fill the parameters of the test
      */
-    fn validateParamDecls(dmut context: &ValidationContext, decl: &UnitTestDecl, param: AttributeWord, elemType: &Type, elem: &Value)-> [&Value]
+    fn validateParamDecls(dmut context: &ValidationContext, decl: &UnitTestDecl, loc: &Word, elemType: &Type, elem: &Value)-> [&Value]
         throws ErrorMsg
     {
         let mut values: [&Value] = [];
@@ -290,7 +739,7 @@ pub mod UnittestValidation {
                 t: &TupleType if t.inners.len == decl.params.len => { t }
                 _ => {
                     throw copy ErrorMsg::fatal(decl.params[0].loc,
-                                               end-> param.loc,
+                                               end-> loc,
                                                format(ValidateErrorMessage::UNITTEST_PARAMS_ARITY, elemType, decl.params.len));
                 }
             };
