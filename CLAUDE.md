@@ -84,12 +84,12 @@ artifacts in its own folder.
 
 ### Measuring allocation
 
-`perf` is unusable here (`perf_event_paranoid = 4`), so perf work is measured with the Boehm GC's
-own counters: `tools/gc-stats.sh [--release] [-j N] [--gyc COMPILER] [-C DIR] [-t TARGET] [REV]`
+`perf` is unusable here (`perf_event_paranoid = 4`), so perf work is measured with the counters of
+the nidhogg collector (`NIDHOGG_STATS=1`): `tools/gc-stats.sh [--release] [-j N] [--gyc COMPILER] [-C DIR] [-t TARGET] [REV]`
 makes a full build of a gyllir project (this one by default, `-C DIR` for another, `-t
 midgard.gymidgard_release` for midgard alone) at a revision (the working tree by default) in a
-scratch directory, leaving the `.target/` alone, and prints the collections, bytes allocated, GC time against user CPU, and peak
-heap. What it measures is the frontend of the compiler, not the one of the tree: a frontend change
+scratch directory, leaving the `.target/` alone, and prints the collector cycles, bytes allocated, GC time against user CPU, and peak
+live heap. With no `--gyc` and no `[compiler]` table, it builds with the `brokkr` of `PATH`. What it measures is the frontend of the compiler, not the one of the tree: a frontend change
 is measured by rebuilding the ymir-dev preview (`uv run preview --no-midgard`) on each side of it
 and passing `--gyc ymirc`, with the same project, REV and `-j` both times.
 

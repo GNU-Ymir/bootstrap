@@ -1,9 +1,9 @@
 #! /bin/sh
 #
-# Builds a gyllir project in a scratch copy with the Boehm GC statistics on,
-# and prints what the build allocated: the number of collections, the bytes
-# allocated, the time spent collecting and the peak heap of a compiler process,
-# next to the user CPU time of the whole build.
+# Builds a gyllir project in a scratch copy with the statistics of the nidhogg
+# collector on, and prints what the build allocated: the number of collection
+# cycles, the bytes allocated, the time spent collecting and the peak live heap
+# of a compiler process, next to the user CPU time of the whole build.
 #
 # Usage:
 #   tools/gc-stats.sh [--release] [-j N] [--gyc COMPILER] [-C DIR] [-t TARGET] [REV]
@@ -22,10 +22,9 @@
 # change is measured by building the ymir-dev preview on each side of it, and
 # passing it (`--gyc ymirc`) with the same project, REV and -j.
 #
-# Every compiler process logs to a file of its own, and the numbers are sums
-# over those processes, the peak heap excepted, which is the largest one.
-# Boehm only reports what was allocated when it collects or grows the heap, so
-# the allocation after the last of those events of a process is not counted.
+# Every compiler process prints its statistics at exit, kept in a file of its
+# own, and the numbers are sums over those processes, the peak live heap
+# excepted, which is the largest one.
 set -e
 
 MODE=
@@ -59,13 +58,16 @@ else
     git ls-files -z -co --exclude-standard | tar --null -T - --ignore-failed-read -c 2>/dev/null | tar -x -C "$WORK"
 fi
 
-# a [compiler] table pins a release of gyc that gyllir installs in its cache, a top-level
-# compiler key names the binary otherwise
+# the [compiler] table names the binary by bin, or pins by version a release
+# gyllir installs in its cache, the brokkr of PATH otherwise
+BIN=$(sed -nE '/^\[compiler\]/,/^\[/ s/^bin *= *"(.*)"/\1/p' gyllir.toml)
 PINNED=$(sed -nE '/^\[compiler\]/,/^\[/ s/^version *= *"(.*)"/\1/p' gyllir.toml)
-if [ -z "$GYC" ] && [ -n "$PINNED" ]; then
+if [ -z "$GYC" ] && [ -n "$BIN" ]; then
+    GYC="$BIN"
+elif [ -z "$GYC" ] && [ -n "$PINNED" ]; then
     GYC="${GYLLIR_CACHE_DIR:-$HOME/.local/gyllir}/compiler/$PINNED/usr/bin/gyc"
 fi
-GYC=$(command -v "${GYC:-$(sed -nE '/^\[/q; s/^compiler = "(.*)"/\1/p' gyllir.toml)}") || {
+GYC=$(command -v "${GYC:-brokkr}") || {
     echo "gc-stats: no compiler to build with" >&2
     exit 1
 }
@@ -73,14 +75,17 @@ GYC=$(command -v "${GYC:-$(sed -nE '/^\[/q; s/^compiler = "(.*)"/\1/p' gyllir.to
 mkdir "$WORK/.gc"
 cat > "$WORK/.gc/compiler" <<EOF
 #! /bin/sh
-GC_PRINT_STATS=1 GC_LOG_FILE="$WORK/.gc/\$\$.log" exec "$GYC" "\$@"
+NIDHOGG_STATS=1 "$GYC" "\$@" 2> "$WORK/.gc/\$\$.log"
+status=\$?
+grep -v '^nidhogg: ' "$WORK/.gc/\$\$.log" >&2
+exit \$status
 EOF
 chmod +x "$WORK/.gc/compiler"
 awk -v gyc="$WORK/.gc/compiler" '
-    BEGIN { print "compiler = \"" gyc "\"" }
     /^\[/ { table = $0 }
-    /^\[compiler\]/ || table == "[compiler]" || (table == "" && /^compiler *=/) { next }
-    { print }' "$WORK/gyllir.toml" > "$WORK/.gc/gyllir.toml"
+    table == "[compiler]" { next }
+    { print }
+    END { print ""; print "[compiler]"; print "bin = \"" gyc "\"" }' "$WORK/gyllir.toml" > "$WORK/.gc/gyllir.toml"
 mv "$WORK/.gc/gyllir.toml" "$WORK/gyllir.toml"
 
 cd "$WORK"
@@ -92,18 +97,24 @@ fi
 
 echo "$(basename "$ROOT")${TARGET:+ ($TARGET)} at ${REV:-the working tree}, $NAME build, $JOBS jobs, compiled by $GYC"
 awk -v cpu="$(cat "$WORK/.gc/cpu")" '
-    FNR == 1 { flush(); procs++ }
-    /^--> Marking for collection/ { collections++; allocated += $(NF - 2); tail = 0 }
-    /^Grow heap to/ { tail = $(NF - 2); if ($4 > peak) peak = $4 }
-    /^GC #[0-9]+ freed/ { if ($7 > peak) peak = $7 }
-    /^Complete collection took/ { gc += $4 / 1000 + $6 / 1e9 }
-    function flush() { allocated += tail; tail = 0 }
+    /^nidhogg: cycles/ {
+        procs++
+        line = $0
+        sub(/^nidhogg: /, "", line)
+        n = split(line, fields, ", ")
+        for (i = 1; i <= n; i++) {
+            split(fields[i], w, " ")
+            if (w[1] == "cycles") cycles += w[2]
+            else if (w[1] == "allocated") allocated += w[2]
+            else if (w[1] == "peak" && w[3] > peak) peak = w[3]
+            else if (w[1] == "collector") gc += w[3] / 1e6
+        }
+    }
     END {
-        flush()
         printf "processes:    %d\n", procs
-        printf "collections:  %d\n", collections
+        printf "cycles:       %d\n", cycles
         printf "allocated:    %.2f GB\n", allocated / 1e9
         printf "gc time:      %.1f s\n", gc
         printf "user cpu:     %.1f s (%.0f%% in gc)\n", cpu, (cpu > 0 ? 100 * gc / cpu : 0)
-        printf "peak heap:    %.2f GB\n", peak * 1024 / 1e9
+        printf "peak live:    %.2f GB\n", peak / 1e9
     }' "$WORK"/.gc/*.log
