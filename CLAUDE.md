@@ -226,6 +226,27 @@ from that, and the produced file has no such gap.
 Re-run afterwards to confirm `[SUCCESS]`, and read the new golden before committing it — the
 point is to check the new behavior is what you intended, not to make the test go green.
 
+A golden showing midgard (a frame of the core in a `.sem` or a `.yil`, an `.err` pointing into it)
+depends on it twice:
+
+- **The sources.** Every test compile reads the core from the `midgard/midgard` of the repository
+  (`utils::MIDGARD_CORE`, installed by `utils::resetState` and in a session by
+  `utils::newSession`), never from `/usr/include/ymir/<version>`.
+- **The runtime.** `ymirc.test` runs on the midgard library of the brokkr that built it, which
+  decides for instance the order of the maps of the frontend. The CI builds it with the brokkr of
+  the tree; the one of `PATH` is the last release.
+
+To regenerate such a golden as the CI sees it, build `ymirc.test` with the preview brokkr of
+ymir-dev, whose library is the midgard of the tree at its last `preview` (not `--no-midgard`):
+
+```sh
+(cd ../.. && uv run preview)
+printf '\n[compiler]\nbin = "%s"\n' "$(realpath ../../target/bin/brokkr)" >> gyllir.toml.override
+rm -rf ymirc/.target && gyllir test ymirc --dry
+```
+
+Remove that `[compiler]` table and `ymirc/.target` again to go back to the brokkr of `PATH`.
+
 `test_resources/diagnostics/test17.err` fails on any checkout not rooted at `/bootstrap`: the
 golden embeds the absolute path of the file. It is unrelated to whatever you are changing.
 
