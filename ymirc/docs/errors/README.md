@@ -100,6 +100,7 @@ deliberately carry no code, and have no page here.
 | [E2028](E2028.md) | `KEYWORD_IDENTIFIER` | <> is a keyword, not an identifier |
 | [E2029](E2029.md) | `OPTION_CTOR_EMPTY` | <> builds an option from the value it holds, but none is given |
 | [E2030](E2030.md) | `NESTING_LIMIT` | the source is nested deeper than its limit of <> levels |
+| [E2031](E2031.md) | `UNITTEST_INTERVAL` | the parameter <> ranges over an interval, written lo .. hi or lo ... hi |
 
 ## E3xxx -- declaration
 
@@ -425,6 +426,13 @@ deliberately carry no code, and have no page here.
 | [E4312](E4312.md) | `UNION_NO_METHOD` | union <> has no method named <> |
 | [E4313](E4313.md) | `UNION_NARROWING` | union <> cannot be converted to <> |
 | [E4317](E4317.md) | `UNION_NOT_IMPL` | union <> does not implement trait <> |
+| [E4413](E4413.md) | `UNITTEST_INTERVALS_AND_PROVIDER` | the parameters of a unit test ranging over intervals are not produced by the parameters attribute |
+| [E4414](E4414.md) | `UNITTEST_SAMPLING_NO_INTERVALS` | the attribute <> sets how the intervals of the parameters are run, but those of the unit test range over none |
+| [E4415](E4415.md) | `UNITTEST_INTERVAL_MISSING` | the parameter <> ranges over no interval, but the others of the unit test do |
+| [E4416](E4416.md) | `UNITTEST_INTERVAL_TYPE` | the parameter <> of type <> cannot range over an interval, only an integer, a bool or a character can |
+| [E4417](E4417.md) | `UNITTEST_INTERVAL_FORWARD` | a bound of the interval of <> names <>, only the parameters before it can be named |
+| [E4418](E4418.md) | `UNITTEST_INTERVAL_EMPTY` | the interval of the parameter <> is empty |
+| [E4419](E4419.md) | `UNITTEST_SAMPLING_ZERO` | the attribute <> takes a number of points greater than zero |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |

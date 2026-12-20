@@ -86,9 +86,16 @@ no equivalent step for installing the built static libraries system-wide — cop
 
 Useful flags (see `test-rt/utils/args.yr`):
 
-- `-f, --filter <substr>` — only run tests whose name contains `<substr>`.
+- `-f, --filter <pattern>` — only run tests whose name matches `<pattern>`, a `::`-separated path
+  of glob segments (`*` within one segment) with as many segments as the name. Repeatable: a
+  test runs when it matches any of them, and once even when several do.
 - `-sf, --stop-first` — stop after the first failing test.
 - `--resume` — re-run only tests that failed (or didn't run) last time.
+- `--cases <n>` — the number of points sampled from the domain of a test whose parameters range
+  over intervals, when it is too large to run point by point and the test sets no `@cases` (256
+  by default).
+- `--seed <s>` — the seed those points are drawn from (0 by default). A failing sampled test names
+  it, and the run ends with a `[SAMPLED]` line per sampled test.
 - `-cov, --coverage` — print a branch/line coverage report after the run.
 - `-ct, --call-tree` — print a call-tree report after the run.
 - `-m, --missing` — list the uncovered lines (and half taken branches) of each file, as line
