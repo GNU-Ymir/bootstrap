@@ -61,7 +61,8 @@ the YIL after each optimization pass (`.ydump-yil.<n>.<pass>`) and once optimize
 
 Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, `-l <lib>`, `-L <dir>`, `--nomidgardlib`, `-O <0-3>` (or `g`, `s`, `z` and `fast`, as gcc reads them, the last `-O` winning), `-g`, `-I <dir>`, `--iprefix <dir>` (the prefix of
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
-host's by default), `-v`; `brokkr --help` lists them.
+host's by default), `-freport-obligations` (report the obligations of the contracts the compiler cannot prove, checked at run
+time, which a normal compilation keeps silent), `-v`; `brokkr --help` lists them.
 
 The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
 `-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. The argument
