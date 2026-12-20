@@ -306,7 +306,10 @@ Three top-level modules declared in `midgard/__lib__.yr`:
 - `core` (`midgard/core.yr`): language-support types — `atom`, `exception`, `concurrency`,
   `math`, `nidhogg`, `types`, `reflect`, `unittest`. `core::unittest::points` walks the domain of
   a unit test whose parameters range over intervals (`p: T in lo .. hi`, which ymirc compiles to a
-  call to it): every point up to its limit, a sample past it, its boundaries first.
+  call to it): every point up to its limit, a sample past it, its boundaries first. Asked by the
+  runner (`reduce`, `setFailed`, `takeReduction`), it replays the first failing point of a sample
+  and yields the smaller ones its `Reducer` tries, a parameter at a time, halving its distance to
+  0 or to its lower bound, the later bounds recomputed.
   `core::exception::Exception` is the root of the exception
   hierarchy; in `DEBUG_LIB` builds it captures a stack trace at construction. `core::nidhogg` is
   the garbage collector (see below).
