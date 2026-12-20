@@ -101,6 +101,8 @@ deliberately carry no code, and have no page here.
 | [E2029](E2029.md) | `OPTION_CTOR_EMPTY` | <> builds an option from the value it holds, but none is given |
 | [E2030](E2030.md) | `NESTING_LIMIT` | the source is nested deeper than its limit of <> levels |
 | [E2031](E2031.md) | `UNITTEST_INTERVAL` | the parameter <> ranges over an interval, written lo .. hi or lo ... hi |
+| [E2032](E2032.md) | `CONTRACT_OVERRIDE` | an override checks the contract of the method it overrides, it writes no <> clause |
+| [E2033](E2033.md) | `CONTRACT_TRAIT` | a method of a trait writes no <> clause, its contract would bind every implementation |
 
 ## E3xxx -- declaration
 
@@ -433,6 +435,17 @@ deliberately carry no code, and have no page here.
 | [E4417](E4417.md) | `UNITTEST_INTERVAL_FORWARD` | a bound of the interval of <> names <>, only the parameters before it can be named |
 | [E4418](E4418.md) | `UNITTEST_INTERVAL_EMPTY` | the interval of the parameter <> is empty |
 | [E4419](E4419.md) | `UNITTEST_SAMPLING_ZERO` | the attribute <> takes a number of points greater than zero |
+| [E4420](E4420.md) | `CONTRACT_SIDE_EFFECT` | the contract clause cannot modify <> |
+| [E4421](E4421.md) | `CONTRACT_THROW` | the contract clause cannot throw <> |
+| [E4422](E4422.md) | `CONTRACT_CALL` | the contract clause cannot call <>, which is not nogc |
+| [E4423](E4423.md) | `CONTRACT_OLD` | old is written in an ensures clause, outside of another old |
+| [E4424](E4424.md) | `CONTRACT_OLD_RESULT` | the result <> has no value on entry, old cannot capture it |
+| [E4425](E4425.md) | `CONTRACT_RESULT_VOID` | the function returns nothing, ensures cannot name its result <> |
+| [E4426](E4426.md) | `CONTRACT_NO_BODY` | the contract of <> is checked in its body, but it has none |
+| [E4427](E4427.md) | `CONTRACT_GENERATOR` | a contract is written on a function returning normally, not on <> |
+| [E4428](E4428.md) | `CONTRACT_OLD_ENTITY` | old cannot capture an entity |
+| [E4429](E4429.md) | `CONTRACT_CTOR_SELF` | <> is built by the constructor, it has no value on entry |
+| [E4430](E4430.md) | `CONTRACT_OLD_BORROW` | old cannot capture the borrowing type <> |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
@@ -522,6 +535,7 @@ deliberately carry no code, and have no page here.
 | [E5010](E5010.md) | `MISMATCH_ARCH_POINTER_SIZE` | YIL byte file was created for a <> bits target, mismatch current target arch <> bits |
 | [E5011](E5011.md) | `ALWAYS_OVERFLOW` | slice access always overflows, <> (len) <> <> (index) |
 | [E5012](E5012.md) | `NOGC_ALLOCATION` | a nogc function cannot allocate on the GC heap, the runtime call <> does |
+| [E5013](E5013.md) | `CONTRACT_ALLOCATION` | a contract clause cannot allocate on the GC heap, the runtime call <> does |
 
 ## Retired
 
