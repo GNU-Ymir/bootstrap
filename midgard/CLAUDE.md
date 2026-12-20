@@ -217,8 +217,10 @@ Two separate versions live at the repo root, and mixing them up is the classic b
   path of glob segments (`*` the only wildcard, matched within one segment), and it must have
   exactly as many segments as the test name. So `-f rand` selects nothing, `-f "rand::*"` runs
   that module, and a test one level deeper needs the matching depth — `-f "algorithm::*"` selects
-  nothing while `-f "algorithm::*::*"` or `-f "algorithm::sorting::*"` works. `-l` lists what a
-  pattern selects without running it (`test-rt/utils/filters.yr`).
+  nothing while `-f "algorithm::*::*"` or `-f "algorithm::sorting::*"` works. `-f` can be
+  repeated, a test running (once) when it passes any of the patterns: `-f "algorithm::*" -f
+  "algorithm::*::*"` reaches both depths. `-l` lists what the patterns select without running it
+  (`test-rt/utils/filters.yr`).
 - `sudo ./install` copies `midgard/**/*.yr` into `/usr/include/ymir/<midgardShortVersion>` and the
   `gyc` internal include dir (version component from `gyllir.toml`, GCC major from `YMIR_VERSION`).
   There is currently no equivalent step for installing the built static libs system-wide (the old
@@ -515,7 +517,7 @@ process-global list, and `tree::mergedTree` folds them together at store time, s
   resumes its generator (`_yrt_next_parameter_set` in `test-rt/run.c`) while the run goes on,
   names the k-th yielded set `module::test[k]`, and applies `-f`/`--resume` to each case as it
   comes (`TestFilters::select`) before running it or handing it to the pool. So `-l` lists such a
-  test as `module::test[*]`, and `TestFilters::mayPassCaseFilter` only decides whether its
+  test as `module::test[*]`, and `TestFilters::mayPassCaseFilters` only decides whether its
   generator is worth starting. `[k]` filters and `--resume` rely on the generator yielding the
   same sets in the same order on every run. This ABI pairs with gyc's YMI-110: a midgard and a
   gyc from different sides of it do not work together. It runs them (respecting filters,

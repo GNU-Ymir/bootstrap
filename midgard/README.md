@@ -86,7 +86,9 @@ no equivalent step for installing the built static libraries system-wide — cop
 
 Useful flags (see `test-rt/utils/args.yr`):
 
-- `-f, --filter <substr>` — only run tests whose name contains `<substr>`.
+- `-f, --filter <pattern>` — only run tests whose name matches `<pattern>`, a `::`-separated path
+  of glob segments (`*` within one segment) with as many segments as the name. Repeatable: a
+  test runs when it matches any of them, and once even when several do.
 - `-sf, --stop-first` — stop after the first failing test.
 - `--resume` — re-run only tests that failed (or didn't run) last time.
 - `-cov, --coverage` — print a branch/line coverage report after the run.
