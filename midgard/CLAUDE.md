@@ -212,7 +212,8 @@ Two separate versions live at the repo root, and mixing them up is the classic b
   call-tree report, `-m` to list each file's uncovered lines under the coverage report, `-d` to
   list the slowest tests once the run is over, `-l` to list the tests `-f`/`--resume`
   select without running them, `-j N` to run on N worker threads, `-s` to print the tests'
-  output as they run instead of capturing it — see
+  output as they run instead of capturing it, `--cases N`/`--seed S` to set how a domain too
+  large to run point by point is sampled — see
   `test-rt/utils/args.yr`). `-f` is **not** a substring match: the pattern is a `::`-separated
   path of glob segments (`*` the only wildcard, matched within one segment), and it must have
   exactly as many segments as the test name. So `-f rand` selects nothing, `-f "rand::*"` runs
@@ -303,7 +304,10 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   sequence number before any of the payload is read. Whether
   a packet must be signed is the receiver's choice, never a header flag.
 - `core` (`midgard/core.yr`): language-support types — `atom`, `exception`, `concurrency`,
-  `math`, `nidhogg`, `types`, `reflect`. `core::exception::Exception` is the root of the exception
+  `math`, `nidhogg`, `types`, `reflect`, `unittest`. `core::unittest::points` walks the domain of
+  a unit test whose parameters range over intervals (`p: T in lo .. hi`, which ymirc compiles to a
+  call to it): every point up to its limit, a sample past it, its boundaries first.
+  `core::exception::Exception` is the root of the exception
   hierarchy; in `DEBUG_LIB` builds it captures a stack trace at construction. `core::nidhogg` is
   the garbage collector (see below).
 - `etc` (`midgard/etc.yr`): externals — `etc::c` (raw C bindings) and `etc::runtime::*`
