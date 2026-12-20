@@ -1,0 +1,208 @@
+/*
+ * Implements the validation of the contract of a function.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::symbol::function::contract
+ * @File: ymirc/semantic/validator/symbol/function/contract.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-20
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in contract;
+
+use ymirc::errors;
+use ymirc::lexing::word;
+use ymirc::semantic::symbol;
+use ymirc::semantic::generator::{global, type::_, value::_};
+use ymirc::syntax::declaration::function;
+use ymirc::syntax::expression;
+use ymirc::syntax::expression::empty;
+use ymirc::utils::format;
+
+/**
+ * ContractValidation module
+ *
+ * Validates the requires and ensures clauses of a function, a method or a constructor, in a
+ * restricted context: the parameters, and the result an ensures clause names, are visible, a
+ * clause modifies no value, throws nothing, and only calls `@nogc` functions. A template
+ * validates them for each of its instances, as it validates its body, and an override those of
+ * the method it overrides.
+ */
+pub mod ContractValidation {
+
+    /**
+     * Validate the contract of a function, before its body.
+     *
+     * @params:
+     *   - context: validation context, the parameters of the function in its scope
+     *   - path:    the path of the function
+     *   - func:    the function declaration
+     *   - retType: the type the function returns
+     *   - inClass: the function is a method, an abstract one checking nothing but its overrides checking its contract
+     *   - ofCtor:  the function is a constructor, building `self`
+     *
+     * @returns: the clauses the frame checks, and the values it captures on entry
+     *
+     * @throws:
+     *   - ErrorMsg if the function has no body, or is a generator or an async
+     *   - ErrorMsg if a clause is invalid, or names the result of a function returning nothing
+     */
+    pub fn validate(dmut context: &ValidationContext, path: &SymbolPath, func: &FunctionDecl, retType: &Type, inClass: bool = false, ofCtor: bool = false)-> FrameContract
+        throws ErrorMsg
+    {
+        let c = func.contract;
+        if c.isEmpty return FrameContract();
+
+        let loc = if c.requiresLoc.isEof { c.ensuresLoc } else { c.requiresLoc };
+        if func.body of EmptyExpr && !inClass {
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::CONTRACT_NO_BODY, path));
+        }
+
+        if func.isYield {
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::CONTRACT_GENERATOR, "a generator"));
+        } else if func.isAsync {
+            throw copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::CONTRACT_GENERATOR, "an async"));
+        }
+
+        context:.enterFunctionBody();
+        let requires = copy [ContractValidation::validateClause(alias context, c.requiresLoc, e, ofCtor-> ofCtor) for e in c.requires];
+        if c.ensuresLoc.isEof {
+            return FrameContract(requires-> requires);
+        }
+
+        let mark = context.getContractOldsMark();
+        let ensures = copy [ContractValidation::validateEnsures(alias context, c.ensuresLoc, e, c.results[i], retType, ofCtor-> ofCtor) for i, e in c.ensures];
+
+        FrameContract(requires-> requires, olds-> context:.takeContractOlds(mark), ensures-> ensures)
+    }
+
+    /**
+     * Validate the contract of the method an override overrides, its parameters naming those of
+     * the override.
+     *
+     * @params:
+     *   - context: validation context, in the scope of the class declaring the overridden method
+     *   - path:    the path of the overridden method
+     *   - over:    the declaration of the overridden method
+     *   - params:  the parameters of the override, `self` first
+     *   - retType: the type the override returns
+     *
+     * @returns:
+     *   - .0: the clauses the frame of the override checks, and the values it captures on entry
+     *   - .1: for each parameter of the override, true iif the clauses read it
+     *
+     * @throws: ErrorMsg if a clause is invalid for the override, cf. validate
+     */
+    pub fn validateInherited(dmut context: &ValidationContext, path: &SymbolPath, over: &FunctionDecl, params: [&ProtoVarDeclValue], retType: &Type)-> (FrameContract, [bool])
+        throws ErrorMsg
+    {
+        context:.enterBlock();
+        {
+            for i, p in over.proto.params {
+                context:.insertLocal(p.name, p.name.str, params[i], canShadow-> true);
+            }
+
+            let contract = ContractValidation::validate(alias context, path, over, retType, inClass-> true);
+            return (contract, copy [context.isUsedInBlock(p.name.str) for p in over.proto.params]);
+        } exit {
+            context:.safeQuitBlock();
+        }
+    }
+
+    /**
+     * Validate a condition of an ensures clause, in a scope of its own declaring the result
+     * under the name it gives to it.
+     *
+     * @params:
+     *   - context: validation context
+     *   - kw:      the word `ensures`
+     *   - expr:    the condition
+     *   - name:    the name the condition gives to the result, EOF if none
+     *   - retType: the type the function returns
+     *   - ofCtor:  the function is a constructor, building `self`
+     *
+     * @throws:
+     *   - ErrorMsg if the condition names the result of a function returning nothing
+     *   - ErrorMsg if the condition is invalid, cf. validateClause
+     */
+    fn validateEnsures(dmut context: &ValidationContext, kw: &Word, expr: &Expression, name: &Word, retType: &Type, ofCtor: bool)-> ContractClause
+        throws ErrorMsg
+    {
+        if name.isEof {
+            return ContractValidation::validateClause(alias context, kw, expr, ofCtor-> ofCtor);
+        }
+
+        if retType of VoidType {
+            throw copy ErrorMsg::fatal(name, format(ValidateErrorMessage::CONTRACT_RESULT_VOID, name.str));
+        }
+
+        context:.enterBlock();
+        {
+            let decl = copy VarDeclValue(name, retType, UNIT_VALUE, isMutable-> false, isCte-> false);
+            context:.insertLocal(name, name.str, decl);
+            return ContractValidation::validateClause(alias context, kw, expr, result-> (decl)?);
+        } exit {
+            context:.safeQuitBlock();
+        }
+    }
+
+    /**
+     * Validate a condition of a contract clause.
+     *
+     * @params:
+     *   - context: validation context
+     *   - kw:      the word `requires` or `ensures` introducing the clause
+     *   - expr:    the condition
+     *   - result:  the variable naming the result in an ensures clause, if any
+     *   - ofCtor:  the function is a constructor, building `self`
+     *
+     * @returns: the validated condition, and the clause as written
+     *
+     * @throws:
+     *   - ErrorMsg if the condition is not a bool, or may throw
+     *   - ErrorMsg if it modifies a value or calls a function that is not `@nogc`
+     *   - ErrorMsg if it reads `self` before a constructor built it
+     */
+    fn validateClause(dmut context: &ValidationContext, kw: &Word, expr: &Expression, result: (&VarDeclValue)? = none, ofCtor: bool = false)-> ContractClause
+        throws ErrorMsg
+    {
+        let outer = context:.enterContract(kw, result-> result, ofCtor-> ofCtor);
+        let test = {
+            ValueValidation::validate(alias context, expr)
+        } exit {
+            context:.exitContract(outer);
+        };
+
+        TypeVerification::verifyCompatible(expr.loc, EOF_WORD, test.type, BOOL_TYPE);
+        if test.throwers.len != 0us {
+            throw copy ErrorMsg::fatal(expr.loc, format(ValidateErrorMessage::CONTRACT_THROW, test.throwers[0].type),
+                                       notes-> copy [copy ErrorMsg::note(kw, ValidateErrorMessage::CONTRACT_HERE)]);
+        }
+
+        let text = if let Ok(r) = result { format("% % => %", kw.str, r.name, expr) } else { format("% %", kw.str, expr) };
+        ContractClause(test, text, result-> result)
+    }
+
+}
