@@ -1,0 +1,10 @@
+; ecc92488b45e20838927835ef87a7e0e5969afdcd2625c7dc9da95ef67e6a8e4
+(set-option :produce-models true)
+(set-logic QF_NIA)
+(declare-const i0 Int)
+(assert (and (<= 0 i0) (<= i0 255)))
+(define-fun d1 () Int (mod (* i0 i0) 65536))
+(define-fun d2 () Int (ite (<= d1 65025) 1 0))
+(define-fun d3 () Bool (and true (not (not (= d2 0)))))
+(assert d3)
+(check-sat)
