@@ -35,6 +35,16 @@ Consice comment:
 - don't write comment inside a code unless it's absolutely necessary for understanding
 - a comment of more than 3 lines is generally too verbose
 
+Code layout:
+- one class or struct (record) per module, the free functions serving it beside it; the parent
+  module declares the submodule and re-exports the type with a `pub def` (cf.
+  `syntax/expression/control.yr`)
+
+Error messages:
+- direct: one statement saying what is wrong, never a second part after a comma, a dash or a
+  semicolon (the explanation belongs in a note or in `docs/errors/`)
+- never in the passive tense: name what acts (`the hole cannot share ...`, not `it is written ...`)
+
 Commit policy:
 - split work in logical commits
 - a commit is one piece: one module, or one behavior. A feature spread over several modules is

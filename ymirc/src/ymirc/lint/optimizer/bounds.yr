@@ -37,6 +37,10 @@
  * every path reaching it, it is an error, and its clause holds after it either
  * way, the violation never returning.
  *
+ * To explain what it leaves undecided, the checker also follows the facts as the
+ * source writes them, and where each comes from (cf. `goal::Hyp`), the goals
+ * and the holes of a frame being reported with them by the lowering.
+ *
  * <hr>
  *
  * @Package: ymirc
@@ -73,7 +77,11 @@ use ymirc::global::core_;
 use ymirc::lexing::{keys, word};
 use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
 use ymirc::lint::optimizer::{errors, pass_, zone};
+use ymirc::lint::optimizer::goal;
+use ymirc::lint::optimizer::goal::hyp;
 use ymirc::utils::{bigint, format};
+
+use std::algorithm::sorting;
 
 /**
  * The number of sweeps over the blocks of a frame before the facts are assumed
@@ -145,7 +153,7 @@ pub class BoundsCheckPass over OptimizerPass {
         }
 
         for o in ck.getRefuted() {
-            let key = format("%:%:%:%", o.loc.filename, o.loc.line, o.loc.col, o.clause);
+            let key = format("%:%:%:%:%", o.loc.filename, o.loc.line, o.loc.col, o.clause, o.kind);
             if (key in self._warned) continue;
 
             self._warned[key] = ();
@@ -252,11 +260,15 @@ pub class Facts {
 
         // The comparison a variable was assigned, by variable
         let conds: [(usize, &YILValue)];
+
+        // The facts as the source writes them, followed only to explain a goal
+        let hyps: [&Hyp];
     }
 
-    pub self (zone: &Zone, conds: [(usize, &YILValue)])
+    pub self (zone: &Zone, conds: [(usize, &YILValue)], hyps: [&Hyp])
         with zone = zone
         , conds = conds
+        , hyps = hyps
     {}
 
     /**
@@ -265,6 +277,7 @@ pub class Facts {
     pub self empty()
         with zone = copy Zone()
         , conds = []
+        , hyps = []
     {}
 
     /**
@@ -280,7 +293,14 @@ pub class Facts {
      * @returns: the facts, the difference bounds being `zone`
      * */
     pub fn withZone(self, zone: &Zone)-> &Facts {
-        copy Facts(zone, self.conds)
+        copy Facts(zone, self.conds, self.hyps)
+    }
+
+    /**
+     * @returns: the facts, `h` explaining them
+     * */
+    pub fn withHyp(self, h: &Hyp)-> &Facts {
+        copy Facts(self.zone, self.conds, hyp::withHyp(self.hyps, h))
     }
 
     /**
@@ -290,7 +310,7 @@ pub class Facts {
         let mut res: [(usize, &YILValue)] = [];
         for e in self.conds { if (e.0 != id) res ~= [e]; }
 
-        copy Facts(self.zone, res ~ [(id, cmp)])
+        copy Facts(self.zone, res ~ [(id, cmp)], self.hyps)
     }
 
     /**
@@ -308,7 +328,10 @@ pub class Facts {
             if (!defuse::containsId(ids, e.0) && !names(e.1, ids)) conds ~= [e];
         }
 
-        copy Facts(self.zone.forget(ids, keep-> keep), conds)
+        let mut hyps: [&Hyp] = [];
+        for h in self.hyps { if (!h.names(ids)) hyps ~= [h]; }
+
+        copy Facts(self.zone.forget(ids, keep-> keep), conds, hyps)
     }
 
     /**
@@ -317,6 +340,7 @@ pub class Facts {
     pub fn namesAny(self, ids: [usize])-> bool {
         if (self.zone.namesAny(ids)) return true;
         for e in self.conds { if (defuse::containsId(ids, e.0) || names(e.1, ids)) return true; }
+        for h in self.hyps { if (h.names(ids)) return true; }
 
         false
     }
@@ -327,7 +351,7 @@ pub class Facts {
     pub fn meet(self, o: &Facts)-> &Facts {
         let (a, b) = self.aligned(o);
 
-        copy Facts(a.meet(b), self.meetConds(o))
+        copy Facts(a.meet(b), self.meetConds(o), hyp::meetHyps(self.hyps, o.hyps))
     }
 
     /**
@@ -337,11 +361,11 @@ pub class Facts {
     pub fn widen(self, o: &Facts)-> &Facts {
         let (a, b) = self.aligned(o);
 
-        copy Facts(a.widen(b), self.meetConds(o))
+        copy Facts(a.widen(b), self.meetConds(o), hyp::meetHyps(self.hyps, o.hyps))
     }
 
     /**
-     * @returns: true iif both sets hold the same facts
+     * @returns: true iif both sets hold the same facts, the ones explaining them left out
      * */
     pub fn sameAs(self, o: &Facts)-> bool {
         if (self.conds.len != o.conds.len) return false;
@@ -462,18 +486,39 @@ pub class Checker {
     // The number of obligations proven, and removed
     let mut _proven: usize = 0us;
 
+    // True iif the facts are followed as the source writes them, to explain the goals left undecided
+    let _explain: bool;
+
+    // Writes the values of the frame as the source does, when the checker explains
+    let mut _renderer: (&GoalRenderer)? = none;
+
+    // The answer every candidate got on all its copies, the bounds checks included when only the obligations are rewritten
+    let mut _decided: [usize => mut bool] = copy [];
+
+    // The facts before every candidate and every hole, and the block and the index of its first copy, by rank
+    let mut _sites: [usize => mut (&Facts, usize, usize)] = copy [];
+
+    // The comparison of every bounds check, by rank
+    let mut _checks: [usize => mut &YILValue] = copy [];
+
+    // The holes of the frame, by rank
+    let mut _holes: [usize => mut &YILAssume] = copy [];
+
     /**
      * @params:
      *    - frame:           the frame to rewrite
      *    - onlyObligations: decide the obligations alone, as the lowering does when no pass ran
+     *    - explain:         follow the facts as the source writes them, cf. `getUnproven` and `getHoles`
      * */
-    pub self (frame: &YILFrame, onlyObligations: bool = false)
+    pub self (frame: &YILFrame, onlyObligations: bool = false, explain: bool = false)
         with _frame = frame
         , _graph = copy CFG(frame)
         , _du = copy DefUse(frame)
         , _onlyObligations = onlyObligations
+        , _explain = explain
     {
         for id in self._du.getEscaped() { self._escaped[id] = (); }
+        if (explain) self._renderer = (copy GoalRenderer(frame))?;
     }
 
     /**
@@ -529,6 +574,281 @@ pub class Checker {
         for ord, o in self._obligations {
             if let Ok(f) = self._folds[ord] {
                 if (!f) res ~= [o];
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the obligations and the bounds checks no answer decided, in the order of the
+     * frame, each with what is known where it stands, when the checker explains
+     * */
+    pub fn getUnproven(self)-> [&Goal] {
+        let mut res: [&Goal] = [];
+        for ord in self.sortedSites() {
+            if let Ok(g) = self.goalOf(ord) { res ~= [g]; }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the holes of the frame, in its order, each with what is known where it stands and
+     * the goals it could decide, when the checker explains
+     * */
+    pub fn getHoles(self)-> [&HoleReport] {
+        let mut goals: [(usize, &Goal)] = [];
+        for ord in self.sortedSites() {
+            if let Ok(g) = self.goalOf(ord) { goals ~= [(ord, g)]; }
+        }
+
+        let mut res: [&HoleReport] = [];
+        for ord in self.sortedSites() {
+            if let Ok(h) = self._holes[ord] { res ~= [self.holeOf(ord, h, goals)]; }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the ranks of the obligations, the bounds checks and the holes the checker reached, in increasing order
+     * */
+    fn sortedSites(self)-> [usize] {
+        let mut ords: [mut usize] = copy [o for o, _ in self._sites];
+        sort(alias ords, |a, b| => a < b)
+    }
+
+    /**
+     * @returns: the goal of the obligation or the bounds check of rank `ord`, none if an answer decided it
+     * */
+    fn goalOf(self, ord: usize)-> (&Goal)? {
+        if (ord in self._decided) return none;
+
+        let r = if let Ok(r) = self._renderer { r } else { return none; };
+        let site = if let Ok(s) = self._sites[ord] { s } else { return none; };
+        let facts = site.0;
+
+        if let Ok(o) = self._obligations[ord] {
+            let mut value = self.resolveCond(facts, o.test);
+            while let Ok(v) = negationOf(value) { value = self.resolveCond(facts, v); }
+
+            let mut sides: ((&YILValue, &YILValue))? = none;
+            if let Ok(c) = compareOf(value) { sides = (c.0, c.1)?; }
+            else if let Ok(e) = equalityOf(value) { sides = (e.0, e.1)?; }
+
+            let text = r.render(o.test);
+            return (copy Goal(o.loc, text, r.varsOf(o.test), self.explainGoal(facts, text, o.test, sides), obligation-> o?))?;
+        }
+
+        if let Ok(cmp) = self._checks[ord] {
+            if let Ok(c) = compareOf(cmp) {
+                let (x, y, strict) = c;
+                let text = r.renderOrder(y, x, !strict);
+                return (copy Goal(cmp.loc, text, r.varsOf(cmp), self.explainGoal(facts, text, cmp, (y, x)?)))?;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @params:
+     *    - facts: the facts where the goal stands
+     *    - text:  the goal, as the source writes it
+     *    - test:  the value of the goal
+     *    - sides: the operands it compares, if it is an ordering or an equality
+     * @returns: the notes explaining the goal: the facts relating its variables, the sides no fact relates, and the goal itself
+     * */
+    fn explainGoal(self, facts: &Facts, text: [c8], test: &YILValue, sides: ((&YILValue, &YILValue))?)-> [&ErrorMsg] {
+        let r = if let Ok(r) = self._renderer { r } else { return []; };
+
+        let relevant = self.knownHere(facts, r.varsOf(test));
+        let mut res = copy [copy ErrorMsg::note(EOF_WORD, format(OptimizerErrorMessage::KNOWN_HERE, h.text, h.describe())) for h in relevant];
+
+        if let Ok(sd) = sides {
+            let (x, y) = sd;
+            let (vx, vy) = (r.varsOf(x), r.varsOf(y));
+            if (vx.len != 0us && vy.len != 0us && !hyp::relates(relevant, vx, vy)) {
+                res ~= [copy ErrorMsg::note(EOF_WORD, format(OptimizerErrorMessage::NOTHING_RELATES, r.render(x), r.render(y)))];
+            }
+        }
+
+        res ~ [copy ErrorMsg::note(EOF_WORD, format(OptimizerErrorMessage::GOAL, text))]
+    }
+
+    /**
+     * @returns: the facts relating the variables to each other, directly or through other facts:
+     * the ones the frame gave, and the bounds the zone inferred that none of them states
+     * */
+    fn knownHere(self, facts: &Facts, focus: [usize])-> [&Hyp] {
+        let mut all = facts.hyps;
+        for h in self.inferredHyps(facts, focus) {
+            let mut stated = false;
+            for o in facts.hyps { if (o.text == h.text) stated = true; }
+            if (!stated) all ~= [h];
+        }
+
+        hyp::relevantHyps(all, focus)
+    }
+
+    /**
+     * @returns: the bounds the zone holds between a term naming one of the variables and another
+     * term, or a constant, as the source writes them, a term a stated fact names left out
+     * */
+    fn inferredHyps(self, facts: &Facts, focus: [usize])-> [&Hyp] {
+        let r = if let Ok(r) = self._renderer { r } else { return []; };
+        let z = facts.zone;
+        if (z.isEmpty()) return [];
+
+        let terms = z.getTerms();
+        let mut res: [&Hyp] = [];
+        for i in 1us .. terms.len + 1us {
+            let ti = terms[i - 1us];
+            let vi = r.varsOf(ti);
+            if (!r.isPlain(ti) || !hyp::namesAny(vi, focus) || hyp::anyNames(facts.hyps, vi)) continue;
+
+            let name = r.render(ti);
+            for j in 0us .. terms.len + 1us {
+                if (j == i) continue;
+
+                let mut vars = vi;
+                let mut other = "";
+                if (j != 0us) {
+                    let tj = terms[j - 1us];
+                    let vj = r.varsOf(tj);
+                    if (!r.isPlain(tj) || (j < i && hyp::namesAny(vj, focus))) continue;
+                    vars ~= vj;
+                    other = r.render(tj);
+                    if (other == name) continue;
+                }
+
+                let up = z.bound(i, j), down = z.bound(j, i);
+                let mut texts: [[c8]] = [];
+                if (up != zone::INF && down != zone::INF && up == 0i64 - down) {
+                    texts ~= [equalityText(name, other, up)];
+                } else {
+                    if (up != zone::INF) texts ~= [orderText(name, other, up)];
+                    if (down != zone::INF && j == 0us) {
+                        let trivial = down == 0i64 && (isLenField(ti) || isUnsigned(ti.type));
+                        if (!trivial) texts ~= [format("% >= %", name, 0i64 - down)];
+                    } else if (down != zone::INF) {
+                        texts ~= [orderText(other, name, down)];
+                    }
+                }
+
+                for t in texts {
+                    res = hyp::withHyp(res, copy Hyp(t, "inferred", 0u64, vars));
+                }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @params:
+     *    - ord:   the rank of the hole
+     *    - h:     the hole
+     *    - goals: the goals of the frame, by rank
+     * @returns: the hole, what is known where it is written, and the goals following it that name
+     * a variable it says nothing of: one the loop writes for an invariant, or one computed from
+     * the result of the call for an ensures clause
+     * */
+    fn holeOf(self, ord: usize, h: &YILAssume, goals: [(usize, &Goal)])-> &HoleReport {
+        let isSite = h.loc.isSameLoc(h.hole);
+        let site = if let Ok(s) = self._sites[ord] { s } else { panic; };
+        let isInvariant = clauseWord(h.clause) == ContractKeys::INVARIANT;
+
+        let mut unknown = if (isInvariant) { self.loopWrites(site.1) } else { self.computedFrom(h.test) };
+        let next = self.reach(site.1, forward-> true, strict-> true);
+
+        let mut dependent: [&Goal] = [];
+        for g in goals {
+            let gs = if let Ok(s) = self._sites[g.0] { s } else { continue; };
+            if (!(gs.1 == site.1 && gs.2 > site.2) && gs.1 !in next) continue;
+            if (hyp::namesAny((g.1).vars, unknown)) dependent ~= [g.1];
+        }
+
+        let mut known: [&ErrorMsg] = [];
+        if (isSite) {
+            if let Ok(r) = self._renderer {
+                if (!isInvariant) unknown = r.varsOf(h.test);
+                for k in self.knownHere(site.0, unknown) {
+                    known ~= [copy ErrorMsg::note(EOF_WORD, format(OptimizerErrorMessage::KNOWN_HERE, k.text, k.describe()))];
+                }
+            }
+        }
+
+        copy HoleReport(h, isSite, known, dependent)
+    }
+
+    /**
+     * @returns: the variables the loop whose head is the block `head` writes
+     * */
+    fn loopWrites(self, head: usize)-> [usize] {
+        let forward = self.reach(head, forward-> true);
+        let backward = self.reach(head, forward-> false);
+
+        let mut res: [usize] = [];
+        for b in self._graph.getBlocks() {
+            if (b.getUid() !in forward || b.getUid() !in backward) continue;
+            for i in b.getInstrs() { res ~= self._du.ofInstr(i).getAllDefs(); }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the variables of the frame whose value is computed from the variables `value` names
+     * */
+    fn computedFrom(self, value: &YILValue)-> [usize] {
+        let mut res = copyprop::varsIn(value);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in self._graph.getBlocks() {
+                for i in b.getInstrs() {
+                    if let a: &YILAffect = i {
+                        if let v: &YILVar = a.left {
+                            if (defuse::containsId(res, v.id) || !names(a.right, res)) continue;
+                            res ~= [v.id];
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @params:
+     *    - uid:     the block the paths start from
+     *    - forward: follow the edges leaving the blocks, the ones entering them otherwise
+     *    - strict:  leave the block out unless a path comes back to it
+     * @returns: the blocks the paths reach
+     * */
+    fn reach(self, uid: usize, forward: bool, strict: bool = false)-> [usize => ()] {
+        let mut byUid: [usize => mut &BasicBlock] = copy [];
+        for b in self._graph.getBlocks() { byUid[b.getUid()] = b; }
+
+        let mut res: [usize => mut ()] = copy [];
+        if (!strict) res[uid] = ();
+
+        let mut todo: [usize] = copy [uid];
+        while todo.len != 0us {
+            let cur = todo[$ - 1us];
+            todo = todo[0us .. $ - 1us];
+
+            let b = if let Ok(x) = byUid[cur] { x } else { continue; };
+            let edges = if (forward) { b.getNext() } else { b.getPrevious() };
+            for e in edges {
+                let n = (e.0).getUid();
+                if (n in res) continue;
+                res[n] = ();
+                todo ~= [n];
             }
         }
 
@@ -653,7 +973,7 @@ pub class Checker {
             if (p.2 != EdgeKind::NORMAL) return copy Facts::empty();
 
             if let Ok(out) = self._out[(p.0).getUid()] {
-                let through = self.refineEdge(out, p.1);
+                let through = self.refineEdge(out, p.1, from-> p.0);
                 if let Ok(r) = res { res = r.meet(through)?; }
                 else { res = through?; }
             }
@@ -668,9 +988,10 @@ pub class Checker {
      * @params:
      *    - facts: the facts leaving the block the edge leaves
      *    - cond:  the value the edge is taken on
+     *    - from:  the block the edge leaves
      * @returns: the facts true on the edge, what the condition proves added
      * */
-    fn refineEdge(self, facts: &Facts, cond: &YILValue)-> &Facts {
+    fn refineEdge(self, facts: &Facts, cond: &YILValue, from: &BasicBlock)-> &Facts {
         let mut value = self.resolveCond(facts, cond);
         let mut taken = true;
         while let Ok(v) = negationOf(value) {
@@ -681,9 +1002,71 @@ pub class Checker {
         let cmp = value;
         if let Ok(c) = compareOf(cmp) {
             let (x, y, strict) = c;
-            if (taken) return self.refine(facts, x, y, strict);
+            if (taken) return self.explainOrder(self.refine(facts, x, y, strict), x, y, strict, self.edgeOrigin(from), cmp.loc);
 
-            return self.refine(facts, y, x, !strict);
+            return self.explainOrder(self.refine(facts, y, x, !strict), y, x, !strict, self.edgeOrigin(from), cmp.loc);
+        }
+
+        facts
+    }
+
+    /**
+     * @returns: where the condition of the jump ending a block comes from, as a goal explains it
+     * */
+    fn edgeOrigin(self, from: &BasicBlock)-> [c8] {
+        if (!self._explain) return "";
+
+        if let Ok(last) = from.getLast() {
+            if let c: &YILCondJmp = last {
+                if (c.loc.str == Keys::WHILE || c.loc.str == Keys::FOR) return "loop condition";
+
+                let ords = from.getOrds();
+                if (ords.len != 0us && ords[$ - 1us] in self._panicGuards) return "checked access";
+            }
+        }
+
+        "condition"
+    }
+
+    /**
+     * @returns: the facts, `x < y` if `strict`, `x <= y` otherwise, explaining them when the checker explains
+     * */
+    fn explainOrder(self, facts: &Facts, x: &YILValue, y: &YILValue, strict: bool, origin: [c8], loc: &Word)-> &Facts {
+        if let Ok(r) = self._renderer {
+            return facts.withHyp(copy Hyp(r.renderOrder(x, y, strict), origin, loc.line, r.varsOf(x) ~ r.varsOf(y)));
+        }
+
+        facts
+    }
+
+    /**
+     * @returns: the facts, the test of a clause of a contract explaining them when the checker
+     * explains: the clause assumed, or the obligation, the violation never returning
+     * */
+    fn explainClause(self, facts: &Facts, test: &YILValue, callee: [c8], clause: [c8], loc: &Word, obliged: bool)-> &Facts {
+        if let Ok(r) = self._renderer {
+            let mut value = self.resolveCond(facts, test);
+            while let Ok(v) = negationOf(value) { value = self.resolveCond(facts, v); }
+            if (!isCompare(value) && !isEquality(value)) return facts;
+
+            let word = clauseWord(clause);
+            let fromCallee = if (obliged) { word == ContractKeys::REQUIRES } else { word == ContractKeys::ENSURES };
+            let origin = if (fromCallee) { format("% of %", word, callee) } else { word };
+            return facts.withHyp(copy Hyp(r.render(test), origin, loc.line, r.varsOf(test)));
+        }
+
+        facts
+    }
+
+    /**
+     * @returns: the facts, the assignment of a variable of the source explaining them when the checker explains
+     * */
+    fn explainAssign(self, facts: &Facts, v: &YILVar, right: &YILValue, loc: &Word)-> &Facts {
+        if let Ok(r) = self._renderer {
+            if (v.isTemp || !isInt(v.type) || v.id !in self._relevant) return facts;
+            if (defuse::containsId(r.varsOf(right), v.id)) return facts;
+
+            return facts.withHyp(copy Hyp(format("% == %", v.name, r.render(right)), "", loc.line, [v.id] ~ r.varsOf(right)));
         }
 
         facts
@@ -739,6 +1122,7 @@ pub class Checker {
             if (collect && ords[i] != bblock::NO_ORD) {
                 if let o: &YILObligation = instrs[i] { self._obligations[ords[i]] = o; }
                 self:.collectAnswer(ords[i], answer, cmp, facts);
+                if (self._explain) self:.collectSite(ords[i], instrs[i], cmp, facts, bb.getUid(), i);
             }
 
             facts = self.transfer(facts, instrs[i], answer, cmp);
@@ -769,7 +1153,7 @@ pub class Checker {
         match instr {
             a: &YILAffect => {
                 if let v: &YILVar = a.left {
-                    if (self.isOwned(v.id)) return self.assign(facts, defs, v, a.right, answer, cmp);
+                    if (self.isOwned(v.id)) return self.explainAssign(self.assign(facts, defs, v, a.right, answer, cmp), v, a.right, a.loc);
                 }
             }
             c: &YILCall => {
@@ -777,8 +1161,13 @@ pub class Checker {
                     return self.runtimeCall(facts, facts.kill(defs), n);
                 }
             }
-            o: &YILObligation => { return self.assumeCond(facts, o.test); }
-            a: &YILAssume => { return self.assumeCond(facts, a.test); }
+            o: &YILObligation => {
+                return self.explainClause(self.assumeCond(facts, o.test), o.test, o.callee, o.clause, o.loc, obliged-> true);
+            }
+            a: &YILAssume => {
+                if (a.isHole) return facts.kill(defs);
+                return self.explainClause(self.assumeCond(facts, a.test), a.test, a.callee, a.clause, a.loc, obliged-> false);
+            }
             _ => {}
         }
 
@@ -821,6 +1210,11 @@ pub class Checker {
             }
         }
 
+        if (isCompare(right)) {
+            if (!selfRead && self.isTrackable(right)) return res.withCond(v.id, right);
+            return res;
+        }
+
         if let b: &YILBinaryValue = right {
             if let Ok(q) = self.quotient(pre, res, v, b, selfRead) { return q; }
             if let Ok(p) = self.product(pre, res, v, b, selfRead) { return p; }
@@ -833,10 +1227,6 @@ pub class Checker {
             }
 
             return self.assignTo(res, v, l);
-        }
-
-        if (!selfRead && isCompare(right) && self.isTrackable(right)) {
-            res = res.withCond(v.id, right);
         }
 
         res
@@ -1224,7 +1614,7 @@ pub class Checker {
         for i in instrs {
             match i {
                 o: &YILObligation => { self:.markContractCond(o.test); }
-                a: &YILAssume => { self:.markContractCond(a.test); }
+                a: &YILAssume => { if (!a.isHole) self:.markContractCond(a.test); }
                 _ => {}
             }
         }
@@ -1366,6 +1756,7 @@ pub class Checker {
             }
 
             if let Ok(r) = res {
+                if (agree) self._decided[o] = r;
                 if (agree && (!self._onlyObligations || o in self._obligations)) self._folds[o] = r;
             }
         }
@@ -1384,6 +1775,31 @@ pub class Checker {
             if let Ok(a) = answer {
                 if (a && !self._onlyObligations && self.isBoundsCheck(ord, c)) self._guards[ord] = (c, facts);
             }
+        }
+    }
+
+    /**
+     * Record what is known before an obligation, a bounds check or a hole, and where it stands,
+     * on the first copy of it the graph holds.
+     * */
+    fn collectSite(mut self, ord: usize, instr: &YILInstr, cmp: (&YILValue)?, facts: &Facts, uid: usize, index: usize) {
+        if (ord in self._sites) return;
+
+        match instr {
+            _: &YILObligation => { self._sites[ord] = (facts, uid, index); }
+            a: &YILAssume => {
+                if (!a.isHole) return;
+                self._holes[ord] = a;
+                self._sites[ord] = (facts, uid, index);
+            }
+            _: &YILCondJmp => {
+                if let Ok(c) = cmp {
+                    if (!self.isBoundsCheck(ord, c)) return;
+                    self._checks[ord] = c;
+                    self._sites[ord] = (facts, uid, index);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1679,7 +2095,45 @@ fn isEquality(value: &YILValue)-> bool {
  * @returns: the error of an obligation that never holds
  * */
 pub fn refutedError(o: &YILObligation)-> &ErrorMsg {
+    if (o.kind != ObligationKind::CLAUSE) {
+        return copy ErrorMsg::fatal(o.loc, format(OptimizerErrorMessage::INVARIANT_REFUTED, o.clause, o.place()));
+    }
+
     copy ErrorMsg::fatal(o.loc, format(OptimizerErrorMessage::OBLIGATION_REFUTED, o.clause, o.callee))
+}
+
+/**
+ * @returns: `a - b <= c` as the source writes it, `b` being the constant 0 when empty
+ * */
+fn orderText(a: [c8], b: [c8], c: i64)-> [c8] {
+    if (b == "") return format("% <= %", a, c);
+    if (c == 0i64) return format("% <= %", a, b);
+    if (c == -1i64) return format("% < %", a, b);
+    if (c > 0i64) return format("% <= % + %", a, b, c);
+
+    format("% <= % - %", a, b, 0i64 - c)
+}
+
+/**
+ * @returns: `a - b == c` as the source writes it, `b` being the constant 0 when empty
+ * */
+fn equalityText(a: [c8], b: [c8], c: i64)-> [c8] {
+    if (b == "") return format("% == %", a, c);
+    if (c == 0i64) return format("% == %", a, b);
+    if (c > 0i64) return format("% == % + %", a, b, c);
+
+    format("% == % - %", a, b, 0i64 - c)
+}
+
+/**
+ * @returns: the word introducing a clause as written, `requires`, `ensures` or `invariant`
+ * */
+fn clauseWord(clause: [c8])-> [c8] {
+    for i, c in clause {
+        if (c == ' ') return clause[0us .. i];
+    }
+
+    clause
 }
 
 /**
