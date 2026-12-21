@@ -103,6 +103,7 @@ deliberately carry no code, and have no page here.
 | [E2031](E2031.md) | `UNITTEST_INTERVAL` | the parameter <> ranges over an interval, written lo .. hi or lo ... hi |
 | [E2032](E2032.md) | `CONTRACT_OVERRIDE` | an override checks the contract of the method it overrides, it writes no <> clause |
 | [E2033](E2033.md) | `CONTRACT_TRAIT` | a method of a trait writes no <> clause, its contract would bind every implementation |
+| [E2034](E2034.md) | `CONTRACT_HOLE_ALONE` | the hole none cannot share the <> clause with other conditions |
 
 ## E3xxx -- declaration
 
@@ -446,6 +447,7 @@ deliberately carry no code, and have no page here.
 | [E4428](E4428.md) | `CONTRACT_OLD_ENTITY` | old cannot capture an entity |
 | [E4429](E4429.md) | `CONTRACT_CTOR_SELF` | <> is built by the constructor, it has no value on entry |
 | [E4430](E4430.md) | `CONTRACT_OLD_BORROW` | old cannot capture the borrowing type <> |
+| [E4431](E4431.md) | `INVARIANT_UNROLLED` | an unrolled loop cannot take an invariant |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
@@ -538,6 +540,10 @@ deliberately carry no code, and have no page here.
 | [E5013](E5013.md) | `CONTRACT_ALLOCATION` | a contract clause cannot allocate on the GC heap, the runtime call <> does |
 | [E5014](E5014.md) | `OBLIGATION_REFUTED` | the clause <> of <> is always false here |
 | [E5015](E5015.md) | `OBLIGATION_UNKNOWN` | the compiler cannot prove the clause <> of <> |
+| [E5016](E5016.md) | `INVARIANT_REFUTED` | the clause <> is always false <> |
+| [E5017](E5017.md) | `INVARIANT_UNKNOWN` | the compiler cannot prove the clause <> <> |
+| [E5018](E5018.md) | `BOUNDS_UNKNOWN` | the compiler cannot prove the access in bounds |
+| [E5019](E5019.md) | `CONTRACT_HOLE` | the <> clause of <> is a hole |
 | [E5022](E5022.md) | `MISMATCH_YIL_VERSION` | the YIL byte file has the version <> instead of <> |
 
 ## Retired
