@@ -289,6 +289,21 @@ pub class ValidationContext {
     /// Stack tracking the innermost try block or catch being validated in the frame.
     let dmut _inProtectedRegion         : &WordList = copy WordList();
 
+    /// Stack tracking the word introducing the contract clause being validated in the frame.
+    let dmut _inContract                : &WordList = copy WordList();
+
+    /// Stack tracking the `old` whose captured value is being validated in the frame.
+    let dmut _inOld                     : &WordList = copy WordList();
+
+    /// The values `old` captures, those of the innermost contract being validated last.
+    let mut _contractOlds               : [&VarDeclValue] = [];
+
+    /// The variable naming the result in the ensures clauses being validated, if any.
+    let mut _contractResult             : (&VarDeclValue)? = none;
+
+    /// True iif the contract clause being validated is the one of a constructor, building `self`.
+    let mut _contractOfCtor             : bool = false;
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -775,6 +790,10 @@ pub class ValidationContext {
         // scope guards of upper frame have no impact on inner frames
         self._inScopeGuard:.push(EOF_WORD); // exit, success, failure
         self._inProtectedRegion:.push(EOF_WORD); // try, catch
+
+        // the contract of an upper frame does not restrict this one
+        self._inContract:.push(EOF_WORD);
+        self._inOld:.push(EOF_WORD);
     }
 
     /**
@@ -812,6 +831,8 @@ pub class ValidationContext {
         self._inNoGC:.pop();
         self._inScopeGuard:.pop();
         self._inProtectedRegion:.pop();
+        self._inContract:.pop();
+        self._inOld:.pop();
     }
 
     /**
@@ -955,6 +976,109 @@ pub class ValidationContext {
      * */
     pub fn getNoGCLoc(self)-> &Word {
         self._inNoGC.back
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===============================          CONTRACT CONTEXT          =================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Enter the validation of a contract clause of the current frame
+     * @params:
+     *    - loc:    the word `requires` or `ensures` introducing the clause
+     *    - result: the variable naming the result in an ensures clause, if any
+     *    - ofCtor: the clause is the one of a constructor, building `self`
+     * @returns: the state to restore with exitContract
+     * */
+    pub fn enterContract(mut self, loc: &Word, result: (&VarDeclValue)? = none, ofCtor: bool = false)-> (&Word, (&VarDeclValue)?, bool) {
+        let old = (self._inContract.back, self._contractResult, self._contractOfCtor);
+        self._inContract.back = loc;
+        self._contractResult = result;
+        self._contractOfCtor = ofCtor;
+        old
+    }
+
+    /**
+     * Exit the validation of a contract clause, restoring the state returned by enterContract
+     * */
+    pub fn exitContract(mut self, old: (&Word, (&VarDeclValue)?, bool)) {
+        self._inContract.back = old._0;
+        self._contractResult = old._1;
+        self._contractOfCtor = old._2;
+    }
+
+    /**
+     * @returns: the word introducing the contract clause being validated in the frame, EOF if none
+     * */
+    pub fn getContractLoc(self)-> &Word {
+        if self._inContract.isEmpty return EOF_WORD;
+        self._inContract.back
+    }
+
+    /**
+     * @returns: the variable naming the result in the ensures clause being validated, if any
+     * */
+    pub fn getContractResult(self)-> (&VarDeclValue)? {
+        self._contractResult
+    }
+
+    /**
+     * @returns: true iif the contract clause being validated is the one of a constructor, building `self`
+     * */
+    pub fn isContractOfCtor(self)-> bool {
+        self._contractOfCtor
+    }
+
+    /**
+     * Enter the validation of the value an `old` captures
+     * @returns: the `old` being validated before, to restore with exitOld
+     * */
+    pub fn enterOld(mut self, loc: &Word)-> &Word {
+        let old = self._inOld.back;
+        self._inOld.back = loc;
+        old
+    }
+
+    /**
+     * Exit the validation of the value an `old` captures, restoring the one returned by enterOld
+     * */
+    pub fn exitOld(mut self, old: &Word) {
+        self._inOld.back = old;
+    }
+
+    /**
+     * @returns: the `old` whose captured value is being validated in the frame, EOF if none
+     * */
+    pub fn getOldLoc(self)-> &Word {
+        if self._inOld.isEmpty return EOF_WORD;
+        self._inOld.back
+    }
+
+    /**
+     * Record a value captured on entry by `old`
+     * */
+    pub fn insertContractOld(mut self, decl: &VarDeclValue) {
+        self._contractOlds ~= [decl];
+    }
+
+    /**
+     * @returns: the number of values captured on entry recorded so far, from which takeContractOlds takes those of a contract
+     * */
+    pub fn getContractOldsMark(self)-> usize {
+        self._contractOlds.len
+    }
+
+    /**
+     * @returns: the values captured on entry recorded since `mark`, forgetting them
+     * */
+    pub fn takeContractOlds(mut self, mark: usize)-> [&VarDeclValue] {
+        let taken = copy self._contractOlds[mark .. $];
+        self._contractOlds = self._contractOlds[0us .. mark];
+        taken
     }
 
     /*!
@@ -1986,6 +2110,16 @@ pub class ValidationContext {
     }
 
     /**
+     * @params:
+     *   - name: the name of a variable declared in the innermost block
+     * @returns: true iif the variable was read since the block was entered
+     */
+    pub fn isUsedInBlock(self, name: [c8])-> bool {
+        if (self._usedSyms.len == 0us || self._usedSyms.back.len == 0us) return false;
+        name in self._usedSyms.back.back
+    }
+
+    /**
      * Search the definition of a local variable
      * @params:
      *   - name: the name of the variable to search
@@ -2018,8 +2152,17 @@ pub class ValidationContext {
      *   - value: the mutated value
      *   - whole: true iff the value is handed out(alias, ref, address, move), which
      *            consumes all the mutability its variable declares
+     * @throws: ErrorMsg if a contract clause is being validated, which has no side effect
      */
-    pub fn consumeMutability(mut self, value: &Value, whole: bool = false) {
+    pub fn consumeMutability(mut self, value: &Value, whole: bool = false)
+        throws ErrorMsg
+    {
+        let contractLoc = self.getContractLoc();
+        if !contractLoc.isEof {
+            throw copy ErrorMsg::fatal(value.loc, format(ValidateErrorMessage::CONTRACT_SIDE_EFFECT, value),
+                                       notes-> copy [copy ErrorMsg::note(contractLoc, ValidateErrorMessage::CONTRACT_HERE)]);
+        }
+
         match value {
             t: &TupleValue => { for v in t.values { self:.consumeMutability(v, whole-> whole); } return; }
             a: &ArrayValue => { for v in a.values { self:.consumeMutability(v, whole-> whole); } return; }
