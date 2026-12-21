@@ -536,6 +536,8 @@ deliberately carry no code, and have no page here.
 | [E5011](E5011.md) | `ALWAYS_OVERFLOW` | slice access always overflows, <> (len) <> <> (index) |
 | [E5012](E5012.md) | `NOGC_ALLOCATION` | a nogc function cannot allocate on the GC heap, the runtime call <> does |
 | [E5013](E5013.md) | `CONTRACT_ALLOCATION` | a contract clause cannot allocate on the GC heap, the runtime call <> does |
+| [E5014](E5014.md) | `OBLIGATION_REFUTED` | the clause <> of <> is always false here |
+| [E5015](E5015.md) | `OBLIGATION_UNKNOWN` | the compiler cannot prove the clause <> of <> |
 | [E5022](E5022.md) | `MISMATCH_YIL_VERSION` | the YIL byte file has the version <> instead of <> |
 
 ## Retired
