@@ -34,17 +34,25 @@
 in contract;
 
 use ymirc::errors;
-use ymirc::errors::diagnostic;
+use ymirc::errors::{code, diagnostic};
 use ymirc::global::state;
 use ymirc::lint::node::{_, global::_, instr::_};
-use ymirc::lint::optimizer::bounds;
+use ymirc::lint::optimizer::{bounds, goal};
 use ymirc::utils::format;
+
+mod ::hole;
+
+def HoleCollector: hole::HoleCollector;
 
 /**
  * Decides the obligations of the contracts at every optimization level, the bounds checks pass
  * deciding them only when it runs, and lowers them: an obligation left unknown becomes a test
- * calling its violation, reported with `-freport-obligations` as a warning that never aborts the
- * compilation. An assumption only feeds the optimizer, and is removed.
+ * calling its violation. An assumption only feeds the optimizer, and is removed.
+ *
+ * With `-freport-obligations`, every obligation and every bounds check left unknown is reported
+ * as a warning that never aborts the compilation, with its goal and what is known where it
+ * stands, and every hole with the goals depending on it, those of the callers of an
+ * `ensures none` included.
  * */
 pub mod ContractLowering {
 
@@ -58,11 +66,13 @@ pub mod ContractLowering {
     pub fn lower(nodes: [&YILSymbol])-> [&YILSymbol]
         throws ErrorMsg
     {
+        let report = state::isObligationReportActive();
         let mut res: [&YILSymbol] = [];
         let mut errors: [&ErrorMsg] = [];
+        let dmut holes = copy HoleCollector();
         for n in nodes {
             if let f: &YILFrame = n && bounds::hasDecidable(f.body) {
-                let dmut ck = copy bounds::Checker(f, onlyObligations-> true);
+                let dmut ck = copy bounds::Checker(f, onlyObligations-> true, explain-> report);
                 let body = ck:.run();
                 let refuted = ck.getRefuted();
                 if (refuted.len != 0us) {
@@ -71,7 +81,17 @@ pub mod ContractLowering {
                     continue;
                 }
 
-                let dmut lowerer = copy ObligationLowerer(maxLabel(body) + 1us);
+                let mut reported: [&YILObligation] = [];
+                if (report) {
+                    for g in ck.getUnproven() {
+                        diagnostic::report(unprovenWarning(g));
+                        if let Ok(o) = g.obligation { reported ~= [o]; }
+                    }
+
+                    for h in ck.getHoles() { holes:.insert(h); }
+                }
+
+                let dmut lowerer = copy ObligationLowerer(maxLabel(body) + 1us, reported);
                 let lowered = lowerer:.lowerList(copy [body]);
 
                 res ~= [f.withBody(lowered[0])];
@@ -84,7 +104,20 @@ pub mod ContractLowering {
             throw copy ErrorMsg::list(errors);
         }
 
+        for w in holes.warnings() { diagnostic::report(w); }
+
         res
+    }
+
+    /**
+     * @returns: the warning of a goal the compiler leaves unknown, an obligation or a bounds check
+     * */
+    fn unprovenWarning(g: &Goal)-> &ErrorMsg {
+        if let Ok(o) = g.obligation {
+            return copy ErrorMsg::warn(o.loc, unknownMessage(o), notes-> g.notes);
+        }
+
+        copy ErrorMsg::warn(g.loc, format(LoweringErrorMessage::BOUNDS_UNKNOWN), notes-> g.notes)
     }
 
 }
@@ -97,12 +130,17 @@ class ObligationLowerer {
     // The identifier of the next label created
     let mut _nextLabel: usize;
 
+    // The obligations already reported with their goal
+    let _reported: [&YILObligation];
+
     /**
      * @params:
      *    - nextLabel: an identifier above every label of the frame
+     *    - reported:  the obligations already reported with their goal
      * */
-    pub self (nextLabel: usize)
+    pub self (nextLabel: usize, reported: [&YILObligation])
         with _nextLabel = nextLabel
+        , _reported = reported
     {}
 
     /**
@@ -131,13 +169,14 @@ class ObligationLowerer {
     }
 
     /**
-     * Check at run time an obligation no prover decided, and report it with `-freport-obligations`.
+     * Check at run time an obligation no prover decided, and report it with `-freport-obligations`
+     * unless its goal already was.
      *
      * @returns: the test of the obligation, calling its violation when it does not hold
      * */
     fn lowerObligation(mut self, o: &YILObligation)-> [&YILInstr] {
-        if (state::isObligationReportActive()) {
-            diagnostic::report(copy ErrorMsg::warn(o.loc, format(LoweringErrorMessage::OBLIGATION_UNKNOWN, o.clause, o.callee)));
+        if (state::isObligationReportActive() && !self.isReported(o)) {
+            diagnostic::report(copy ErrorMsg::warn(o.loc, unknownMessage(o)));
         }
 
         let holds = copy YILLabel(o.loc, "holds"s8, self._nextLabel);
@@ -150,6 +189,24 @@ class ObligationLowerer {
               holds]
     }
 
+    /**
+     * @returns: true iif the obligation was reported with its goal
+     * */
+    fn isReported(self, o: &YILObligation)-> bool {
+        for r in self._reported { if (r is o) return true; }
+
+        false
+    }
+
+}
+
+/**
+ * @returns: the message of an obligation the compiler cannot prove
+ * */
+fn unknownMessage(o: &YILObligation)-> code::Error {
+    if (o.kind != ObligationKind::CLAUSE) return format(LoweringErrorMessage::INVARIANT_UNKNOWN, o.clause, o.place());
+
+    format(LoweringErrorMessage::OBLIGATION_UNKNOWN, o.clause, o.callee)
 }
 
 /**
