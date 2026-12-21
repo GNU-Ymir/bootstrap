@@ -37,11 +37,11 @@ in contract;
 
 use ymirc::errors;
 use ymirc::global::{core_, state};
-use ymirc::lexing::word;
-use ymirc::lint::node::_;
-use ymirc::lint::lowering::nogc;
+use ymirc::lexing::{keys, word};
+use ymirc::lint::{lowering::_, lowering::nogc, node::_};
 use ymirc::semantic::generator::{_, value::_, value::literal};
 use ymirc::semantic::generator::type::native;
+use ymirc::utils::format;
 
 use std::io;
 
@@ -138,11 +138,78 @@ pub mod ContractExpander {
      *   - clause:   the clause
      *   - list:     the statement list to append the obligation to
      *   - errors:   the allocations on the GC heap the contract makes, appended those of the condition
+     *   - kind:     what the obligation stands for
      */
-    pub fn finalizeObligation(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg]) {
+    pub fn finalizeObligation(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg], kind: ObligationKind = ObligationKind::CLAUSE) {
         let test = ContractExpander::finalizeTest(alias context, frameLoc, clause, ref list, ref errors);
         let violation = ContractExpander::finalizeViolation(alias context, callee, clause, ref list);
-        list:.append(copy YILObligation(loc, test, violation, callee, clause.text));
+        list:.append(copy YILObligation(loc, test, violation, callee, clause.text, kind-> kind));
+    }
+
+    /**
+     * Expand the obligations of the invariant of a loop, on entering it or after one of its
+     * iterations, each condition evaluated anew in a scope of its own. The allocations on the GC heap its conditions make are recorded in the context
+     * on entering it, a contract allocating nothing.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - l:       the loop
+     *   - kind:    `INVARIANT_ENTRY` or `INVARIANT_KEPT`
+     *   - list:    the statement list to append the obligations to
+     */
+    pub fn finalizeInvariant(dmut context: &Expander, l: &LoopValue, kind: ObligationKind, ref mut list: StmtList) {
+        let callee = context.getCurrentFrameName();
+        let mut errors: [&ErrorMsg] = [];
+        for c in l.invariants {
+            context:.enterBlock();
+            ContractExpander::finalizeObligation(alias context, l.loc, c.test.loc, callee, c, ref list, ref errors, kind-> kind);
+            context:.exitBlock();
+        }
+
+        if (errors.len != 0us && kind == ObligationKind::INVARIANT_ENTRY) {
+            context:.insertContractError(copy ErrorMsg::fatal(l.loc, format(LoweringErrorMessage::INVARIANT_LOOP), notes-> errors));
+        }
+    }
+
+    /**
+     * Expand what the head of a loop knows of its invariant: the assumptions of its conditions,
+     * or the hole marking it with `-freport-obligations`.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - l:       the loop
+     *   - list:    the statement list to append the assumptions to
+     */
+    pub fn finalizeInvariantHead(dmut context: &Expander, l: &LoopValue, ref mut list: StmtList) {
+        let callee = context.getCurrentFrameName();
+        let hole = l.invariantHole;
+        if (!hole.isEof && state::isObligationReportActive()) {
+            let test = copy YILIntValue(hole, YIL_UINT_8, 1us);
+            list:.append(copy YILAssume(hole, test, callee, format("% %", ContractKeys::INVARIANT, Keys::NONE), hole-> hole));
+        }
+
+        let mut errors: [&ErrorMsg] = [];
+        for c in l.invariants {
+            ContractExpander::finalizeAssumption(alias context, l.loc, c.test.loc, callee, c, ref list, ref errors);
+        }
+    }
+
+    /**
+     * Mark with `-freport-obligations` the result a hole `ensures none` says nothing of: on the
+     * return of the frame holding the hole, or after a call of it.
+     *
+     * @params:
+     *   - loc:    the location of the call, or of the hole for the frame holding it
+     *   - result: the result of the frame or of the call, unit if it returns nothing
+     *   - callee: the path of the function whose contract holds the hole
+     *   - hole:   the location of the word `none` of the hole
+     *   - list:   the statement list to append the mark to
+     */
+    pub fn finalizeEnsuresHole(loc: &Word, result: &YILValue, callee: [c8], hole: &Word, ref mut list: StmtList) {
+        if (hole.isEof || !state::isObligationReportActive()) return;
+
+        let test = if (result of YILUnit) { copy YILIntValue(loc, YIL_UINT_8, 1us) } else { result };
+        list:.append(copy YILAssume(loc, test, callee, format("% %", ContractKeys::ENSURES, Keys::NONE), hole-> hole));
     }
 
     /**
@@ -187,10 +254,19 @@ pub mod ContractExpander {
     }
 
     /**
-     * @returns: true iif a call of the prototype checks or assumes clauses of its contract
+     * @returns: true iif a call of the prototype checks or assumes clauses of its contract, or
+     * marks the result its ensures clause says nothing of
      */
     pub fn appliesTo(proto: &PrototypeValue)-> bool {
-        proto.contract.byCallers || ContractExpander::assumesEnsures(proto)
+        proto.contract.byCallers || ContractExpander::assumesEnsures(proto) || ContractExpander::marksHole(proto.contract)
+    }
+
+    /**
+     * @returns: true iif the result the hole `ensures none` of the contract says nothing of is
+     * marked, with `-freport-obligations`
+     */
+    pub fn marksHole(contract: FrameContract)-> bool {
+        !contract.ensuresHole.isEof && state::isObligationReportActive()
     }
 
     /**
@@ -270,8 +346,8 @@ pub mod ContractExpander {
 
     /**
      * Expand what a call of a function with a contract makes once it returned normally: the
-     * assumptions of the ensures clauses, the result read in place of the name they give it.
-     * Exits the scope `beforeCall` entered.
+     * assumptions of the ensures clauses, the result read in place of the name they give it, or
+     * the mark of a hole. Exits the scope `beforeCall` entered.
      *
      * @params:
      *   - context: the expansion context
@@ -294,6 +370,7 @@ pub mod ContractExpander {
             }
         }
 
+        ContractExpander::finalizeEnsuresHole(loc, result, ContractExpander::calleeName(proto), proto.contract.ensuresHole, ref list);
         context:.exitBlock();
     }
 
