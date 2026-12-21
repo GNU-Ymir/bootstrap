@@ -46,6 +46,17 @@ void _yrt_exc_panic (const char* file, const char * function, unsigned int line)
     abort ();
 }
 
+void _yrt_exc_contract_violation (const char* file, const char * function, unsigned int line, const char * clause) {
+    fprintf (stderr, "Contract violated in file \"%s\", at line %u", file, line);
+    fprintf (stderr, ", in function \"%s\": %s\n", function, clause);
+    _yrt_slice_t trace = _yrt_exc_resolve_stack_trace (_yrt_exc_get_stack_trace ());
+    if (trace.len != 0) {
+        fprintf (stderr, "%s\n", (char*) trace.data);
+    }
+
+    abort ();
+}
+
 void _yrt_i_exc_panic_seg_fault () {
     fprintf (stderr, "Segfault - ");
     _yrt_slice_t trace = _yrt_exc_resolve_stack_trace (_yrt_exc_get_stack_trace ());
