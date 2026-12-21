@@ -15,7 +15,11 @@
  *     `best < i` and `i <= a.len` give `best < a.len`;
  *   - `x = x + c` shifting the bounds of `x`, iif the facts prove the addition
  *     does not wrap around the width of its type, `x < y` being enough for
- *     `x + 1`: the bounds of `x` are forgotten otherwise.
+ *     `x + 1`: the bounds of `x` are forgotten otherwise;
+ *   - `r = x / c`, `r = x >> k` and `r = x % n` bounding `r` between 0 and `x`,
+ *     and below `n`, iif the facts prove `x` is not negative and the divisor positive;
+ *   - `r = x * c` bounding `r` by `c` times the bounds of `x`, and above `x`, iif
+ *     the facts prove `x` is not negative and the product does not wrap.
  *
  * Only the integers a comparison or the length of a slice reads are bounded,
  * the cost of a zone growing with the square of its terms. The head of a loop
@@ -817,6 +821,11 @@ pub class Checker {
             }
         }
 
+        if let b: &YILBinaryValue = right {
+            if let Ok(q) = self.quotient(pre, res, v, b, selfRead) { return q; }
+            if let Ok(p) = self.product(pre, res, v, b, selfRead) { return p; }
+        }
+
         if let Ok(l) = self.linear(pre, right) {
             if let Ok(t) = l.term {
                 if (t == v) return self.shift(pre, res, defs, v, l.offset);
@@ -831,6 +840,88 @@ pub class Checker {
         }
 
         res
+    }
+
+    /**
+     * @params:
+     *    - pre:      the facts true before the assignment
+     *    - facts:    the same, the ones naming `v` taken out
+     *    - v:        the variable assigned
+     *    - b:        the value assigned
+     *    - selfRead: true iif the value reads `v`
+     * @returns: the facts true after `v = x / c`, `v = x >> k` or `v = x % n`, `v` lying
+     * between 0 and `x`, below `x` when `x` is positive, and below `n`, iif the facts prove
+     * `x` is not negative and the divisor positive, none otherwise
+     * */
+    fn quotient(self, pre: &Facts, facts: &Facts, v: &YILVar, b: &YILBinaryValue, selfRead: bool)-> (&Facts)? {
+        if (!self.isTerm(v) || !isInt(b.left.type)) return none;
+
+        let isMod = b.op == BinaryOperators::PERCENT;
+        if let i: &YILIntValue = b.right {
+            if (b.op == BinaryOperators::DIV && i.value < 2) return none;
+            if (b.op == BinaryOperators::RIGHTD && (i.value < 1 || i.value >= bitsOf(b.left.type))) return none;
+            if (isMod && i.value < 1) return none;
+        } else if (!isMod) {
+            return none;
+        }
+
+        if (b.op != BinaryOperators::DIV && b.op != BinaryOperators::RIGHTD && !isMod) return none;
+
+        let zero = copy YILIntValue(b.loc, b.left.type, 0us);
+        let one = copy YILIntValue(b.loc, b.left.type, 1us);
+        if (!isTrue(self.decideOrder(pre, zero, b.left, false))) return none;
+        if (isMod && !isTrue(self.decideOrder(pre, one, b.right, false))) return none;
+
+        let mut res = self.constrain(facts, none, v?, copy BigInt(0us));
+        if (!selfRead) {
+            if let Ok(lx) = self.linear(pre, b.left) {
+                let positive = isTrue(self.decideOrder(pre, one, b.left, false));
+                let below = if (positive && !isMod) { lx.offset - 1us } else { lx.offset };
+                res = self.constrain(res, v?, lx.term, below);
+            }
+        }
+
+        if (isMod && !defuse::containsId(copyprop::varsIn(b.right), v.id)) {
+            if let Ok(ln) = self.linear(pre, b.right) {
+                res = self.constrain(res, v?, ln.term, ln.offset - 1us);
+            }
+        }
+
+        res?
+    }
+
+    /**
+     * @params:
+     *    - pre:      the facts true before the assignment
+     *    - facts:    the same, the ones naming `v` taken out
+     *    - v:        the variable assigned
+     *    - b:        the value assigned
+     *    - selfRead: true iif the value reads `v`
+     * @returns: the facts true after `v = x * c` or `v = c * x`, `c >= 2` a literal, `v` lying
+     * between `c` times the bounds of `x`, and above `x` by `c - 1` times its lower bound, iif
+     * the facts prove `x` is not negative and the product does not wrap, none otherwise
+     * */
+    fn product(self, pre: &Facts, facts: &Facts, v: &YILVar, b: &YILBinaryValue, selfRead: bool)-> (&Facts)? {
+        if (b.op != BinaryOperators::STAR || !self.isTerm(v)) return none;
+
+        let type = if let t: &YILInt = b.type { t } else { return none; };
+        let (x, c) = if let i: &YILIntValue = b.right { (b.left, i.value) }
+            else if let i: &YILIntValue = b.left { (b.right, i.value) }
+            else { return none; };
+
+        if (c < 2 || !sameInt(x.type, type)) return none;
+
+        let lx = if let Ok(l) = self.linear(pre, x) { l } else { return none; };
+        let iv = if let Ok(r) = self.rangeOf(pre, lx) { r } else { return none; };
+        if (iv.lo < 0 || iv.hi * c > typeMax(type)) return none;
+
+        let mut res = self.constrain(facts, none, v?, 0 - iv.lo * c);
+        res = self.constrain(res, v?, none, iv.hi * c);
+        if (!selfRead) {
+            res = self.constrain(res, lx.term, v?, 0 - lx.offset - (c - 1us) * iv.lo);
+        }
+
+        res?
     }
 
     /**
@@ -1793,6 +1884,24 @@ fn rowOf(z: &Zone, t: (&YILValue)?)-> (usize)? {
  * */
 fn withTerm(z: &Zone, t: &YILValue)-> &Zone {
     z.withTerm(t, hasLo-> isLenField(t) || isUnsigned(t.type))
+}
+
+/**
+ * @returns: true iif the answer is known, and true
+ * */
+fn isTrue(answer: (bool)?)-> bool {
+    if let Ok(a) = answer { return a; }
+
+    false
+}
+
+/**
+ * @returns: the number of bits of an integer type
+ * */
+fn bitsOf(type: &YILType)-> usize {
+    if let i: &YILInt = type { return cast!usize(i.size * 8u32); }
+
+    0us
 }
 
 /**
