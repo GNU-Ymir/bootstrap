@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 and compiled by `brokkr`, in the package `ymirc/`. It parses Ymir source, performs semantic
 validation, and lowers the result to an intermediate language (YIL). This repository also holds `brokkr/`, the compiler
 lowering that YIL through LLVM (its own `brokkr/CLAUDE.md`), and `midgard/`, the standard library
-(`midgard/CLAUDE.md`), released together as one .deb, and `ymirfmt/`, the formatter, a library and its command line; see `README.md` for the targets and the
+(`midgard/CLAUDE.md`), and `ymirfmt/`, the formatter, a library and its command line, released together as one .deb; see `README.md` for the targets and the
 three stages a release is built in.
 
 ## Issue tracking (Plane)
