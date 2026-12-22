@@ -1,0 +1,582 @@
+/*
+ * Declares JumpThreadingPass, the pass sending a jump whose outcome is already
+ * decided straight to its target.
+ *
+ * `a && b` is lowered to two branches assigning one boolean, tested after their
+ * join: the branch where `a` is false goes to the target of the test instead of
+ * the join, which then only carries the facts of the path testing both.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::optimizer::threading
+ * @File: ymirc/lint/optimizer/threading.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-22
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in threading;
+
+use ymirc::lexing::keys;
+use ymirc::lint::node::{_, global::_, instr::_, value::_};
+use ymirc::lint::optimizer::{cfg, defuse, pass_};
+
+/**
+ * The pass threading the jumps on a boolean assigned right before them.
+ * */
+@final
+pub class JumpThreadingPass over OptimizerPass {
+
+    pub self ()
+        with super ("jump-threading", 1u32)
+    {}
+
+    /**
+     * @params:
+     *    - frame: the frame to transform
+     * @returns: the transformed frame, or `frame` itself when no jump is threaded
+     * */
+    pub over apply(mut self, frame: &YILFrame)-> &YILFrame {
+        let (res, nb) = threadJumps(frame);
+        self:.count("jumps threaded", nb-> nb);
+
+        res
+    }
+
+}
+
+/**
+ * @params:
+ *    - frame: the frame to transform
+ * @returns:
+ *    - .0: the transformed frame, or `frame` itself when no jump is threaded
+ *    - .1: the number of jumps threaded
+ * */
+pub fn threadJumps(frame: &YILFrame)-> (&YILFrame, usize) {
+    let dmut threader = copy Threader(frame);
+    let body = threader:.run();
+    if (threader.getThreaded() == 0us) return (frame, 0us);
+
+    (frame.withBody(body), threader.getThreaded())
+}
+
+/**
+ * The threading of the jumps of a single frame.
+ *
+ * A boolean is known at a point when every path reaching it assigns it the same
+ * literal, or leaves a jump on it by the same side.
+ * */
+class Threader {
+
+    // The frame being transformed
+    let _frame: &YILFrame;
+
+    // The number of times the frame names each variable
+    let mut _counts: [usize => mut usize] = copy [];
+
+    // The booleans the threadable jumps depend on
+    let mut _tested: [usize => mut ()] = copy [];
+
+    // The booleans known after the instruction of a rank
+    let mut _known: [usize => mut [(usize, bool)]] = copy [];
+
+    // The rank of the instruction the walk reached, in the preorder walk of the body
+    let mut _ord: usize = 0us;
+
+    // The number of jumps threaded
+    let mut _threaded: usize = 0us;
+
+    /**
+     * @params:
+     *    - frame: the frame to transform
+     * */
+    pub self (frame: &YILFrame)
+        with _frame = frame
+    {}
+
+    /**
+     * @returns: the body of the frame, its jumps threaded
+     * */
+    pub fn run(mut self)-> &YILInstr {
+        let body = self._frame.body;
+        self:.collectTested(copy [body]);
+        if (self._tested.len == 0us) return body;
+
+        for v in defuse::allValues(body) {
+            if let x: &YILVar = v { self._counts[x.id] = defuse::countOf(self._counts, x.id) + 1us; }
+        }
+
+        self:.closeTested();
+        self:.solve();
+
+        self:.rewriteList(copy [body])[0us]
+    }
+
+    /**
+     * @returns: the number of jumps threaded
+     * */
+    pub fn getThreaded(self)-> usize {
+        self._threaded
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ============================          FACTS          ===========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Collect the booleans assigned right before a join testing them.
+     * */
+    fn collectTested(mut self, instrs: [&YILInstr]) {
+        let labels = forwardLabels(instrs);
+        for z in 0us .. instrs.len {
+            match instrs[z] {
+                b: &YILBlock => { self:.collectTested(b.instrs); }
+                t: &YILTryCatch => { self:.collectTested(t.tryPart); self:.collectTested(t.catchPart); }
+                t: &YILTryFinally => { self:.collectTested(t.tryPart); }
+                a: &YILAffect => {
+                    if let v: &YILVar = a.left {
+                        if (isTestedAfter(instrs, z, v.id, labels)) self._tested[v.id] = ();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /**
+     * Add to the tested booleans the ones they are copied from.
+     * */
+    fn closeTested(mut self) {
+        let mut copies: [(usize, usize)] = [];
+        collectCopies(self._frame.body, ref copies);
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for c in copies {
+                if (c.0 in self._tested && c.1 !in self._tested) {
+                    self._tested[c.1] = ();
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    /**
+     * Compute the tested booleans known after every instruction of the frame.
+     *
+     * The blocks are visited once, in reverse post order: nothing is known on
+     * entering a block one of whose predecessors is not visited yet.
+     * */
+    fn solve(mut self) {
+        let graph = copy CFG(self._frame);
+        let du = copy DefUse(self._frame);
+
+        let mut outs: [usize => mut [(usize, bool)]] = copy [];
+        for b in graph.reversePostOrder() {
+            let mut known = self.knownOnEntry(graph, b, outs);
+            let ords = b.getOrds();
+            for i, instr in b.getInstrs() {
+                known = self.transfer(du, instr, known);
+                if (ords[i] != bblock::NO_ORD) { self._known[ords[i]] = known; }
+            }
+
+            outs[b.getUid()] = known;
+        }
+    }
+
+    /**
+     * @params:
+     *    - graph: the control flow graph of the frame
+     *    - bb:    a block of the graph
+     *    - outs:  the booleans known on leaving the blocks already visited
+     * @returns: the booleans known on entering the block
+     * */
+    fn knownOnEntry(self, graph: &CFG, bb: &BasicBlock, outs: [usize => [(usize, bool)]])-> [(usize, bool)] {
+        let mut res: [(usize, bool)] = [];
+        for i, p in bb.getPrevious() {
+            if (p.2 != EdgeKind::NORMAL) return [];
+
+            let mut known: [(usize, bool)] = [];
+            if let Ok(o) = outs[(p.0).getUid()] { known = o; } else { return []; }
+
+            if let Ok(c: &YILCondJmp) = (p.0).getLast() && c.then.id != c.else_.id {
+                if (startsAt(graph, bb, c.then)) known = self.assume(c.cond, true, known);
+                else if (startsAt(graph, bb, c.else_)) known = self.assume(c.cond, false, known);
+            }
+
+            res = if (i == 0us) { known } else { copy [k for k in res if isKnownAs(known, k.0, k.1)] };
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the booleans known once a condition is known to hold, or not to
+     * */
+    fn assume(self, cond: &YILValue, holds: bool, known: [(usize, bool)])-> [(usize, bool)] {
+        if let v: &YILVar = cond {
+            if (v.id !in self._tested) return known;
+
+            return without(known, v.id) ~ [(v.id, holds)];
+        }
+
+        if let Ok(inner) = negated(cond) { return self.assume(inner, !holds, known); }
+
+        known
+    }
+
+    /**
+     * @returns: the booleans known after an instruction, from the ones known before it
+     * */
+    fn transfer(self, du: &DefUse, instr: &YILInstr, known: [(usize, bool)])-> [(usize, bool)] {
+        let mut res = known;
+        for d in du.ofInstr(instr).getAllDefs() { res = without(res, d); }
+
+        if let a: &YILAffect = instr {
+            if let v: &YILVar = a.left {
+                if (v.id !in self._tested || !du.isTracked(v.id)) return res;
+                if (defuse::containsId(du.getEscaped(), v.id)) return res;
+                if let Ok(b) = evaluate(a.right, known) { res ~= [(v.id, b)]; }
+            }
+        }
+
+        res
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ===========================          REWRITE          ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the instructions, the jumps whose outcome is known threaded
+     *
+     * The finally parts are left alone, the graph holding them twice.
+     * */
+    fn rewriteList(mut self, instrs: [&YILInstr])-> [&YILInstr] {
+        let labels = forwardLabels(instrs);
+        let mut res: [&YILInstr] = [];
+        let mut target: (&YILLabel)? = none;
+        for z in 0us .. instrs.len {
+            let ord = self._ord;
+            self._ord += 1us;
+
+            if let Ok(t) = target {
+                target = none;
+                self._threaded += 1us;
+                res ~= [copy YILGoto(t.loc, t)];
+                if (instrs[z] of YILGoto) continue;
+            }
+
+            match instrs[z] {
+                b: &YILBlock => { res ~= [copy YILBlock(b.loc, self:.rewriteList(b.instrs))]; }
+                t: &YILTryCatch => {
+                    let tryPart = self:.rewriteList(t.tryPart);
+                    res ~= [copy YILTryCatch(t.loc, t.catchType, tryPart, self:.rewriteList(t.catchPart))];
+                }
+                t: &YILTryFinally => {
+                    let tryPart = self:.rewriteList(t.tryPart);
+                    for i in t.finPart { self._ord += countInstrs(i); }
+                    res ~= [copy YILTryFinally(t.loc, tryPart, t.finPart)];
+                }
+                a: &YILAffect => {
+                    res ~= [a];
+                    if let Ok(known) = self._known[ord] { target = self.targetOf(instrs, z, labels, known); }
+                }
+                _ => { res ~= [instrs[z]]; }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @params:
+     *    - instrs: a list of instructions
+     *    - z:      the index of an assignment of the list
+     *    - labels: the forward labels of the list
+     *    - known:  the booleans known after the assignment
+     * @returns: the label the test of the join following the assignment goes to,
+     * none iif there is no such test or its outcome is not known
+     * */
+    fn targetOf(self, instrs: [&YILInstr], z: usize, labels: [usize => usize], known: [(usize, bool)])-> (&YILLabel)? {
+        if (known.len == 0us) return none;
+
+        let mut join = 0us, mut end = 0us;
+        if let Ok(j) = joinAfter(instrs, z, labels) { join = j; } else { return none; }
+        if let Ok(e) = jumpOf(instrs, join) { end = e; } else { return none; }
+
+        let mut facts = known;
+        let mut counts: [usize => mut usize] = copy [];
+        let mut assigned: [usize] = [];
+        for i in join .. end + 1us {
+            for v in defuse::allValues(instrs[i]) {
+                if let x: &YILVar = v { counts[x.id] = defuse::countOf(counts, x.id) + 1us; }
+            }
+
+            if let a: &YILAffect = instrs[i] {
+                if let v: &YILVar = a.left {
+                    let value = evaluate(a.right, facts);
+                    assigned ~= [v.id];
+                    facts = without(facts, v.id);
+                    if let Ok(b) = value { facts ~= [(v.id, b)]; }
+                }
+            }
+        }
+
+        // the threaded jump skips these assignments, so nothing else may read them
+        for id in assigned {
+            if (defuse::countOf(counts, id) != defuse::countOf(self._counts, id)) return none;
+        }
+
+        if let c: &YILCondJmp = instrs[end] {
+            if let Ok(b) = evaluate(c.cond, facts) {
+                let target = if (b) { c.then } else { c.else_ };
+                return target?;
+            }
+        }
+
+        none
+    }
+
+}
+
+/**
+ * @params:
+ *    - instrs: a list of instructions
+ * @returns: the index of every label of the list no later instruction of the list jumps to
+ * */
+fn forwardLabels(instrs: [&YILInstr])-> [usize => usize] {
+    let mut res: [usize => mut usize] = copy [];
+    let mut later: [usize => mut ()] = copy [];
+    for i in 0us .. instrs.len {
+        let z = instrs.len - 1us - i;
+        match instrs[z] {
+            l: &YILLabel => { if (l.id !in later) res[l.id] = z; }
+            g: &YILGoto => { later[g.label.id] = (); }
+            c: &YILCondJmp => { later[c.then.id] = (); later[c.else_.id] = (); }
+            _: &YILBlock => { for id, _ in dce::labelRefs(instrs[z]) { later[id] = (); } }
+            _: &YILTryCatch => { for id, _ in dce::labelRefs(instrs[z]) { later[id] = (); } }
+            _: &YILTryFinally => { for id, _ in dce::labelRefs(instrs[z]) { later[id] = (); } }
+            _ => {}
+        }
+    }
+
+    res
+}
+
+/**
+ * @params:
+ *    - instrs: a list of instructions
+ *    - z:      the index of an instruction of the list
+ *    - labels: the forward labels of the list
+ * @returns: the index of the label the instruction is followed by or jumps to
+ * right after, none iif it is a loop head or lies before
+ * */
+fn joinAfter(instrs: [&YILInstr], z: usize, labels: [usize => usize])-> (usize)? {
+    if (z + 1us >= instrs.len) return none;
+
+    let mut id = 0us;
+    match instrs[z + 1us] {
+        l: &YILLabel => { id = l.id; }
+        g: &YILGoto => { id = g.label.id; }
+        _ => { return none; }
+    }
+
+    if let Ok(at) = labels[id] {
+        if (at <= z) return none;
+
+        // the labels following it are entered with it
+        let mut next = at + 1us;
+        while next < instrs.len {
+            if let l: &YILLabel = instrs[next] {
+                if (l.id !in labels) return none;
+            } else { break; }
+
+            next += 1us;
+        }
+
+        return at?;
+    }
+
+    none
+}
+
+/**
+ * @params:
+ *    - instrs: a list of instructions
+ *    - join:   the index of a label of the list
+ * @returns: the index of the conditional jump reached from the label through
+ * declarations and pure assignments of variables only, none iif there is none
+ * */
+fn jumpOf(instrs: [&YILInstr], join: usize)-> (usize)? {
+    let mut inLabels = true;
+    for z in join .. instrs.len {
+        match instrs[z] {
+            _: &YILLabel => { if (!inLabels) return none; }
+            _: &YILVarDecl => { inLabels = false; }
+            a: &YILAffect => {
+                if (a.left !of YILVar || !dce::isPure(a.right)) return none;
+                inLabels = false;
+            }
+            c: &YILCondJmp => { return if (dce::isPure(c.cond)) { z? } else { none }; }
+            _ => { return none; }
+        }
+    }
+
+    none
+}
+
+/**
+ * @params:
+ *    - instrs: a list of instructions
+ *    - z:      the index of an assignment of the list
+ *    - id:     the variable assigned
+ *    - labels: the forward labels of the list
+ * @returns: true iif the assignment is followed by a join testing the variable
+ * */
+fn isTestedAfter(instrs: [&YILInstr], z: usize, id: usize, labels: [usize => usize])-> bool {
+    if let Ok(join) = joinAfter(instrs, z, labels) {
+        if let Ok(end) = jumpOf(instrs, join) {
+            for i in join .. end + 1us {
+                for x in defuse::allValues(instrs[i]) {
+                    if let v: &YILVar = x && v.id == id { return true; }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/**
+ * Collect the pairs of a variable and the one it is assigned from, negated or not.
+ * */
+fn collectCopies(instr: &YILInstr, ref mut res: [(usize, usize)]) {
+    match instr {
+        b: &YILBlock => { for i in b.instrs { collectCopies(i, ref res); } }
+        t: &YILTryCatch => {
+            for i in t.tryPart { collectCopies(i, ref res); }
+            for i in t.catchPart { collectCopies(i, ref res); }
+        }
+        t: &YILTryFinally => {
+            for i in t.tryPart { collectCopies(i, ref res); }
+            for i in t.finPart { collectCopies(i, ref res); }
+        }
+        a: &YILAffect => {
+            if let v: &YILVar = a.left {
+                let mut from = a.right;
+                while let Ok(inner) = negated(from) { from = inner; }
+                if let w: &YILVar = from { res ~= [(v.id, w.id)]; }
+            }
+        }
+        _ => {}
+    }
+}
+
+/**
+ * @returns: the number of instructions an instruction counts for in a preorder walk
+ * */
+fn countInstrs(instr: &YILInstr)-> usize {
+    let mut res = 1us;
+    match instr {
+        b: &YILBlock => { for i in b.instrs { res += countInstrs(i); } }
+        t: &YILTryCatch => {
+            for i in t.tryPart { res += countInstrs(i); }
+            for i in t.catchPart { res += countInstrs(i); }
+        }
+        t: &YILTryFinally => {
+            for i in t.tryPart { res += countInstrs(i); }
+            for i in t.finPart { res += countInstrs(i); }
+        }
+        _ => {}
+    }
+
+    res
+}
+
+/**
+ * @returns: true iif the block is the one starting at the label
+ * */
+fn startsAt(graph: &CFG, bb: &BasicBlock, label: &YILLabel)-> bool {
+    if let Ok(b) = graph.getLabel(label.id) { return b is bb; }
+
+    false
+}
+
+/**
+ * @returns: the value of a boolean, none iif it is not known
+ * */
+fn evaluate(value: &YILValue, known: [(usize, bool)])-> (bool)? {
+    match value {
+        i: &YILIntValue => {
+            if (i.value == 0) return false?;
+            if (i.value == 1) return true?;
+        }
+        v: &YILVar => {
+            for k in known { if (k.0 == v.id) return k.1?; }
+        }
+        _ => {
+            if let Ok(inner) = negated(value) {
+                if let Ok(b) = evaluate(inner, known) { return (!b)?; }
+            }
+        }
+    }
+
+    none
+}
+
+/**
+ * @returns: the boolean a value is the negation of, none iif it is not one
+ * */
+fn negated(value: &YILValue)-> (&YILValue)? {
+    if let b: &YILBinaryValue = value && b.op == BinaryOperators::XOR {
+        if let i: &YILIntValue = b.right && i.value == 1 { return b.left?; }
+    }
+
+    none
+}
+
+/**
+ * @returns: true iif the boolean is known to have that value
+ * */
+fn isKnownAs(known: [(usize, bool)], id: usize, value: bool)-> bool {
+    for k in known { if (k.0 == id) return k.1 == value; }
+
+    false
+}
+
+/**
+ * @returns: the booleans known, the one of the identifier left out
+ * */
+fn without(known: [(usize, bool)], id: usize)-> [(usize, bool)] {
+    copy [k for k in known if k.0 != id]
+}
