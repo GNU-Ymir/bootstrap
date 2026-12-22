@@ -27,7 +27,7 @@ check lives:
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
 | `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 334 |
-| `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 12 |
+| `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 13 |
 
 Each page carries an example wherever a case in the suite raises the code: the
 snippet is quoted from `test_resources/`, so it is one the suite keeps compiling.
@@ -522,6 +522,7 @@ deliberately carry no code, and have no page here.
 | [E5010](E5010.md) | `MISMATCH_ARCH_POINTER_SIZE` | YIL byte file was created for a <> bits target, mismatch current target arch <> bits |
 | [E5011](E5011.md) | `ALWAYS_OVERFLOW` | slice access always overflows, <> (len) <> <> (index) |
 | [E5012](E5012.md) | `NOGC_ALLOCATION` | a nogc function cannot allocate on the GC heap, the runtime call <> does |
+| [E5022](E5022.md) | `MISMATCH_YIL_VERSION` | the YIL byte file has the version <> instead of <> |
 
 ## Retired
 
