@@ -34,7 +34,7 @@
     },
     {
         "code": "E2009",
-        "message": "read fn, but expected {}, ,}\nwhen reading template symbol",
+        "message": "read fn, but expected {,, }}\nwhen reading template symbol",
         "range": {
             "end": {
                 "character": 10,
