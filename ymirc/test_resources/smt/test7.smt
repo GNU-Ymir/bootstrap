@@ -1,8 +1,9 @@
-; 848a8af28d6ba1ce488e97a26b592551e2f3498c85696e3ba94d205ce0ff924e
+; 178b3b40e54276e124e837498e55abf409092766cb36e4d66cad2d3e25af3b04
 (set-option :produce-models true)
 (set-logic QF_NIA)
 (declare-const i0 Int)
 (assert (and (<= 0 i0) (<= i0 18446744073709551615)))
+(assert (<= i0 9223372036854775807))
 (define-fun d1 () Int (div i0 2))
 (declare-const i2 Int)
 (assert (and (<= 0 i2) (<= i2 18446744073709551615)))

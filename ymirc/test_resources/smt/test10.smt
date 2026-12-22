@@ -1,10 +1,11 @@
-; c0ed14a6c0e4149786114ce0e0d9c9ca9bba5ed833fb4849976719e187a4d221
+; cb10291d60d70351b28fd3a41871cff3a04ece869b2c533e6c61079f70ba7358
 (set-option :produce-models true)
 (set-logic QF_NIA)
 (declare-const i0 Int)
 (assert (and (<= 0 i0) (<= i0 18446744073709551615)))
 (declare-const i1 Int)
 (assert (and (<= 0 i1) (<= i1 18446744073709551615)))
+(assert (<= i1 9223372036854775807))
 (define-fun d2 () Int (ite (< i0 i1) 1 0))
 (define-fun d3 () Bool (and true (not (= d2 0))))
 (define-fun d4 () Int (mod (* i0 2) 18446744073709551616))
