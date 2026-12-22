@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 and compiled by `brokkr`, in the package `ymirc/`. It parses Ymir source, performs semantic
 validation, and lowers the result to an intermediate language (YIL). This repository also holds `brokkr/`, the compiler
 lowering that YIL through LLVM (its own `brokkr/CLAUDE.md`), and `midgard/`, the standard library
-(`midgard/CLAUDE.md`), released together as one .deb, and `ymirfmt/`, the formatter library; see `README.md` for the targets and the
+(`midgard/CLAUDE.md`), released together as one .deb, and `ymirfmt/`, the formatter, a library and its command line; see `README.md` for the targets and the
 three stages a release is built in.
 
 ## Issue tracking (Plane)
@@ -93,6 +93,8 @@ artifacts in its own folder.
 - `gyllir test ymirfmt.ymirfmt` → builds and runs `ymirfmt/ymirfmt.test`. `gyllir test ymirfmt` also
   builds and runs the tests of `ymirc`, its path target. A case is `ymirfmt/test_resources/format/<name>.yr`
   and its canonical form `<name>.fmt`, listed in `CASES` of `ymirfmt/test/format.yr`.
+- `gyllir build ymirfmt.cli` → `ymirfmt/bin/ymirfmt`, the command line, of the sources `ymirfmt/cli/src/`;
+  `gyllir test ymirfmt.cli` → its tests, `ymirfmt/cli/test/`, run as `ymirfmt/bin/ymirfmt.test`.
 - `gyllir build --release` / `gyllir test --release` for release-mode builds.
 
 ### Measuring allocation
