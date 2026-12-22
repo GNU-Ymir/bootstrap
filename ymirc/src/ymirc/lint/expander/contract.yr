@@ -39,6 +39,7 @@ use ymirc::errors;
 use ymirc::global::{core_, state};
 use ymirc::lexing::{keys, word};
 use ymirc::lint::{lowering::_, lowering::nogc, node::_};
+use ymirc::lint::optimizer::copyprop;
 use ymirc::semantic::generator::{_, value::_, value::literal};
 use ymirc::semantic::generator::type::native;
 use ymirc::utils::format;
@@ -58,6 +59,8 @@ def CHECKED_SUFFIX = "_requires";
  * before each of its calls, the arguments in place of the parameters, and assumptions on its
  * entry. Those of the other functions are checked on their entry. The ensures clauses are
  * obligations before the returns of a frame, and assumptions after each call of it.
+ *
+ * A clause whose condition is a conjunction is expanded as one clause per operand.
  * */
 pub mod ContractExpander {
 
@@ -116,15 +119,17 @@ pub mod ContractExpander {
      *   - errors:   the allocations on the GC heap the contract makes, appended those of the condition
      */
     pub fn finalizeCheck(dmut context: &Expander, frameLoc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg]) {
-        let loc = clause.test.loc;
-        let test = ContractExpander::finalizeTest(alias context, frameLoc, clause, ref list, ref errors);
+        for c in conjunctsOf(clause) {
+            let loc = c.test.loc;
+            let test = ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors);
 
-        let holds = copy YILLabel(loc, "holds"s8, context:.generateLblId());
-        let violated = copy YILLabel(loc, "violated"s8, context:.generateLblId());
-        list:.append(copy YILCondJmp(loc, test, holds, violated));
-        list:.append(violated);
-        list:.append(copy YILCall(loc, ContractExpander::finalizeViolation(alias context, callee, clause, ref list)));
-        list:.append(holds);
+            let holds = copy YILLabel(loc, "holds"s8, context:.generateLblId());
+            let violated = copy YILLabel(loc, "violated"s8, context:.generateLblId());
+            list:.append(copy YILCondJmp(loc, test, holds, violated));
+            list:.append(violated);
+            list:.append(copy YILCall(loc, ContractExpander::finalizeViolation(alias context, callee, c, ref list)));
+            list:.append(holds);
+        }
     }
 
     /**
@@ -141,9 +146,11 @@ pub mod ContractExpander {
      *   - kind:     what the obligation stands for
      */
     pub fn finalizeObligation(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg], kind: ObligationKind = ObligationKind::CLAUSE) {
-        let test = ContractExpander::finalizeTest(alias context, frameLoc, clause, ref list, ref errors);
-        let violation = ContractExpander::finalizeViolation(alias context, callee, clause, ref list);
-        list:.append(copy YILObligation(loc, test, violation, callee, clause.text, kind-> kind, clauseLoc-> clause.test.loc));
+        for c in conjunctsOf(clause) {
+            let test = ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors);
+            let violation = ContractExpander::finalizeViolation(alias context, callee, c, ref list);
+            list:.append(copy YILObligation(loc, test, violation, callee, c.text, kind-> kind, clauseLoc-> c.test.loc));
+        }
     }
 
     /**
@@ -214,9 +221,9 @@ pub mod ContractExpander {
 
     /**
      * Expand the assumption of a clause, a fact for the optimizer that costs nothing at run
-     * time. A condition calling a function, or branching, is left out: its evaluation would stay
-     * in the frame once the assumption is removed. With `marked`, an assumption whose test is
-     * true stands for it.
+     * time. A condition calling a function, or branching other than by a disjunction, is left
+     * out: its evaluation would stay in the frame once the assumption is removed. With `marked`,
+     * an assumption whose test is true stands for it.
      *
      * @params:
      *   - context:  the expansion context
@@ -229,20 +236,77 @@ pub mod ContractExpander {
      *   - marked:   true iif a clause left out is marked
      */
     pub fn finalizeAssumption(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg], marked: bool = false) {
-        let mark = list.getMark();
-        let destroys = list.getToDestroyVars().len;
+        for c in conjunctsOf(clause) {
+            let mark = list.getMark();
+            let destroys = list.getToDestroyVars().len;
 
-        context:.enterBlock();
-        let test = ContractExpander::finalizeTest(alias context, frameLoc, clause, ref list, ref errors);
-        context:.exitBlock();
+            context:.enterBlock();
+            let test = if let Ok(d) = ContractExpander::finalizeDisjunction(alias context, c.test, ref list) { d } else {
+                ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors)
+            };
+            context:.exitBlock();
 
-        if (isStraight(list.getInstrsFrom(mark)) && !hasCall(test)) {
-            list:.append(copy YILAssume(loc, test, callee, clause.text));
-            return;
+            if (isStraight(list.getInstrsFrom(mark)) && !hasCall(test)) {
+                list:.append(copy YILAssume(loc, test, callee, c.text));
+                continue;
+            }
+
+            if (list.getToDestroyVars().len == destroys) list:.truncate(mark);
+            if marked list:.append(copy YILAssume(loc, copy YILIntValue(loc, YIL_UINT_8, 1us), callee, c.text));
+        }
+    }
+
+    /**
+     * Expand a disjunction as a value, evaluating its operands without branching.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - test:    the condition
+     *   - list:    the statement list to append the operands to, left as it is if there is no value
+     * @returns: the value, none if the condition is no disjunction, or if evaluating every operand calls, branches or may trap
+     */
+    fn finalizeDisjunction(dmut context: &Expander, test: &Value, ref mut list: StmtList)-> (&YILValue)? {
+        if let b: &LogicalBoolOperatorValue = test {
+            let mut operands = StmtList();
+            if let Ok(v) = ContractExpander::finalizeOperand(alias context, b, ref operands) {
+                list:.append(operands);
+                return v?;
+            }
         }
 
-        if (list.getToDestroyVars().len == destroys) list:.truncate(mark);
-        if marked list:.append(copy YILAssume(loc, copy YILIntValue(loc, YIL_UINT_8, 1us), callee, clause.text));
+        none
+    }
+
+    /**
+     * @params:
+     *   - context: the expansion context
+     *   - test:    a condition, or an operand of one
+     *   - list:    the statement list to append its evaluation to
+     * @returns: the value of the condition, none if evaluating it calls, branches or may trap
+     */
+    fn finalizeOperand(dmut context: &Expander, test: &Value, ref mut list: StmtList)-> (&YILValue)? {
+        if let b: &LogicalBoolOperatorValue = test {
+            if let Ok(l) = ContractExpander::finalizeOperand(alias context, b.left, ref list) {
+                if let Ok(r) = ContractExpander::finalizeOperand(alias context, b.right, ref list) {
+                    return (copy YILBinaryValue(b.loc, YIL_UINT_8, b.op, l, r))?;
+                }
+            }
+
+            return none;
+        }
+
+        let mark = list.getMark();
+        let v = ValueExpander::finalize(alias context, test, ref list, asLeft-> false);
+        if (!copyprop::isMovable(v)) return none;
+        for i in list.getInstrsFrom(mark) {
+            match i {
+                _: &YILVarDecl => {}
+                a: &YILAffect => { if (!copyprop::isMovable(a.right)) return none; }
+                _ => { return none; }
+            }
+        }
+
+        v?
     }
 
     /**
@@ -478,4 +542,18 @@ fn isStraight(instrs: [&YILInstr])-> bool {
     }
 
     true
+}
+
+/**
+ * @returns: a clause per operand of the conjunction the condition of the clause is, the clause itself if it is none
+ */
+fn conjunctsOf(clause: ContractClause)-> [ContractClause] {
+    if let b: &LogicalBoolOperatorValue = clause.test {
+        if (b.op == BinaryOperators::DAND) {
+            return conjunctsOf(ContractClause(b.left, clause.text, result-> clause.result))
+                ~ conjunctsOf(ContractClause(b.right, clause.text, result-> clause.result));
+        }
+    }
+
+    copy [clause]
 }
