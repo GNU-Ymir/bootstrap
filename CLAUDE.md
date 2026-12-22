@@ -168,7 +168,7 @@ at once (`test_resources/syntax_recovery/`).
 `withProofs-> dir` applies the proofs of `dir`, the `<hash>.proof` files `gyllir verify` writes,
 to the exported YIL of the case written into a YIL file and read back, as a backend reads it
 (`SmtProver::applyProofs`): the goals they prove removed, the
-values failing an obligation thrown as the error of the case, and a refuted bounds check kept. The proofs of
+values failing an obligation for certain thrown as the error of the case, and any other refuted goal kept. The proofs of
 `test_resources/smt/proofs/` are answers of z3 to the queries of the `.smt` goldens, named by
 their hash, so a change of a query is a new hash and leaves its proof behind: write the proof
 again from the answer of a solver to the new query.
@@ -381,8 +381,9 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    through the files of a directory, for `gyllir verify`: `brokkr -fsmt-queries <dir>` writes the
    query of each, `<hash>.smt2`, built from the exported YIL, the build tool runs the solver and
    writes its answer as `<hash>.proof`, and `brokkr -fproofs <dir> -fyil <out>` rewrites the YIL
-   files without the goals the proofs prove, the values failing an obligation reported as an
-   error; a refuted bounds check keeps its run-time check.
+   files without the goals the proofs prove. The values failing an obligation are an error when
+   they are certain (`SmtQuery.isCertain`: no loop, call, memory read or clause left out decides
+   the goal); any other refuted goal keeps its run-time check.
    `FrameEncoder` encodes a goal in SSA over the control flow graph, cut at the heads of the
    loops, in a theory of `SmtTheory`: bounded integers by default, bitvectors with
    `-fsmt-bitvectors`.
