@@ -1,0 +1,244 @@
+/*
+ * Declares SmtProver, the hand-off of the goals the zones leave undecided to a solver, through the queries it writes and the proofs it reads back.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::smt::prover
+ * @File: ymirc/lint/smt/prover.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-21
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+
+in prover;
+
+use ymirc::errors;
+use ymirc::lexing::word;
+use ymirc::lint::node::{_, global::_, instr::_};
+use ymirc::lint::optimizer::{bounds, goal};
+use ymirc::lint::smt::{encoder, model, proof};
+use ymirc::utils::format;
+
+use std::fs;
+
+/**
+ * Hands the goals of a module the zones leave undecided, obligations and bounds checks, to a
+ * solver through the files of a directory: the query of each goal it writes there, named by its
+ * hash, and the proof of each the build tool writes next to it once the solver answered.
+ * */
+pub mod SmtProver {
+
+    /**
+     * @params:
+     *    - nodes:  the symbols of a module
+     *    - theory: the theory the integers are written in
+     * @returns: the query of every goal the zones leave undecided, in the order of the frames and of their goals
+     * */
+    pub fn queries(nodes: [&YILSymbol], theory: &SmtTheory)-> [&SmtQuery] {
+        let mut res: [&SmtQuery] = [];
+        for n in nodes {
+            if let f: &YILFrame = n && bounds::hasDecidable(f.body) {
+                let dmut ck = copy bounds::Checker(f, onlyObligations-> true, explain-> true);
+                ck:.run();
+                for ord in ck.getUndecided() { res ~= [queryOf(ck, ord, theory)]; }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * Write the query of every goal the zones leave undecided into the directory, as
+     * `<hash>.smt2`, unless it already is.
+     *
+     * @params:
+     *    - nodes:  the symbols of a module
+     *    - dir:    the directory of the queries and the proofs
+     *    - theory: the theory the integers are written in
+     * @returns: the number of queries written
+     * @throws:
+     *    - FsError: if the directory cannot be created or a query cannot be written
+     * */
+    pub fn writeQueries(nodes: [&YILSymbol], dir: Path, theory: &SmtTheory)-> usize
+        throws FsError
+    {
+        if (!isDir(dir)) createDir(dir, recursive-> true);
+
+        let mut written = 0us;
+        for q in queries(nodes, theory) {
+            let path = dir.push(q.hash()).addExtension("smt2");
+            if (isFile(path)) continue;
+
+            let dmut file = File::create(path, write-> true);
+            file:.write(q.text);
+            file:.close();
+            written += 1us;
+        }
+
+        written
+    }
+
+    /**
+     * Remove the goals the proofs of the directory prove, and the ones the zones decide. The
+     * values failing an obligation are an error when the frame reaches it with them for certain
+     * (`SmtQuery.isCertain`), the obligation keeping its run-time check otherwise.
+     *
+     * @params:
+     *    - nodes:  the symbols of a module
+     *    - dir:    the directory of the queries and the proofs
+     *    - theory: the theory the integers are written in
+     *    - report: receives the goals neither proven nor refuted for certain, and the bounds checks refuted
+     * @returns: the symbols, their goals proven removed, a refuted bounds check keeping its run-time check
+     * @throws:
+     *    - ErrorMsg: the obligations the solver finds values failing for certain
+     * */
+    pub fn applyProofs(nodes: [&YILSymbol], dir: Path, theory: &SmtTheory, dmut report: &GoalReport)-> [&YILSymbol]
+        throws ErrorMsg
+    {
+        let mut res: [&YILSymbol] = [];
+        let mut errors: [&ErrorMsg] = [];
+        for n in nodes {
+            if let f: &YILFrame = n && bounds::hasDecidable(f.body) {
+                let dmut ck = copy bounds::Checker(f, onlyObligations-> true, explain-> true);
+                ck:.run();
+
+                let mut proven: [usize] = [];
+                for ord in ck.getUndecided() {
+                    let q = queryOf(ck, ord, theory);
+                    let mut values: ([&ErrorMsg])? = none;
+                    if let Ok(p) = readProof(dir, q.hash()) {
+                        if (p.isProven()) { proven ~= [ord]; continue; }
+                        if (p.isRefuted() && q.isCertain) {
+                            values = counterValues(q, p)?;
+                            if let Ok(e) = counterexample(ck, ord, values ?? []) { errors ~= [e]; continue; }
+                        }
+                    }
+
+                    report:.insert(f, ck, ord, values);
+                }
+
+                res ~= [f.withBody(ck:.rewriteWith(proven))];
+            } else {
+                res ~= [n];
+            }
+        }
+
+        if (errors.len != 0us) {
+            throw copy ErrorMsg::list(errors);
+        }
+
+        res
+    }
+
+}
+
+/**
+ * @returns: the query of the goal of rank `ord` the checker left undecided, its integers written in the theory
+ * */
+fn queryOf(ck: &bounds::Checker, ord: usize, theory: &SmtTheory)-> &SmtQuery {
+    let dmut enc = copy FrameEncoder(ck.getGraph(), ck.getDefUse(), ord, ck.getZones(), theory);
+    enc:.encode()
+}
+
+/**
+ * @returns: the error of the obligation of rank `ord` the solver finds values failing, `values` as its notes, none for a bounds check
+ * */
+fn counterexample(ck: &bounds::Checker, ord: usize, values: [&ErrorMsg])-> (&ErrorMsg)? {
+    if let Ok(g) = ck.getGoal(ord) {
+        if let Ok(o) = g.obligation {
+            let msg = if (o.kind != ObligationKind::CLAUSE) {
+                format(SmtErrorMessage::INVARIANT_COUNTER, o.clause, o.place())
+            } else {
+                format(SmtErrorMessage::OBLIGATION_COUNTER, o.clause, o.callee)
+            };
+
+            let notes = values ~ bounds::clauseNotes(o, at-> sourced(o.clauseLoc));
+            return (copy ErrorMsg::fatal(sourced(o.loc), msg, notes-> notes))?;
+        }
+    }
+
+    none
+}
+
+/**
+ * @returns: the values of the inputs of the frame the solver fails the goal with, as notes
+ * */
+fn counterValues(q: &SmtQuery, p: &Proof)-> [&ErrorMsg] {
+    let m = copy SmtModel(p.model);
+    let mut notes: [&ErrorMsg] = [];
+    for i in q.inputs {
+        if let Ok(v) = m.render(i.0, i.2) {
+            notes ~= [copy ErrorMsg::note(EOF_WORD, format(SmtErrorMessage::COUNTER_VALUE, i.1, v))];
+        }
+    }
+
+    if (notes.len == 0us) notes = copy [copy ErrorMsg::note(EOF_WORD, format(SmtErrorMessage::COUNTER_NO_VALUE))];
+
+    notes
+}
+
+/**
+ * @returns: the location read back from a YIL file with the source it points into, so that its error shows the line, the location
+ * as it is when it carries its source already, or when the file cannot be read
+ * */
+pub fn sourced(loc: &Word)-> &Word {
+    if (loc.isEof || loc.fileContent.len != 0us || loc.line == 0u64 || loc.col == 0u64) return loc;
+
+    let dmut f = File::open(Path(loc.filename));
+    let content = f:.readAll();
+    let mut line = 1u64;
+    let mut lineSeek = 0us;
+    while (line < loc.line && lineSeek < content.len) {
+        if (content[lineSeek] == '\n') { line += 1u64; }
+        lineSeek += 1us;
+    }
+
+    let begin = lineSeek + cast!usize(loc.col) - 1us;
+    if (line != loc.line || begin >= content.len) return loc;
+
+    copy LocWord(str-> content[begin .. tokenEnd(content, begin)],
+                 filename-> loc.filename,
+                 fileContent-> content,
+                 loc.line,
+                 loc.col,
+                 seek-> begin + 1us,
+                 lineSeek-> lineSeek)
+} catch {
+    _ => loc
+}
+
+/**
+ * @returns: the end of the token of the source starting at `begin`, an identifier or a run of operator characters
+ * */
+fn tokenEnd(content: [c8], begin: usize)-> usize {
+    let isName = |c: c8| => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    let isBlank = |c: c8| => c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '(' || c == ')';
+    let name = isName(content[begin]);
+    let mut end = begin + 1us;
+    while (end < content.len && !isBlank(content[end]) && isName(content[end]) == name) {
+        end += 1us;
+    }
+
+    end
+}

@@ -1,0 +1,627 @@
+/*
+ * Declares ContractExpander, the expansion of the clauses of the contracts: the checks a frame
+ * makes, the obligations and the assumptions the optimizer decides over, at the entry and the
+ * returns of a frame and around a call, and the frame checking the requires clauses of a
+ * function whose address is taken.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::expander::contract
+ * @File: ymirc/lint/expander/contract.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-20
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in contract;
+
+use ymirc::errors;
+use ymirc::global::{core_, state};
+use ymirc::lexing::{keys, word};
+use ymirc::lint::{lowering::_, lowering::nogc, node::_};
+use ymirc::lint::expander::value::call;
+use ymirc::lint::optimizer::copyprop;
+use ymirc::semantic::symbol;
+use ymirc::semantic::generator::{_, value::_, value::literal};
+use ymirc::semantic::generator::type::native;
+use ymirc::utils::format;
+
+use std::io;
+
+/**
+ * The suffix of the name of the frame checking the requires clauses of a function before calling
+ * it, whose address is taken instead of the one of the function.
+ * */
+def CHECKED_SUFFIX = "_requires";
+
+/**
+ * The suffix of the name of the frame checking the requires clauses of a method before
+ * dispatching its call through the vtable of its receiver.
+ * */
+def DISPATCH_SUFFIX = "_requires_dispatch";
+
+/**
+ * Expands the clauses of the contracts.
+ *
+ * The requires clauses of a function whose contract is checked by its callers are obligations
+ * before each of its calls, the arguments in place of the parameters, and assumptions on its
+ * entry. Those of the other functions are checked on their entry. The ensures clauses are
+ * obligations before the returns of a frame, and assumptions after each call of it.
+ *
+ * A clause whose condition is a conjunction is expanded as one clause per operand.
+ * */
+pub mod ContractExpander {
+
+    /**
+     * Expand the condition of a clause.
+     *
+     * @params:
+     *   - context:  the expansion context
+     *   - frameLoc: the location of the frame holding the contract, where an allocation the condition makes is reported
+     *   - clause:   the clause
+     *   - list:     the statement list to append the condition to
+     *   - errors:   the allocations on the GC heap the contract makes, appended those of the condition
+     * @returns: the condition
+     */
+    pub fn finalizeTest(dmut context: &Expander, frameLoc: &Word, clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg])-> &YILValue {
+        let mark = list.getMark();
+        let test = ValueExpander::finalize(alias context, clause.test, ref list, asLeft-> false);
+        errors ~= findContractAllocations(frameLoc, list.getInstrsFrom(mark));
+
+        test
+    }
+
+    /**
+     * @params:
+     *   - context: the expansion context
+     *   - callee:  the path of the function whose contract holds the clause
+     *   - clause:  the clause
+     *   - list:    the statement list to append the names the violation reports to
+     * @returns: the call to the runtime panicking on the violation of the clause, naming it and its location
+     */
+    pub fn finalizeViolation(dmut context: &Expander, callee: [c8], clause: ContractClause, ref mut list: StmtList)-> &YILValue {
+        let loc = clause.test.loc;
+        let mut params: [&YILValue] = [];
+        for str in [state::relativePath(loc.filename), callee, clause.text] {
+            let strValue = ValueExpander::finalize(alias context, copy StringValue(loc, str), ref list, asLeft-> false);
+            let ptrType = if let t: &YILTuple = strValue.type { t.inners[1] } else { panic; };
+            let ptr = if let t: &YILTupleValue = strValue { t.values[1] } else { panic; };
+            let (ptrVar, _) = ValueExpander::createVarForBlock(alias context, loc, NONE_TYPE, ptrType, ref list, withValue-> ptr);
+            params ~= [ptrVar];
+        }
+
+        let line = copy YILIntValue(loc, YIL_UINT_32, cast!usize(loc.line));
+        copy YILNameCallValue(loc, YIL_VOID, YRuntimeFuncs::CONTRACT_VIOLATION, copy [params[0], params[1], line, params[2]])
+    }
+
+    /**
+     * Expand the check of a clause: the runtime panics, naming the clause, when its condition
+     * does not hold.
+     *
+     * @params:
+     *   - context:  the expansion context
+     *   - frameLoc: the location of the frame holding the contract
+     *   - callee:   the path of the function whose contract holds the clause
+     *   - clause:   the clause checked
+     *   - list:     the statement list to append the check to
+     *   - errors:   the allocations on the GC heap the contract makes, appended those of the condition
+     */
+    pub fn finalizeCheck(dmut context: &Expander, frameLoc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg]) {
+        for c in conjunctsOf(clause) {
+            let loc = c.test.loc;
+            let test = ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors);
+
+            let holds = copy YILLabel(loc, "holds"s8, context:.generateLblId());
+            let violated = copy YILLabel(loc, "violated"s8, context:.generateLblId());
+            list:.append(copy YILCondJmp(loc, test, holds, violated));
+            list:.append(violated);
+            list:.append(copy YILCall(loc, ContractExpander::finalizeViolation(alias context, callee, c, ref list)));
+            list:.append(holds);
+        }
+    }
+
+    /**
+     * Expand the obligation of a clause, which the optimizer decides, or checks at run time.
+     *
+     * @params:
+     *   - context:  the expansion context
+     *   - frameLoc: the location of the frame holding the contract
+     *   - loc:      the location of the obligation, the call or the clause
+     *   - callee:   the path of the function whose contract holds the clause
+     *   - clause:   the clause
+     *   - list:     the statement list to append the obligation to
+     *   - errors:   the allocations on the GC heap the contract makes, appended those of the condition
+     *   - kind:     what the obligation stands for
+     */
+    pub fn finalizeObligation(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg], kind: ObligationKind = ObligationKind::CLAUSE) {
+        for c in conjunctsOf(clause) {
+            let test = ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors);
+            let violation = ContractExpander::finalizeViolation(alias context, callee, c, ref list);
+            list:.append(copy YILObligation(loc, test, violation, callee, c.text, kind-> kind, clauseLoc-> c.test.loc));
+        }
+    }
+
+    /**
+     * Expand the obligations of the invariant of a loop, on entering it or after one of its
+     * iterations, each condition evaluated anew in a scope of its own. The allocations on the GC heap its conditions make are recorded in the context
+     * on entering it, a contract allocating nothing.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - l:       the loop
+     *   - kind:    `INVARIANT_ENTRY` or `INVARIANT_KEPT`
+     *   - list:    the statement list to append the obligations to
+     */
+    pub fn finalizeInvariant(dmut context: &Expander, l: &LoopValue, kind: ObligationKind, ref mut list: StmtList) {
+        let callee = context.getCurrentFrameName();
+        let mut errors: [&ErrorMsg] = [];
+        for c in l.invariants {
+            context:.enterBlock();
+            ContractExpander::finalizeObligation(alias context, l.loc, c.test.loc, callee, c, ref list, ref errors, kind-> kind);
+            context:.exitBlock();
+        }
+
+        if (errors.len != 0us && kind == ObligationKind::INVARIANT_ENTRY) {
+            context:.insertContractError(copy ErrorMsg::fatal(l.loc, format(LoweringErrorMessage::INVARIANT_LOOP), notes-> errors));
+        }
+    }
+
+    /**
+     * Expand what the head of a loop knows of its invariant: the assumptions of its conditions,
+     * or the hole marking it with `-freport-obligations`.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - l:       the loop
+     *   - list:    the statement list to append the assumptions to
+     */
+    pub fn finalizeInvariantHead(dmut context: &Expander, l: &LoopValue, ref mut list: StmtList) {
+        let callee = context.getCurrentFrameName();
+        let hole = l.invariantHole;
+        if (!hole.isEof && state::isObligationReportActive()) {
+            let test = copy YILIntValue(hole, YIL_UINT_8, 1us);
+            list:.append(copy YILAssume(hole, test, callee, format("% %", ContractKeys::INVARIANT, Keys::NONE), hole-> hole));
+        }
+
+        let mut errors: [&ErrorMsg] = [];
+        for c in l.invariants {
+            ContractExpander::finalizeAssumption(alias context, l.loc, c.test.loc, callee, c, ref list, ref errors);
+        }
+    }
+
+    /**
+     * Mark with `-freport-obligations` the result a hole `ensures none` says nothing of: on the
+     * return of the frame holding the hole, or after a call of it.
+     *
+     * @params:
+     *   - loc:    the location of the call, or of the hole for the frame holding it
+     *   - result: the result of the frame or of the call, unit if it returns nothing
+     *   - callee: the path of the function whose contract holds the hole
+     *   - hole:   the location of the word `none` of the hole
+     *   - list:   the statement list to append the mark to
+     */
+    pub fn finalizeEnsuresHole(loc: &Word, result: &YILValue, callee: [c8], hole: &Word, ref mut list: StmtList) {
+        if (hole.isEof || !state::isObligationReportActive()) return;
+
+        let test = if (result of YILUnit) { copy YILIntValue(loc, YIL_UINT_8, 1us) } else { result };
+        list:.append(copy YILAssume(loc, test, callee, format("% %", ContractKeys::ENSURES, Keys::NONE), hole-> hole));
+    }
+
+    /**
+     * Expand the assumption of a clause, a fact for the optimizer that costs nothing at run
+     * time. A condition calling a function, or branching other than by a disjunction, is left
+     * out: its evaluation would stay in the frame once the assumption is removed. With `marked`,
+     * an assumption whose test is true stands for it.
+     *
+     * @params:
+     *   - context:  the expansion context
+     *   - frameLoc: the location of the frame holding the contract
+     *   - loc:      the location of the assumption, the call or the clause
+     *   - callee:   the path of the function whose contract holds the clause
+     *   - clause:   the clause
+     *   - list:     the statement list to append the assumption to
+     *   - errors:   the allocations on the GC heap the contract makes, appended those of the condition
+     *   - marked:   true iif a clause left out is marked
+     */
+    pub fn finalizeAssumption(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg], marked: bool = false) {
+        for c in conjunctsOf(clause) {
+            let mark = list.getMark();
+            let destroys = list.getToDestroyVars().len;
+
+            context:.enterBlock();
+            let test = if let Ok(d) = ContractExpander::finalizeDisjunction(alias context, c.test, ref list) { d } else {
+                ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors)
+            };
+            context:.exitBlock();
+
+            if (isStraight(list.getInstrsFrom(mark)) && !hasCall(test)) {
+                list:.append(copy YILAssume(loc, test, callee, c.text));
+                continue;
+            }
+
+            if (list.getToDestroyVars().len == destroys) list:.truncate(mark);
+            if marked list:.append(copy YILAssume(loc, copy YILIntValue(loc, YIL_UINT_8, 1us), callee, c.text));
+        }
+    }
+
+    /**
+     * Expand a disjunction as a value, evaluating its operands without branching.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - test:    the condition
+     *   - list:    the statement list to append the operands to, left as it is if there is no value
+     * @returns: the value, none if the condition is no disjunction, or if evaluating every operand calls, branches or may trap
+     */
+    fn finalizeDisjunction(dmut context: &Expander, test: &Value, ref mut list: StmtList)-> (&YILValue)? {
+        if let b: &LogicalBoolOperatorValue = test {
+            let mut operands = StmtList();
+            if let Ok(v) = ContractExpander::finalizeOperand(alias context, b, ref operands) {
+                list:.append(operands);
+                return v?;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @params:
+     *   - context: the expansion context
+     *   - test:    a condition, or an operand of one
+     *   - list:    the statement list to append its evaluation to
+     * @returns: the value of the condition, none if evaluating it calls, branches or may trap
+     */
+    fn finalizeOperand(dmut context: &Expander, test: &Value, ref mut list: StmtList)-> (&YILValue)? {
+        if let b: &LogicalBoolOperatorValue = test {
+            if let Ok(l) = ContractExpander::finalizeOperand(alias context, b.left, ref list) {
+                if let Ok(r) = ContractExpander::finalizeOperand(alias context, b.right, ref list) {
+                    return (copy YILBinaryValue(b.loc, YIL_UINT_8, b.op, l, r))?;
+                }
+            }
+
+            return none;
+        }
+
+        let mark = list.getMark();
+        let v = ValueExpander::finalize(alias context, test, ref list, asLeft-> false);
+        if (!copyprop::isMovable(v)) return none;
+        for i in list.getInstrsFrom(mark) {
+            match i {
+                _: &YILVarDecl => {}
+                a: &YILAffect => { if (!copyprop::isMovable(a.right)) return none; }
+                _ => { return none; }
+            }
+        }
+
+        v?
+    }
+
+    /**
+     * @returns: the path of the function a prototype calls, as its frame names itself
+     */
+    pub fn calleeName(proto: &PrototypeValue)-> [c8] {
+        let path = match proto.templateMapper {
+            Ok(x: _) => { proto.sym.path.withTemplates(x?) }
+            _ => { proto.sym.path }
+        };
+
+        path.toStr()
+    }
+
+    /**
+     * @returns: true iif a call of the prototype checks or assumes clauses of its contract, or
+     * marks the result its ensures clause says nothing of
+     */
+    pub fn appliesTo(proto: &PrototypeValue)-> bool {
+        ContractExpander::verifyContract(proto);
+        proto.contract.byCallers || ContractExpander::assumesEnsures(proto) || ContractExpander::marksHole(proto.contract)
+    }
+
+    /**
+     * Panic if the frame of the prototype assumes the requires clauses its declaration writes
+     * while the prototype does not hold them, its calls thus checking nothing.
+     */
+    fn verifyContract(proto: &PrototypeValue) {
+        if proto !of MethodPrototypeValue || proto of UnionMethodPrototypeValue || proto.contract.requires.len != 0us return;
+
+        let written = match proto.sym {
+            f: &FunctionSymbol => { f.decl.contract.requires.len }
+            c: &CtorSymbol => { c.decl.contract.requires.len }
+            _ => { 0us }
+        };
+
+        if written != 0us {
+            eprintln("internal contract expansion error: ", proto, " is used without its contract");
+            panic;
+        }
+    }
+
+    /**
+     * @returns: the parameters of the frame of the prototype its clauses read, its receiver first
+     */
+    fn paramsOf(proto: &PrototypeValue)-> [&ProtoVarDeclValue] {
+        if let Ok(r) = proto.contract.receiver return copy [r] ~ proto.params;
+        proto.params
+    }
+
+    /**
+     * @returns: true iif the result the hole `ensures none` of the contract says nothing of is
+     * marked, with `-freport-obligations`
+     */
+    pub fn marksHole(contract: FrameContract)-> bool {
+        !contract.ensuresHole.isEof && state::isObligationReportActive()
+    }
+
+    /**
+     * @returns: true iif the clauses the prototype ensures hold after a call of it, read through
+     * its arguments: a parameter passed by value the callee may modify, or destroys, is read as
+     * the argument passed, which it no longer is
+     */
+    pub fn assumesEnsures(proto: &PrototypeValue)-> bool {
+        if proto.contract.ensures.len == 0us return false;
+        for p in proto.params {
+            if p.isLazy return false;
+            if !p.isReference && (p.isMutable || p.type.isMovable) return false;
+        }
+
+        true
+    }
+
+    /**
+     * Expand what a call of a function with a contract makes before entering it: the arguments
+     * held in variables, read by the clauses in place of the parameters, the values `old`
+     * captures, and the obligations of the requires clauses. Enters a scope `afterCall` exits.
+     * The clauses of a method or a constructor read its receiver, the first argument.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - loc:     the location of the call
+     *   - proto:   the prototype called, cf. `appliesTo`
+     *   - args:    the arguments, already expanded
+     *   - list:    the statement list to append the instructions to
+     * @returns: the arguments to pass to the call
+     */
+    pub fn beforeCall(dmut context: &Expander, loc: &Word, proto: &PrototypeValue, args: [&YILValue], ref mut list: StmtList)-> [&YILValue] {
+        let params = ContractExpander::paramsOf(proto);
+        if args.len < params.len {
+            eprintln("internal contract expansion error: ", params.len, " parameters for ", args.len, " arguments");
+            panic;
+        }
+
+        let mut res: [&YILValue] = [];
+        for i, a in args {
+            if a of YILIntValue || i >= params.len || (params[i].isSelf && ContractExpander::isVarAddress(a)) {
+                res ~= [a];
+            } else {
+                let (v, _) = ValueExpander::createVarForBlock(alias context, loc, NONE_TYPE, a.type, ref list, withValue-> a);
+                res ~= [v];
+            }
+        }
+
+        context:.enterBlock();
+        for i, p in params if !p.isLazy {
+            if let addr: &YILAddrValue = res[i] && p.isReference {
+                context:.registerVariable(p.uniqId, addr.value);
+            } else if p.isReference {
+                context:.registerVariable(p.uniqId, copy YILUnrefValue(loc, context:.finalizeType(p.type), res[i]));
+            } else if p.isSelf {
+                let type = context:.finalizeType(p.type);
+                context:.registerVariable(p.uniqId, if res[i].type == type { res[i] } else { copy YILCastValue(loc, type, res[i]) });
+            } else {
+                context:.registerVariable(p.uniqId, res[i]);
+            }
+        }
+
+        let callee = ContractExpander::calleeName(proto);
+        let mut errors: [&ErrorMsg] = [];
+        if proto.contract.byCallers {
+            for r in proto.contract.requires {
+                ContractExpander::finalizeObligation(alias context, loc, loc, callee, r, ref list, ref errors);
+            }
+        }
+
+        let mut assumes = ContractExpander::assumesEnsures(proto);
+        if assumes {
+            let mark = list.getMark();
+            for o in proto.contract.olds {
+                ValueExpander::finalize(alias context, o, ref list, asLeft-> false);
+            }
+
+            assumes = isStraight(list.getInstrsFrom(mark));
+        }
+
+        context:.enterCallContract(assumes);
+        res
+    }
+
+    /**
+     * Expand what a call of a function with a contract makes once it returned normally: the
+     * assumptions of the ensures clauses, the result read in place of the name they give it, or
+     * the mark of a hole. Exits the scope `beforeCall` entered.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - loc:     the location of the call
+     *   - proto:   the prototype called
+     *   - result:  the result of the call, unit if it returns nothing
+     *   - list:    the statement list to append the assumptions to
+     *   - ofCtor:  the call built `result`, the receiver its clauses read
+     */
+    pub fn afterCall(dmut context: &Expander, loc: &Word, proto: &PrototypeValue, result: &YILValue, ref mut list: StmtList, ofCtor: bool = false) {
+        if context:.exitCallContract() {
+            if let Ok(r) = proto.contract.receiver && (ofCtor && result !of YILUnit) {
+                context:.registerVariable(r.uniqId, result);
+            }
+
+            let callee = ContractExpander::calleeName(proto);
+            let mut errors: [&ErrorMsg] = [];
+            for e in proto.contract.ensures {
+                if let Ok(r) = e.result {
+                    if (result of YILUnit) continue;
+                    context:.registerVariable(r.uniqId, result);
+                }
+
+                ContractExpander::finalizeAssumption(alias context, loc, loc, callee, e, ref list, ref errors);
+            }
+        }
+
+        ContractExpander::finalizeEnsuresHole(loc, result, ContractExpander::calleeName(proto), proto.contract.ensuresHole, ref list);
+        context:.exitBlock();
+    }
+
+    /**
+     * @params:
+     *   - context: the expansion context
+     *   - proto:   a function whose address is taken
+     *   - slot:    the index in the vtable of the slot a method is called through, none if it is called directly
+     * @returns: the name of the frame the address is the one of: the function itself, or the
+     * frame checking its requires clauses before calling it when its callers check them, a call
+     * through the address checking nothing
+     */
+    pub fn addressOf(dmut context: &Expander, proto: &PrototypeValue, slot: (usize)? = none)-> [c8] {
+        ContractExpander::verifyContract(proto);
+        let name = Mangler::mangle(proto);
+        if !proto.contract.byCallers return name;
+
+        let checked = name ~ (if slot.hasValue { DISPATCH_SUFFIX } else { CHECKED_SUFFIX });
+        ContractExpander::finalizeCheckedFrame(alias context, proto, name, checked, slot);
+
+        checked
+    }
+
+    /**
+     * Insert the weak frame checking the requires clauses of a function before calling it.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - proto:   the function
+     *   - name:    the name of its frame
+     *   - checked: the name of the frame inserted
+     *   - slot:    the index in the vtable of the slot to call, none to call the frame itself
+     */
+    fn finalizeCheckedFrame(dmut context: &Expander, proto: &PrototypeValue, name: [c8], checked: [c8], slot: (usize)?) {
+        let loc = proto.loc;
+        let bases = context:.suspendScopes();
+        let mut list = StmtList();
+
+        context:.enterSymbol();
+        context:.enterFrame(checked);
+        context:.enterBlock();
+
+        let mut decls: [&YILVarDecl] = [];
+        let mut args: [&YILValue] = [];
+        for p in ContractExpander::paramsOf(proto) {
+            let varId = context:.generateVarId();
+            let type = context:.finalizeType(p.type);
+            let declType = if (p.isReference) { context.typeExpander:.finalizePointer(type) } else { type };
+            let vref = copy YILVar(p.loc, p.loc.str, declType, varId);
+
+            decls ~= [copy YILVarDecl(p.loc, p.loc.str, declType, varId)];
+            args ~= [vref];
+            if p.isReference {
+                context:.registerVariable(p.uniqId, copy YILUnrefValue(p.loc, type, vref));
+            } else {
+                context:.registerVariable(p.uniqId, vref);
+            }
+        }
+
+        let callee = ContractExpander::calleeName(proto);
+        let mut errors: [&ErrorMsg] = [];
+        for r in proto.contract.requires {
+            ContractExpander::finalizeCheck(alias context, loc, callee, r, ref list, ref errors);
+        }
+
+        let retType = context:.finalizeType(proto.retType);
+        let call: &YILValue = match slot {
+            Ok(index: _) => {
+                let fptr = CallExpander::createVtableAccess(alias context, loc, args[0us], index, ref list);
+                copy YILPtrCallValue(loc, retType, fptr, args)
+            }
+            _ => {
+                context:.registerTouchSym(name, proto.implLoc);
+                copy YILNameCallValue(loc, retType, name, args)
+            }
+        };
+
+        if retType of YILVoid {
+            list:.append(copy YILCall(loc, call));
+        } else {
+            list:.append(copy YILReturn(loc, call));
+        }
+
+        context:.exitBlock();
+        context:.exitFrame();
+        let touching = context:.exitSymbol();
+        context:.resumeScopes(bases);
+
+        context:.insertWeak(checked, copy YILFrame(loc,
+                                                   proto.implLoc,
+                                                   checked,
+                                                   decls,
+                                                   retType,
+                                                   body-> copy YILBlock(loc, list[]),
+                                                   isWeak-> true,
+                                                   refs-> touching));
+    }
+
+    /**
+     * @returns: true iif the value is the address of a variable, which reading it through leaves as it is
+     */
+    fn isVarAddress(v: &YILValue)-> bool {
+        if let a: &YILAddrValue = v return a.value of YILVar;
+        false
+    }
+
+}
+
+/**
+ * @returns: true iif the instructions only declare and assign variables, calling nothing
+ */
+fn isStraight(instrs: [&YILInstr])-> bool {
+    for i in instrs {
+        match i {
+            _: &YILVarDecl => {}
+            a: &YILAffect => {
+                if (hasCall(a.left) || hasCall(a.right)) return false;
+            }
+            _ => { return false; }
+        }
+    }
+
+    true
+}
+
+/**
+ * @returns: a clause per operand of the conjunction the condition of the clause is, the clause itself if it is none
+ */
+fn conjunctsOf(clause: ContractClause)-> [ContractClause] {
+    if let b: &LogicalBoolOperatorValue = clause.test {
+        if (b.op == BinaryOperators::DAND) {
+            return conjunctsOf(ContractClause(b.left, clause.text, result-> clause.result))
+                ~ conjunctsOf(ContractClause(b.right, clause.text, result-> clause.result));
+        }
+    }
+
+    copy [clause]
+}

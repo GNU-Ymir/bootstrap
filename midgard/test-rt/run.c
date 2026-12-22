@@ -57,6 +57,78 @@ uint8_t _yrt_next_parameter_set (void * closure, uint8_t (*func) (void *, void *
   return func (closure, out);
 }
 
+// The goals the interval test `test` reached on this thread, a hash table of their names and the
+// order they were reached in, the first `taken` ones already read by the launcher.
+typedef struct {
+  const char ** slots;
+  const char ** order;
+  size_t cap;
+  size_t len;
+  size_t taken;
+  uint64_t test;
+  int active;
+} goal_record_t;
+
+static __thread goal_record_t goals = { 0 };
+
+static void insert_goal_slot (const char * goal) {
+  size_t i = (((uintptr_t) goal) * 0x9E3779B97F4A7C15ull >> 20) & (goals.cap - 1);
+  while (goals.slots[i] != NULL) {
+    if (goals.slots[i] == goal) return;
+    i = (i + 1) & (goals.cap - 1);
+  }
+
+  goals.slots[i] = goal;
+  if (goals.order[goals.len] != goal) goals.order[goals.len] = goal;
+  goals.len += 1;
+}
+
+static void grow_goal_slots () {
+  size_t len = goals.len;
+  goals.cap = goals.cap == 0 ? 256 : goals.cap * 2;
+  free (goals.slots);
+  goals.slots = calloc (goals.cap, sizeof (char *));
+  goals.order = realloc (goals.order, goals.cap * sizeof (char *));
+  if (goals.slots == NULL || goals.order == NULL) abort ();
+
+  goals.len = 0;
+  for (size_t i = 0; i < len; i++) insert_goal_slot (goals.order[i]);
+}
+
+// Called before every goal a unittest build leaves to a run-time check, `goal` its name in static memory.
+void _yrt_unittest_reach_goal (const char * goal) {
+  if (!goals.active) return;
+  if (goals.len * 2 >= goals.cap) grow_goal_slots ();
+  insert_goal_slot (goal);
+}
+
+// Record the goals this thread reaches from now on for the test number `test`, never 0.
+void _yrt_unittest_begin_goals (uint64_t test) {
+  if (goals.test != test) {
+    if (goals.cap != 0) memset (goals.slots, 0, goals.cap * sizeof (char *));
+    goals.len = 0;
+    goals.taken = 0;
+    goals.test = test;
+  }
+
+  goals.active = 1;
+}
+
+void _yrt_unittest_end_goals () {
+  goals.active = 0;
+}
+
+// The next goal of the current test not read yet, of length 0 when there is none.
+_yrt_slice_t _yrt_unittest_next_goal () {
+  _yrt_slice_t res = { 0 };
+  if (goals.taken < goals.len) {
+    res.data = (void *) goals.order[goals.taken++];
+    res.len = strlen (res.data);
+  }
+
+  return res;
+}
+
 #if !defined (__wasi__)
 static void terminate_on_signal (int sig) {
   signal (sig, SIG_DFL);

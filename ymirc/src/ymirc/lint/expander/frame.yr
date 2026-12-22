@@ -45,12 +45,14 @@
 
 in frame;
 
+use ymirc::errors;
 use ymirc::global::{core_, state};
 use ymirc::lexing::{keys, word};
-use ymirc::lint::node::_;
+use ymirc::lint::{lowering::_, lowering::nogc, node::_};
 use ymirc::semantic::symbol;
 use ymirc::semantic::generator::_;
 use ymirc::semantic::generator::type::native;
+use ymirc::utils::format;
 
 use std::fs;
 
@@ -131,7 +133,7 @@ pub mod FrameExpander {
             }
         }
 
-        ValueExpander::finalize(alias context, frame.body, ref list, asLeft-> false);
+        FrameExpander::finalizeContractBody(alias context, frame, ref list);
         let mut body = if (list.hasDestroy) {
             copy YILTryFinally(frame.body.loc, list[], list.getToDestroy())
         } else {
@@ -172,6 +174,90 @@ pub mod FrameExpander {
         if (!frame.isWeak && !state::isUnittestActive() && frame.name.asStdPath().file() == Keys::MAIN) {
             FrameExpander::finalizeMainCall(alias context, frame.loc, name,
                                             isVoid-> (frame.retType of VoidType));
+        }
+    }
+
+    /**
+     * Expand the body of a frame, between the clauses of its contract: the requires clauses and
+     * the values `old` captures on entry, and the obligations of the ensures clauses before each
+     * normal return. The requires clauses are assumed when the callers check them, the ones left
+     * out marked, and checked otherwise. With ensures clauses, a return of the body stores the result and jumps to their
+     * obligations, as in an inline block, the frame returning the result once they hold, the
+     * hole `ensures none` marking the result there. The
+     * allocations on the GC heap the contract makes are recorded in the context, a contract
+     * allocating nothing.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - frame:   the frame, its parameters registered
+     *   - list:    the statement list of the frame
+     */
+    fn finalizeContractBody(dmut context: &Expander, frame: &FrameGenerator, ref mut list: StmtList) {
+        let contract = frame.contract;
+        let callee = context.getCurrentFrameName();
+        let mut errors: [&ErrorMsg] = [];
+        for r in contract.requires {
+            if contract.byCallers {
+                ContractExpander::finalizeAssumption(alias context, frame.loc, r.test.loc, callee, r, ref list, ref errors, marked-> true);
+            } else {
+                ContractExpander::finalizeCheck(alias context, frame.loc, callee, r, ref list, ref errors);
+            }
+        }
+
+        for o in contract.olds {
+            let mark = list.getMark();
+            ValueExpander::finalize(alias context, o, ref list, asLeft-> false);
+            errors ~= findContractAllocations(frame.loc, list.getInstrsFrom(mark));
+        }
+
+        if contract.ensures.len == 0us && !ContractExpander::marksHole(contract) {
+            FrameExpander::insertContractErrors(alias context, frame, errors);
+            ValueExpander::finalize(alias context, frame.body, ref list, asLeft-> false);
+            return;
+        }
+
+        let retType = context:.finalizeType(frame.retType);
+        let mut resultVar: &YILValue = YIL_UNIT_VALUE;
+        if (retType !of YILVoid) {
+            let (resultVar_, _) = ValueExpander::createVarForBlock(alias context, frame.loc, frame.retType, retType, ref list);
+            resultVar = resultVar_;
+        }
+
+        let endLabel = copy YILLabel(frame.loc, "ensures"s8, context:.generateLblId());
+        context:.enterInline(resultVar, endLabel);
+        ValueExpander::finalize(alias context, frame.body, ref list, asLeft-> false);
+        context:.exitInline();
+        list:.append(endLabel);
+
+        for e in contract.ensures {
+            if let Ok(r) = e.result {
+                context:.registerVariable(r.uniqId, resultVar);
+            }
+
+            ContractExpander::finalizeObligation(alias context, frame.loc, e.test.loc, callee, e, ref list, ref errors);
+        }
+
+        ContractExpander::finalizeEnsuresHole(contract.ensuresHole, resultVar, callee, contract.ensuresHole, ref list);
+
+        FrameExpander::insertContractErrors(alias context, frame, errors);
+
+        if (resultVar !of YILUnit) {
+            ValueExpander::transferDestroy(resultVar, ref list);
+            list:.append(copy YILReturn(frame.loc, resultVar));
+        }
+    }
+
+    /**
+     * Record in the context the allocations the contract of a frame makes, if any
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - frame:   the frame holding the contract
+     *   - errors:  the allocations its clauses and the values `old` captures make
+     */
+    fn insertContractErrors(dmut context: &Expander, frame: &FrameGenerator, errors: [&ErrorMsg]) {
+        if (errors.len != 0us) {
+            context:.insertContractError(copy ErrorMsg::fatal(frame.loc, format(LoweringErrorMessage::CONTRACT_FRAME), notes-> errors));
         }
     }
 

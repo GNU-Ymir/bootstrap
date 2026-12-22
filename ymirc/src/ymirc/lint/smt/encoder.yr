@@ -1,0 +1,941 @@
+/*
+ * Declares FrameEncoder, the encoding of a goal of a frame as a query satisfiable iif it can fail.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::smt::encoder
+ * @File: ymirc/lint/smt/encoder.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-21
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+
+in encoder;
+
+use ymirc::lexing::keys;
+use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
+use ymirc::lint::optimizer;
+use ymirc::lint::optimizer::{bounds, zone};
+use ymirc::lint::smt::{builder, term, theory};
+use ymirc::utils::{bigint, format};
+
+use std::algorithm::sorting;
+
+/**
+ * Encodes a goal of a frame, an obligation or a bounds check, as a query satisfiable iif the
+ * obligation can be false or the check can panic.
+ *
+ * The graph is cut at the heads of its loops: the variables a loop writes take there a value
+ * nothing constrains, bound by what the zones know there, and its invariant is the assumption
+ * standing at its head. Every other
+ * integer is followed in SSA, a path reaching an instruction through the conditions of the jumps
+ * it takes and the assumptions and the obligations it passes. A value the encoding does not
+ * follow (memory, a global, a variable whose address escaped, the result of a call) is a value
+ * nothing constrains.
+ * */
+pub class FrameEncoder {
+
+    // The control flow graph of the frame
+    let _graph: &CFG;
+
+    // What every instruction of the frame reads and writes
+    let _du: &DefUse;
+
+    // The rank of the goal
+    let _goal: usize;
+
+    // The difference bounds the zones know on entering every block, by block
+    let _zones: [usize => &Zone];
+
+    // The theory the integers are written in
+    let _theory: &SmtTheory;
+
+    // The writer of the query
+    let dmut _out: &SmtBuilder = copy SmtBuilder();
+
+    // The blocks, in the order they are encoded
+    let mut _order: [&BasicBlock] = [];
+
+    // The rank of every block in `_order`, by block
+    let mut _rank: [usize => mut usize] = copy [];
+
+    // The blocks a path enters again
+    let mut _heads: [usize => mut ()] = copy [];
+
+    // The blocks a path to the goal goes through
+    let mut _relevant: [usize => mut ()] = copy [];
+
+    // The variables whose address escaped, never followed
+    let mut _escaped: [usize => mut ()] = copy [];
+
+    // The name of every variable followed, by key
+    let mut _names: [[c8] => mut [c8]] = copy [];
+
+    // The type of every location followed, by key
+    let mut _types: [[c8] => mut &YILType] = copy [];
+
+    // The largest value of every location holding the length of a slice, by key
+    let mut _lengths: [[c8] => mut &BigInt] = copy [];
+
+    // The input of every location read before it is written, by key
+    let mut _inputs: [[c8] => mut [c8]] = copy [];
+
+    // The term of every location in the block being encoded, by key
+    let mut _terms: [[c8] => mut [c8]] = copy [];
+
+    // The variables a read of takes a value nothing constrains, unless a term follows it
+    let mut _havoc: [usize => mut ()] = copy [];
+
+    // True iif every variable is read as a value nothing constrains, unless a term follows it
+    let mut _havocAll: bool = false;
+
+    // The condition of reaching the instruction being encoded
+    let mut _path: [c8] = "true";
+
+    // The condition of the last conditional jump, and its term
+    let mut _jump: ((&YILValue, [c8]))? = none;
+
+    // `_terms`, `_havoc` and `_havocAll` leaving every block, by block
+    let mut _outTerms: [usize => mut [[c8] => mut [c8]]] = copy [];
+    let mut _outHavoc: [usize => mut [usize => mut ()]] = copy [];
+    let mut _outAll: [usize => mut bool] = copy [];
+
+    // The condition of reaching every block, by block
+    let mut _reach: [usize => mut [c8]] = copy [];
+
+    // The edges leaving every block: the block entered, the condition of taking it, and whether it is a normal one
+    let mut _edges: [usize => mut [(usize, [c8], bool)]] = copy [];
+
+    // The conditions of failing the goal, one per copy of it
+    let mut _violations: [[c8]] = [];
+
+    // False once a path to the goal goes through what the encoding does not follow: a loop, a
+    // call, an exception or a clause left out
+    let mut _isExact: bool = true;
+
+    /**
+     * @params:
+     *    - graph:      the control flow graph of the frame
+     *    - du:         what every instruction of the frame reads and writes
+     *    - goal:       the rank of the goal, an obligation or a bounds check
+     *    - zones:      the difference bounds the zones know on entering every block, by block
+     *    - theory:     the theory the integers are written in
+     * */
+    pub self (graph: &CFG, du: &DefUse, goal: usize, zones: [usize => &Zone], theory: &SmtTheory)
+        with _graph = graph
+        , _du = du
+        , _goal = goal
+        , _zones = zones
+        , _theory = theory
+    {}
+
+    /**
+     * @returns: the query satisfiable iif the goal can fail
+     * */
+    pub fn encode(mut self)-> &SmtQuery {
+        self:.prepare();
+        for b in self._order {
+            if (b.getUid() in self._relevant) self:.encodeBlock(b);
+        }
+
+        let goal = anyOf(self._violations);
+        self._out:.require(goal);
+        self._out.finish(self._theory.logic(), self._isExact && self._out.isKnown(goal))
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ============================          GRAPH          ===========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Order the blocks as the zones sweep them, find the heads of the loops and the blocks a path
+     * to a copy of the goal goes through.
+     * */
+    fn prepare(mut self) {
+        let graph = self._graph;
+        let mut order = graph.reversePostOrder();
+        let mut seen: [usize => mut ()] = copy [];
+        for b in order { seen[b.getUid()] = (); }
+        for b in graph.deadBlocks() { seen[b.getUid()] = (); }
+        for b in graph.getBlocks() {
+            if (b.getUid() !in seen) order ~= [b];
+        }
+
+        self._order = order;
+        let mut byUid: [usize => mut &BasicBlock] = copy [];
+        for i, b in order {
+            self._rank[b.getUid()] = i;
+            byUid[b.getUid()] = b;
+        }
+
+        for i, b in order {
+            for p in b.getPrevious() {
+                if let Ok(r) = self._rank[(p.0).getUid()] {
+                    if (r >= i) self._heads[b.getUid()] = ();
+                }
+            }
+        }
+
+        for id in self._du.getEscaped() { self._escaped[id] = (); }
+
+        let mut todo: [usize] = [];
+        for b in order {
+            for o in b.getOrds() {
+                if (o == self._goal) { todo ~= [b.getUid()]; break; }
+            }
+        }
+
+        while todo.len != 0us {
+            let cur = todo[$ - 1us];
+            todo = todo[0us .. $ - 1us];
+            if (cur in self._relevant) continue;
+
+            self._relevant[cur] = ();
+            if let Ok(b) = byUid[cur] {
+                for p in b.getPrevious() {
+                    let pid = (p.0).getUid();
+                    if (self.isForward(pid, cur)) todo ~= [pid];
+                }
+            }
+        }
+
+        for h, _ in self._heads { if (h in self._relevant) self._isExact = false; }
+    }
+
+    /**
+     * @returns: true iif the edge from the block `from` to the block `to` goes forward, the edges going back to the head of a loop cut
+     * */
+    fn isForward(self, from: usize, to: usize)-> bool {
+        if let Ok(rf) = self._rank[from] {
+            if let Ok(rt) = self._rank[to] { return rf < rt; }
+        }
+
+        false
+    }
+
+    /**
+     * @returns: the variables the loop whose head is the block `head` writes
+     * */
+    fn loopWrites(self, head: usize)-> [usize] {
+        let forward = self.reach(head, forward-> true);
+        let backward = self.reach(head, forward-> false);
+
+        let mut res: [usize] = [];
+        for b in self._graph.getBlocks() {
+            if (b.getUid() !in forward || b.getUid() !in backward) continue;
+            for i in b.getInstrs() { res ~= self._du.ofInstr(i).getAllDefs(); }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the blocks the paths leaving the block `uid` reach, or entering it iif `!forward`
+     * */
+    fn reach(self, uid: usize, forward: bool)-> [usize => ()] {
+        let mut byUid: [usize => mut &BasicBlock] = copy [];
+        for b in self._graph.getBlocks() { byUid[b.getUid()] = b; }
+
+        let mut res: [usize => mut ()] = copy [];
+        res[uid] = ();
+
+        let mut todo: [usize] = copy [uid];
+        while todo.len != 0us {
+            let cur = todo[$ - 1us];
+            todo = todo[0us .. $ - 1us];
+
+            let b = if let Ok(x) = byUid[cur] { x } else { continue; };
+            let edges = if (forward) { b.getNext() } else { b.getPrevious() };
+            for e in edges {
+                let n = (e.0).getUid();
+                if (n in res) continue;
+                res[n] = ();
+                todo ~= [n];
+            }
+        }
+
+        res
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ============================          BLOCKS          ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * Encode a block: the terms entering it, its instructions, and the edges leaving it.
+     * */
+    fn encodeBlock(mut self, b: &BasicBlock) {
+        let uid = b.getUid();
+        self:.enter(b);
+
+        let ords = b.getOrds();
+        let last = !self.leadsFurther(b);
+        for i, instr in b.getInstrs() {
+            let ord = ords[i];
+            if (last && ord == self._goal) {
+                self:.violate(instr);
+                break;
+            }
+
+            match instr {
+                a: &YILAffect => {
+                    if (hasCall(a.left) || hasCall(a.right)) self._isExact = false;
+                    self:.assign(a.left, a.right);
+                }
+                v: &YILVarDecl => { self:.havocVar(v.id); }
+                a: &YILAssume => {
+                    if (a.isLeftOut) self._isExact = false;
+                    if (!a.isHole) self:.extendPath(self:.boolOf(a.test));
+                }
+                o: &YILObligation => {
+                    if (ord == self._goal) self:.violate(o);
+                    self:.extendPath(self:.boolOf(o.test));
+                }
+                c: &YILCondJmp => {
+                    if (ord == self._goal) self:.violate(c);
+                    if (hasCall(c.cond)) self._isExact = false;
+                    self._jump = (c.cond, self:.boolOf(c.cond))?;
+                }
+                _: &YILCall => { self._isExact = false; }
+                _ => {}
+            }
+        }
+
+        let reach = if let Ok(r) = self._reach[uid] { r } else { "true" };
+        let mut edges: [(usize, [c8], bool)] = [];
+        for n in b.getNext() {
+            let nid = (n.0).getUid();
+            if (nid !in self._relevant || !self.isForward(uid, nid)) continue;
+            if (n.2 != EdgeKind::NORMAL) {
+                edges ~= [(nid, reach, false)];
+            } else if let Ok(t) = self:.edgeTerm(n.1) {
+                edges ~= [(nid, t, true)];
+            }
+        }
+
+        self._edges[uid] = edges;
+        self._outTerms[uid] = copy self._terms;
+        self._outHavoc[uid] = copy self._havoc;
+        self._outAll[uid] = self._havocAll;
+        self._jump = none;
+    }
+
+    /**
+     * Add the condition of failing the goal where the instruction, a copy of it, stands: an
+     * obligation false, or the condition of a bounds check true.
+     * */
+    fn violate(mut self, instr: &YILInstr) {
+        match instr {
+            o: &YILObligation => {
+                let c = format("(not %)", self:.boolOf(o.test));
+                self._violations ~= [self._out:.define("Bool", allOf(copy [self._path, c]))];
+            }
+            c: &YILCondJmp => {
+                let t = self:.boolOf(c.cond);
+                self._violations ~= [self._out:.define("Bool", allOf(copy [self._path, t]))];
+            }
+            _ => {}
+        }
+    }
+
+    /**
+     * @returns: true iif a path to a copy of the goal leaves the block
+     * */
+    fn leadsFurther(self, b: &BasicBlock)-> bool {
+        for n in b.getNext() {
+            let nid = (n.0).getUid();
+            if (nid in self._relevant && self.isForward(b.getUid(), nid)) return true;
+        }
+
+        false
+    }
+
+    /**
+     * Set the terms entering a block, merged from the blocks entering it, and the condition of
+     * reaching it. The variables its loop writes take a value nothing constrains at a head, and
+     * every variable does on an edge of an exception or of an unwinding, or where no edge enters.
+     * */
+    fn enter(mut self, b: &BasicBlock) {
+        let uid = b.getUid();
+        self._terms = copy [];
+        self._havoc = copy [];
+        self._havocAll = false;
+
+        let mut normal: [(usize, [c8])] = [];
+        let mut conds: [[c8]] = [];
+        let mut abnormal = false;
+        for p in b.getPrevious() {
+            let pid = (p.0).getUid();
+            if (!self.isForward(pid, uid)) continue;
+            if let Ok(edges) = self._edges[pid] {
+                for e in edges {
+                    if (e.0 != uid) continue;
+                    conds ~= [e.1];
+                    if (e.2) { normal ~= [(pid, e.1)]; } else { abnormal = true; }
+                }
+            }
+        }
+
+        if (conds.len == 0us) {
+            self._path = "true";
+            self._havocAll = !(b is self._graph.getEntry());
+            if (self._havocAll) self._isExact = false;
+        } else {
+            self._path = self._out:.define("Bool", anyOf(conds));
+            if (abnormal) { self._havocAll = true; self._isExact = false; }
+            else { self:.merge(normal); }
+        }
+
+        self._reach[uid] = self._path;
+        if (uid in self._heads) {
+            for id in self.loopWrites(uid) { self:.enterLoop(id); }
+            if let Ok(z) = self._zones[uid] { self:.assumeZone(z); }
+        }
+    }
+
+    /**
+     * Add to the path the difference bounds of a zone, each `t_i - t_j <= c` on the mathematical integers.
+     * */
+    fn assumeZone(mut self, z: &Zone) {
+        if (z.isEmpty()) { self:.extendPath("false"); return; }
+
+        let terms = z.getTerms();
+        let mut facts: [[c8]] = [];
+        for i in 0us .. terms.len + 1us {
+            for j in 0us .. terms.len + 1us {
+                if (i == j) continue;
+
+                let c = z.bound(i, j);
+                if (c == zone::INF) continue;
+
+                if let Ok(x) = self:.side(terms, i) {
+                    if let Ok(y) = self:.side(terms, j) {
+                        facts ~= [self._theory.atMost(x, y, copy BigInt(c))];
+                    }
+                }
+            }
+        }
+
+        if (facts.len != 0us) self:.extendPath(allOf(facts));
+    }
+
+    /**
+     * @returns: the term of row `row` of a zone and its type, none for the row of the zero term, and for a term that is no integer
+     * */
+    fn side(mut self, terms: [&YILValue], row: usize)-> ((([c8], &YILType))?)? {
+        if (row == 0us) return (none)?;
+
+        let t = terms[row - 1us];
+        if (bitsOf(t.type) == 0us) return none;
+
+        ((self:.term(t), t.type)?)?
+    }
+
+    /**
+     * Merge the terms leaving the blocks entering a block through normal edges, a location
+     * taking a new value equal to the one of the edge taken where they differ.
+     * */
+    fn merge(mut self, preds: [(usize, [c8])]) {
+        let mut keys: [[c8] => mut ()] = copy [];
+        for p in preds {
+            if let Ok(h) = self._outHavoc[p.0] { for id, _ in h { self._havoc[id] = (); } }
+            if let Ok(a) = self._outAll[p.0] { if (a) self._havocAll = true; }
+            if let Ok(ts) = self._outTerms[p.0] { for k, _ in ts { keys[k] = (); } }
+        }
+
+        let mut sorted: [mut [c8]] = copy [k for k, _ in keys];
+        sorted = sort(alias sorted, |a, b| => a < b);
+
+        for k in sorted {
+            let mut values: [([c8], [c8])] = [];
+            let mut free = false;
+            for p in preds {
+                if let Ok(v) = self:.valueLeaving(p.0, k) { values ~= [(p.1, v)]; }
+                else { free = true; }
+            }
+
+            let mut same = !free;
+            for v in values { if (v.1 != values[0us].1) same = false; }
+
+            if (same && values.len != 0us) {
+                self._terms[k] = values[0us].1;
+            } else {
+                let m = self:.bound(self._out:.merge(self.sortOfKey(k)), self.typeOfKey(k));
+                for v in values { self._out:.flow(m, v.0, v.1?); }
+                if (free) self._out:.flow(m, "", none);
+                self._terms[k] = m;
+            }
+        }
+    }
+
+    /**
+     * @returns: the term of a location leaving a block, none if it takes a value nothing constrains there
+     * */
+    fn valueLeaving(mut self, uid: usize, key: [c8])-> ([c8])? {
+        if let Ok(ts) = self._outTerms[uid] {
+            if let Ok(t) = ts[key] { return t?; }
+        }
+
+        if let Ok(a) = self._outAll[uid] { if (a) return none; }
+        if let Ok(h) = self._outHavoc[uid] { if (idOf(key) in h) return none; }
+
+        self:.inputOf(key)?
+    }
+
+    /**
+     * @returns: the condition of taking an edge whose value is `cond` from the instruction being encoded, none if it is never taken
+     * */
+    fn edgeTerm(mut self, cond: &YILValue)-> ([c8])? {
+        if let i: &YILIntValue = cond {
+            if (i.value == 0) return none;
+            return self._path?;
+        }
+
+        let mut c = "";
+        if let Ok(j) = self._jump {
+            if (cond is j.0) { c = j.1; }
+            if let u: &YILUnaryValue = cond {
+                if (u.left is j.0 && u.op == UnaryOperators::NOT) c = format("(not %)", j.1);
+            }
+        }
+
+        if (c == "") c = self:.boolOf(cond);
+        self._out:.define("Bool", allOf(copy [self._path, c]))?
+    }
+
+    /**
+     * Add a condition to the path reaching the instruction being encoded.
+     * */
+    fn extendPath(mut self, c: [c8]) {
+        self._path = self._out:.define("Bool", allOf(copy [self._path, c]));
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ==========================          LOCATIONS          =========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the key of the location the value is, a variable or a field of one, none if the encoding does not follow it
+     * */
+    fn keyOf(mut self, value: &YILValue)-> ([c8])? {
+        match value {
+            v: &YILVar => {
+                if (v.id == 0us || v.isThreadLocal || v.id in self._escaped) return none;
+                let k = format("%", v.id);
+                self._names[k] = v.name;
+                return k?;
+            }
+            f: &YILFieldValue => {
+                if let tu: &YILTuple = f.tuple.type {
+                    if (tu.isUnion) return none;
+                    if let Ok(k) = self:.keyOf(f.tuple) { return self:.fieldKey(k, tu, f.index, f.name)?; }
+                }
+            }
+            _ => {}
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the key of the field of index `index` or named `name` of the tuple in the location of key `key`
+     * */
+    fn fieldKey(mut self, key: [c8], tu: &YILTuple, index: usize, name: [c8])-> [c8] {
+        let part = fieldPart(tu, index, name);
+        let k = key ~ "." ~ part;
+        if (part == SliceKeys::LEN) {
+            if let Ok(m) = bounds::maxLength(tu) { self._lengths[k] = m; }
+        }
+
+        k
+    }
+
+    /**
+     * Assign a value to a location, a tuple field by field.
+     * */
+    fn assign(mut self, left: &YILValue, right: &YILValue) {
+        if let Ok(k) = self:.keyOf(left) {
+            self:.store(k, left.type, right?);
+        }
+    }
+
+    /**
+     * Store a value in the location of key `key` and of type `type`, one nothing constrains if
+     * there is none.
+     * */
+    fn store(mut self, key: [c8], type: &YILType, right: (&YILValue)?) {
+        if (bitsOf(type) != 0us) {
+            self._types[key] = type;
+            let mut t = "";
+            if let Ok(r) = right && bitsOf(r.type) != 0us {
+                t = self._theory.resize(self:.term(r), r.type, type, isSigned(r.type));
+            } else {
+                t = self:.limit(self:.fresh(type), key);
+            }
+
+            self._terms[key] = self._out:.define(self._theory.sortOf(type), t);
+            return;
+        }
+
+        if let tu: &YILTuple = type {
+            if (tu.isUnion) { self:.havocVar(idOf(key)); return; }
+            for i, inner in tu.inners {
+                let field: (&YILValue)? = if let Ok(r) = right {
+                    if let t: &YILTupleValue = r && i < t.values.len { t.values[i]? }
+                    else { (copy YILFieldValue(r.loc, inner, r, i))? }
+                } else { none };
+
+                self:.store(self:.fieldKey(key, tu, i, ""), inner, field);
+            }
+        }
+    }
+
+    /**
+     * Give the locations of a variable a loop writes the value they have on entering it, nothing
+     * constraining it.
+     * */
+    fn enterLoop(mut self, id: usize) {
+        let mut keys: [mut [c8]] = copy [k for k, _ in self._terms if idOf(k) == id];
+        keys = sort(alias keys, |a, b| => a < b);
+
+        self:.havocVar(id);
+        for k in keys {
+            if let Ok(t) = self._types[k] { self._terms[k] = self:.limit(self:.bound(self._out:.loopValue(self._theory.sortOf(t)), t), k); }
+        }
+    }
+
+    /**
+     * Forget the terms of a variable, its locations taking a value nothing constrains.
+     * */
+    fn havocVar(mut self, id: usize) {
+        let mut kept: [[c8] => mut [c8]] = copy [];
+        for k, t in self._terms { if (idOf(k) != id) kept[k] = t; }
+
+        self._terms = alias kept;
+        self._havoc[id] = ();
+    }
+
+    /**
+     * @returns: the term of the location of key `key` and of type `type` in the block being encoded
+     * */
+    fn read(mut self, key: [c8], type: &YILType)-> [c8] {
+        if let Ok(t) = self._terms[key] { return t; }
+
+        self._types[key] = type;
+        let t = if (self._havocAll || idOf(key) in self._havoc) {
+            self:.limit(self:.fresh(type), key)
+        } else {
+            self:.inputOf(key)
+        };
+
+        self._terms[key] = t;
+        t
+    }
+
+    /**
+     * @returns: the input of the location of key `key`, its value on entering the frame
+     * */
+    fn inputOf(mut self, key: [c8])-> [c8] {
+        if let Ok(i) = self._inputs[key] { return i; }
+
+        let type = self.typeOfKey(key);
+        let i = self:.bound(self._out:.input(self._theory.sortOf(type), self.describe(key), type), type);
+        self:.limit(i, key);
+        self._inputs[key] = i;
+        i
+    }
+
+    /**
+     * @returns: the sort of the location of key `key`
+     * */
+    fn sortOfKey(self, key: [c8])-> [c8] {
+        self._theory.sortOf(self.typeOfKey(key))
+    }
+
+    /**
+     * @returns: the type of the location of key `key`
+     * */
+    fn typeOfKey(self, key: [c8])-> &YILType {
+        if let Ok(t) = self._types[key] { return t; }
+
+        YIL_UINT_8
+    }
+
+    /**
+     * @returns: a new integer of the type nothing constrains
+     * */
+    fn fresh(mut self, type: &YILType)-> [c8] {
+        self:.bound(self._out:.fresh(self._theory.sortOf(type)), type)
+    }
+
+    /**
+     * @returns: the constant `name`, the condition of it being an integer of the type asserted
+     * */
+    fn bound(mut self, name: [c8], type: &YILType)-> [c8] {
+        let r = self._theory.range(name, type);
+        if (r != "true") self._out:.require(r);
+
+        name
+    }
+
+    /**
+     * @returns: the constant `name`, the value of the location of key `key`, asserted to be a length a slice can have when it is one
+     * */
+    fn limit(mut self, name: [c8], key: [c8])-> [c8] {
+        if let Ok(m) = self._lengths[key] { return self:.atMost(name, m, self.typeOfKey(key)); }
+
+        name
+    }
+
+    /**
+     * @returns: the constant `name` of the type, asserted to be at most `max`
+     * */
+    fn atMost(mut self, name: [c8], max: &BigInt, type: &YILType)-> [c8] {
+        self._out:.require(self._theory.compare(BinaryOperators::INF_EQUAL, name, self._theory.literal(max, type), type));
+
+        name
+    }
+
+    /**
+     * @returns: the location of key `key` as the source writes it
+     * */
+    fn describe(self, key: [c8])-> [c8] {
+        let mut res = "";
+        let mut part = "";
+        let mut first = true;
+        for c in key ~ "." {
+            if (c != '.') { part ~= [c]; continue; }
+
+            if (first) {
+                res = if let Ok(n) = self._names[part] { n } else { part };
+                first = false;
+            } else if (part.len != 0us && part[0us] == '#') {
+                res ~= "." ~ part[1us .. $];
+            } else {
+                res ~= "." ~ part;
+            }
+
+            part = "";
+        }
+
+        res
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ============================          VALUES          ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: the boolean true iif the value, a condition, is not zero
+     * */
+    fn boolOf(mut self, value: &YILValue)-> [c8] {
+        match value {
+            i: &YILIntValue => { return if (i.value == 0) { "false" } else { "true" }; }
+            b: &YILBinaryValue => {
+                if (bitsOf(b.left.type) != 0us && bitsOf(b.right.type) != 0us) {
+                    if (b.op == BinaryOperators::DAND) return format("(and % %)", self:.boolOf(b.left), self:.boolOf(b.right));
+                    if (b.op == BinaryOperators::DPIPE) return format("(or % %)", self:.boolOf(b.left), self:.boolOf(b.right));
+                    if let Ok(c) = self:.compare(b) { return c; }
+                }
+            }
+            u: &YILUnaryValue => {
+                if (u.op == UnaryOperators::NOT && isBoolean(u.left.type)) return format("(not %)", self:.boolOf(u.left));
+            }
+            _ => {}
+        }
+
+        if (bitsOf(value.type) == 0us) return self._out:.fresh("Bool");
+
+        self._theory.holds(self:.term(value), value.type)
+    }
+
+    /**
+     * @returns: the term of an integer value
+     * */
+    fn term(mut self, value: &YILValue)-> [c8] {
+        let type = value.type;
+        match value {
+            i: &YILIntValue => { return self._theory.literal(i.value, type); }
+            v: &YILVar => {
+                if let Ok(k) = self:.keyOf(v) { return self:.read(k, type); }
+            }
+            f: &YILFieldValue => {
+                if let Ok(k) = self:.keyOf(f) { return self:.read(k, type); }
+                if let tu: &YILTuple = f.tuple.type && fieldPart(tu, f.index, f.name) == SliceKeys::LEN {
+                    if let Ok(m) = bounds::maxLength(tu) { return self:.atMost(self:.fresh(type), m, type); }
+                }
+            }
+            b: &YILBinaryValue => {
+                if let Ok(t) = self:.binary(b) { return t; }
+            }
+            u: &YILUnaryValue => {
+                if let Ok(t) = self:.unary(u) { return t; }
+            }
+            c: &YILCastValue => {
+                if (bitsOf(c.value.type) != 0us) return self._theory.resize(self:.term(c.value), c.value.type, type, isSigned(c.value.type));
+            }
+            _ => {}
+        }
+
+        self:.fresh(type)
+    }
+
+    /**
+     * @returns: the term of a binary operation on integers, its operands taken to the widest of
+     * them, none if the encoding does not follow it
+     * */
+    fn binary(mut self, b: &YILBinaryValue)-> ([c8])? {
+        if (bitsOf(b.left.type) == 0us || bitsOf(b.right.type) == 0us) return none;
+        if (b.op == BinaryOperators::DAND || b.op == BinaryOperators::DPIPE || isComparison(b.op)) {
+            return self._theory.fromBool(self:.boolOf(b), b.type)?;
+        }
+
+        let wide = widest(b);
+        let (l, r) = self:.operands(b, wide);
+        let amount: (&BigInt)? = if let i: &YILIntValue = b.right { i.value? } else { none };
+        let res = match b.op {
+            BinaryOperators::DIV => { self:.divide(l, r, b.right, wide, isDivision-> true) }
+            BinaryOperators::PERCENT => { self:.divide(l, r, b.right, wide, isDivision-> false) }
+            _ => {
+                if let Ok(t) = self._theory.arith(b.op, l, r, wide, amount) { t } else { return none; }
+            }
+        };
+
+        self._theory.resize(res, wide, b.type, false)?
+    }
+
+    /**
+     * @returns: a division or a remainder, a value nothing constrains when the divisor is zero or
+     * the quotient overflows, the program being undefined there
+     * */
+    fn divide(mut self, l: [c8], r: [c8], divisor: &YILValue, type: &YILType, isDivision: bool)-> [c8] {
+        let res = if (isDivision) { self._theory.quotient(l, r, type) } else { self._theory.remainder(l, r, type) };
+        let signed = isSigned(type);
+        if let i: &YILIntValue = divisor {
+            if (i.value != 0 && (!signed || i.value != -1)) return res;
+        }
+
+        let mut undefined = format("(= % %)", r, self._theory.zero(type));
+        if (signed) {
+            let min = self._theory.literal(minOf(type), type);
+            let minusOne = self._theory.literal(copy BigInt(0us) - 1, type);
+            undefined = format("(or % (and (= % %) (= % %)))", undefined, l, min, r, minusOne);
+        }
+
+        format("(ite % % %)", undefined, self:.fresh(type), res)
+    }
+
+    /**
+     * @returns: the comparison of two integers, none if the operator is not one
+     * */
+    fn compare(mut self, b: &YILBinaryValue)-> ([c8])? {
+        if (!isComparison(b.op)) return none;
+
+        let wide = widest(b);
+        let (l, r) = self:.operands(b, wide);
+        self._theory.compare(b.op, l, r, wide)?
+    }
+
+    /**
+     * @returns: the operands of a binary operation, each as an integer of the type
+     * */
+    fn operands(mut self, b: &YILBinaryValue, type: &YILType)-> ([c8], [c8]) {
+        let l = self._theory.resize(self:.term(b.left), b.left.type, type, isSigned(b.left.type));
+        let r = self._theory.resize(self:.term(b.right), b.right.type, type, isSigned(b.right.type));
+        (l, r)
+    }
+
+    /**
+     * @returns: the term of a unary operation on an integer, none if the encoding does not follow it
+     * */
+    fn unary(mut self, u: &YILUnaryValue)-> ([c8])? {
+        let from = u.left.type;
+        if (bitsOf(from) == 0us) return none;
+
+        if (u.op == UnaryOperators::MINUS) return self._theory.resize(self._theory.negate(self:.term(u.left), from), from, u.type, false)?;
+        if (u.op == UnaryOperators::NOT) {
+            if (isBoolean(from)) return self._theory.fromBool(format("(not %)", self:.boolOf(u.left)), u.type)?;
+            return self._theory.resize(self._theory.complement(self:.term(u.left), from), from, u.type, false)?;
+        }
+
+        none
+    }
+
+}
+
+/**
+ * @returns: the part of the key of the field of index `index` or named `name` of a tuple
+ * */
+fn fieldPart(tu: &YILTuple, index: usize, name: [c8])-> [c8] {
+    if (name != "") return name;
+    if (index < tu.fieldNames.len && tu.fieldNames[index] != "") return tu.fieldNames[index];
+
+    format("#%", index)
+}
+
+/**
+ * @returns: the identifier of the variable of a key
+ * */
+fn idOf(key: [c8])-> usize {
+    let mut n = 0us;
+    for c in key {
+        if (c == '.') break;
+        for d, x in "0123456789" {
+            if (x == c) n = n * 10us + d;
+        }
+    }
+
+    n
+}
+
+/**
+ * @returns: true iif the operator compares two integers
+ * */
+fn isComparison(op: BinaryOperators)-> bool {
+    op == BinaryOperators::DEQUAL || op == BinaryOperators::NOT_EQUAL || op == BinaryOperators::IS || op == BinaryOperators::NOT_IS
+        || op == BinaryOperators::INF || op == BinaryOperators::INF_EQUAL || op == BinaryOperators::SUP || op == BinaryOperators::SUP_EQUAL
+}
+
+/**
+ * @returns: the type the operands of a binary operation are taken to, the widest of them
+ * */
+fn widest(b: &YILBinaryValue)-> &YILType {
+    if (b.left.type.size >= b.right.type.size) { b.left.type } else { b.right.type }
+}

@@ -35,6 +35,16 @@ Consice comment:
 - don't write comment inside a code unless it's absolutely necessary for understanding
 - a comment of more than 3 lines is generally too verbose
 
+Code layout:
+- one class or struct (record) per module, the free functions serving it beside it; the parent
+  module declares the submodule and re-exports the type with a `pub def` (cf.
+  `syntax/expression/control.yr`)
+
+Error messages:
+- direct: one statement saying what is wrong, never a second part after a comma, a dash or a
+  semicolon (the explanation belongs in a note or in `docs/errors/`)
+- never in the passive tense: name what acts (`the hole cannot share ...`, not `it is written ...`)
+
 Commit policy:
 - split work in logical commits
 - a commit is one piece: one module, or one behavior. A feature spread over several modules is
@@ -155,6 +165,14 @@ validated, and they fail the compilation along with the validation error once it
 declaration or instruction (`SyntaxVisitor.recover`), so every syntax error of a file is thrown
 at once (`test_resources/syntax_recovery/`).
 
+`withProofs-> dir` applies the proofs of `dir`, the `<hash>.proof` files `gyllir verify` writes,
+to the exported YIL of the case written into a YIL file and read back, as a backend reads it
+(`SmtProver::applyProofs`): the goals they prove removed, the
+values failing an obligation for certain thrown as the error of the case, and any other refuted goal kept. The proofs of
+`test_resources/smt/proofs/` are answers of z3 to the queries of the `.smt` goldens, named by
+their hash, so a change of a query is a new hash and leaves its proof behind: write the proof
+again from the answer of a solver to the new query.
+
 Either way, each case:
 
 1. Compiles the given `.yr` file through the real `Parser` pipeline.
@@ -191,6 +209,11 @@ Either way, each case:
      `Diagnostic` objects (`errors::lsp`), the current directory written `$ROOT` in the URIs.
      Compared whether or not the case compiles, and a case carrying it needs no `.err` to
      fail. `test_resources/lsp/` is the directory dedicated to it.
+   - `testN.smt` — expected queries of the goals the zones leave undecided in the exported
+     YIL (`SmtProver::queries`), each after a line `; <hash>` naming it, the integers written
+     as bounded integers. `test_resources/smt/` is the directory dedicated to it.
+   - `testN.yil.prv` — expected dump of the exported YIL once the proofs of `withProofs` are
+     applied.
 
 If a case has *no* golden file at all, the only assertion is "compilation raised no error" —
 and when it does raise one, the full formatted error is printed to stderr. That makes a
@@ -349,8 +372,25 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    (the `_noscan` variants of the slice functions, `lint/lowering/noscan`, the library testing the
    same with `__pragma!has_pointers`), and makes every store of a pointer out of the frame a call
    to the write barrier of the concurrent collector (`_yrt_nh_store_ptr`, `_yrt_nh_store` for an aggregate), which tests whether it marks
-   and stores with no handshake in between; that lowered YIL is
-   what is exported and compiled.
+   and stores with no handshake in between. That lowered YIL is what is exported
+   (`getExportYILNodes`), the obligations of the contracts no prover decided still in it with
+   their assumptions; a backend lowers them to run-time checks when it reads it back
+   (`ContractLowering::lowerChecks`, what `getFinalYILNodes` holds).
+
+   `lint/smt` hands those undecided goals, obligations and bounds checks, to an SMT solver
+   through the files of a directory, for `gyllir verify`: `brokkr -fsmt-queries <dir>` writes the
+   query of each, `<hash>.smt2`, built from the exported YIL, the build tool runs the solver and
+   writes its answer as `<hash>.proof`, and `brokkr -fproofs <dir> -fyil <out>` rewrites the YIL
+   files without the goals the proofs prove. The values failing an obligation are an error when
+   they are certain (`SmtQuery.isCertain`: no loop, call, memory read or clause left out decides
+   the goal); any other refuted goal keeps its run-time check.
+   What is left unknown is warned of or listed (`smt/report`), unless an interval test reached it:
+   a unittest build marks its undecided goals (`lint/tested`, `_yrt_unittest_reach_goal`), the runner
+   of midgard writes the ones the passing interval tests reach into `.ymir_tested_goals`, and
+   `-fproofs` reads it. A goal is named by the text of its function, its place in it and its clause.
+   `FrameEncoder` encodes a goal in SSA over the control flow graph, cut at the heads of the
+   loops, in a theory of `SmtTheory`: bounded integers by default, bitvectors with
+   `-fsmt-bitvectors`.
 
    
 Cross-cutting: `ymirc/src/ymirc/errors` (the `ErrorMsg` type and its pretty-printing/formatting —

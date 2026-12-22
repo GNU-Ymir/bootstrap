@@ -110,7 +110,10 @@ pub class Parser {
     // The list of generator created after optimization (identical to _expNodes at -O0)
     let mut _optNodes: [&YILNode] = [];
 
-    // The list of generator handed to the backend, the optimized ones once lowered
+    // The list of generator exported, the optimized ones once lowered, their obligations undecided kept
+    let mut _exportNodes: [&YILNode] = [];
+
+    // The list of generator handed to the backend, the exported ones, their obligations checked at run time
     let mut _finalNodes: [&YILNode] = [];
 
     // The list of complex types created during expansion
@@ -121,6 +124,9 @@ pub class Parser {
 
     // The weak symbols replaced during expansion by a strong symbol of the same name
     let mut _shadowed: [&YILSymbol] = [];
+
+    // The allocations the contracts of the frames make, thrown before optimizing
+    let mut _contractErrors: [&ErrorMsg] = [];
 
     // The root module symbol produced during validationStep()
     let mut _modSym: &Symbol = symbol::EMPTY_SYMBOL;
@@ -230,10 +236,19 @@ pub class Parser {
 
     /**
      * @returns:
-     *   - the list of YIL nodes handed to the backend: the ones of getOptYILNodes(),
-     *     lowered, the write barriers of the garbage collector inserted.
+     *   - the list of YIL nodes exported: the ones of getOptYILNodes(), lowered, the write
+     *     barriers of the garbage collector inserted, the obligations no prover decided kept.
+     */
+    pub fn getExportYILNodes(self)-> [&YILNode] {
+        self._exportNodes
+    }
+
+    /**
+     * @returns:
+     *   - the list of YIL nodes handed to the backend: the ones of getExportYILNodes(), their
+     *     obligations checked at run time and their assumptions removed.
      *
-     * This is what is exported, and what a backend compiles.
+     * This is what a backend compiles, from the exported nodes once it reads them back.
      */
     pub fn getFinalYILNodes(self)-> [&YILNode] {
         self._finalNodes
@@ -475,6 +490,7 @@ pub class Parser {
             SymbolValidation::validate(alias valid, alias modSym);
             TagValidation::constructSites(alias valid);
             ImportValidation::validate(alias valid);
+            UnionVtableValidation::validateContracts(alias valid);
         } exit {
             if (self._indexing) self._index:.declareSymbols(modSym);
         }
@@ -667,6 +683,7 @@ pub class Parser {
         let expanded = exp:.finalize(gens);
         let types    = exp.getTypes();
         self._shadowed = exp.getShadowedSymbols();
+        self._contractErrors = exp.getContractErrors();
 
         if (global::state::isYmirDumpingActive()) {
             {
@@ -697,6 +714,10 @@ pub class Parser {
         throws ErrorMsg
     {
         if (global::state::noYIL()) return [];
+
+        if (self._contractErrors.len != 0us) {
+            throw copy ErrorMsg::list(self._contractErrors);
+        }
 
         NoGCVerifier::verify(expanded);
 
@@ -756,13 +777,15 @@ pub class Parser {
         let finals = opt:.optimize(expanded, dumpPath-> file);
         self._optTypes = opt.getTypes();
 
-        let lowered = self.loweringStep(finals);
+        let exported = self.loweringStep(finals);
+        let lowered = self.checkStep(exported);
+        self._exportNodes = exported;
         self._finalNodes = lowered;
 
         if (global::state::isExportYIL()) {
             let mut yilExp = YILExporter(packageDir-> file.parent());
             yilExp:.registerTypes(self._optTypes);
-            yilExp:.registerSymbols(lowered);
+            yilExp:.registerSymbols(exported);
             yilExp:.registerShadowed(self._shadowed);
             yilExp:.writeFiles(compiled);
         }
@@ -775,8 +798,24 @@ pub class Parser {
     }
 
     /**
-     * Lower the optimized YIL nodes, at every optimization level: make the slices holding no
-     * pointer allocated where the garbage collector never scans them, and insert its write barriers.
+     * Lower the optimized YIL nodes, at every optimization level: decide the obligations of the
+     * contracts, make the slices holding no pointer allocated where the garbage collector never
+     * scans them, and insert its write barriers.
+     *
+     * Returns:
+     *   - list of YIL symbols exported, the obligations no prover decided kept
+     *
+     * Throws:
+     *   - ErrorMsg: iif an obligation of a contract is refuted
+     */
+    fn loweringStep(self, optimized: [&YILSymbol])-> [&YILSymbol]
+        throws ErrorMsg
+    {
+        WriteBarriers::insert(NoScanAllocations::rewrite(ContractLowering::decide(optimized)))
+    }
+
+    /**
+     * Check at run time the obligations no prover decided, and remove the assumptions.
      *
      * Returns:
      *   - list of YIL symbols handed to the backend
@@ -784,12 +823,12 @@ pub class Parser {
      * Throws:
      *   - ErrorMsg: iif `--fverify-yil` is set and a lowered frame is malformed
      */
-    fn loweringStep(self, optimized: [&YILSymbol])-> [&YILSymbol]
+    fn checkStep(self, exported: [&YILSymbol])-> [&YILSymbol]
         throws ErrorMsg
     {
-        let lowered = WriteBarriers::insert(NoScanAllocations::rewrite(optimized));
+        let lowered = ContractLowering::lowerChecks(exported);
         if (global::state::isYilVerifyActive()) {
-            let dmut ver = copy Verifier(pass-> "write barriers");
+            let dmut ver = copy Verifier(pass-> "contract checks");
             for n in lowered match n {
                 frame: &YILFrame => { ver:.verify(frame); }
                 _ => {}

@@ -1,0 +1,289 @@
+/*
+ * Declares ContractLowering, the lowering deciding the obligations of the contracts no pass
+ * decided, then turning the others into run-time checks and removing the assumptions.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::lowering::contract
+ * @File: ymirc/lint/lowering/contract.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-20
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in contract;
+
+use ymirc::errors;
+use ymirc::errors::{code, diagnostic};
+use ymirc::global::state;
+use ymirc::lint::node::{_, global::_, instr::_};
+use ymirc::lint::optimizer::{bounds, goal};
+use ymirc::lint::tested::mark;
+use ymirc::utils::format;
+
+mod ::hole;
+
+def HoleCollector: hole::HoleCollector;
+
+/**
+ * Decides the obligations of the contracts at every optimization level, the bounds checks pass
+ * deciding them only when it runs, and lowers them: an obligation left unknown becomes a test
+ * calling its violation. An assumption only feeds the provers, and is removed. The two steps are
+ * apart, the YIL of a module being exported in between, its obligations still undecided.
+ *
+ * With `-freport-obligations`, every obligation and every bounds check left unknown is reported
+ * as a warning that never aborts the compilation, with its goal and what is known where it
+ * stands, and every hole with the goals depending on it, those of the callers of an
+ * `ensures none` included.
+ *
+ * In a unittest build, the goals left unknown are marked, for the runner of the tests to know the
+ * ones a test reaches.
+ * */
+pub mod ContractLowering {
+
+    /**
+     * @params:
+     *    - nodes: the symbols of the module, optimized
+     * @returns: the symbols of the module, their obligations decided removed
+     * @throws:
+     *    - ErrorMsg: the obligations refuted
+     * */
+    pub fn decide(nodes: [&YILSymbol])-> [&YILSymbol]
+        throws ErrorMsg
+    {
+        let report = state::isObligationReportActive();
+        let mut res: [&YILSymbol] = [];
+        let mut errors: [&ErrorMsg] = [];
+        let dmut holes = copy HoleCollector();
+        let dmut marks = copy GoalMarks();
+        for n in nodes {
+            if let f: &YILFrame = n && bounds::hasDecidable(f.body) {
+                let dmut ck = copy bounds::Checker(f, onlyObligations-> true, explain-> report || state::isUnittestActive());
+                let mut body = ck:.run();
+                let refuted = ck.getRefuted();
+                if (refuted.len != 0us) {
+                    errors ~= copy [bounds::refutedError(o) for o in refuted];
+                    res ~= [n];
+                    continue;
+                }
+
+                if (report) {
+                    let mut reported: [&YILObligation] = [];
+                    for g in ck.getUnproven() {
+                        diagnostic::report(unprovenWarning(g));
+                        if let Ok(o) = g.obligation { reported ~= [o]; }
+                    }
+
+                    reportUnknown(body, reported);
+                    for h in ck.getHoles() { holes:.insert(h); }
+                }
+
+                if (state::isUnittestActive()) body = marks:.mark(f, alias ck);
+                res ~= [f.withBody(body)];
+            } else {
+                res ~= [n];
+            }
+        }
+
+        if (errors.len != 0us) {
+            throw copy ErrorMsg::list(errors);
+        }
+
+        for w in holes.warnings() { diagnostic::report(w); }
+
+        res
+    }
+
+    /**
+     * @params:
+     *    - nodes: the symbols of a module, their obligations decided
+     * @returns: the symbols, holding no obligation nor assumption
+     * */
+    pub fn lowerChecks(nodes: [&YILSymbol])-> [&YILSymbol] {
+        let mut res: [&YILSymbol] = [];
+        for n in nodes {
+            if let f: &YILFrame = n && hasContract(f.body) {
+                let dmut lowerer = copy ObligationLowerer(maxLabel(f.body) + 1us);
+                let lowered = lowerer:.lowerList(copy [f.body]);
+                res ~= [f.withBody(lowered[0])];
+            } else {
+                res ~= [n];
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the warning of a goal the compiler leaves unknown, an obligation or a bounds check
+     * */
+    fn unprovenWarning(g: &Goal)-> &ErrorMsg {
+        if let Ok(o) = g.obligation {
+            return copy ErrorMsg::warn(o.loc, unknownMessage(o), notes-> g.notes ~ bounds::clauseNotes(o));
+        }
+
+        copy ErrorMsg::warn(g.loc, format(LoweringErrorMessage::BOUNDS_UNKNOWN), notes-> g.notes)
+    }
+
+}
+
+/**
+ * Lowers the obligations and the assumptions of a frame.
+ * */
+class ObligationLowerer {
+
+    // The identifier of the next label created
+    let mut _nextLabel: usize;
+
+    /**
+     * @params:
+     *    - nextLabel: an identifier above every label of the frame
+     * */
+    pub self (nextLabel: usize)
+        with _nextLabel = nextLabel
+    {}
+
+    /**
+     * @returns: the instructions, the obligations lowered to tests and the assumptions removed
+     * */
+    pub fn lowerList(mut self, instrs: [&YILInstr])-> [&YILInstr] {
+        let mut res: [&YILInstr] = [];
+        for i in instrs {
+            match i {
+                b: &YILBlock => { res ~= [copy YILBlock(b.loc, self:.lowerList(b.instrs))]; }
+                t: &YILTryCatch => {
+                    let tryPart = self:.lowerList(t.tryPart);
+                    res ~= [copy YILTryCatch(t.loc, t.catchType, tryPart, self:.lowerList(t.catchPart))];
+                }
+                t: &YILTryFinally => {
+                    let tryPart = self:.lowerList(t.tryPart);
+                    res ~= [copy YILTryFinally(t.loc, tryPart, self:.lowerList(t.finPart))];
+                }
+                o: &YILObligation => { res ~= self:.lowerObligation(o); }
+                _: &YILAssume => {}
+                _ => { res ~= [i]; }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the test of an obligation no prover decided, calling its violation when it does not hold
+     * */
+    fn lowerObligation(mut self, o: &YILObligation)-> [&YILInstr] {
+        let holds = copy YILLabel(o.loc, "holds"s8, self._nextLabel);
+        let violated = copy YILLabel(o.loc, "violated"s8, self._nextLabel + 1us);
+        self._nextLabel += 2us;
+
+        copy [copy YILCondJmp(o.loc, o.test, holds, violated),
+              violated,
+              copy YILCall(o.loc, o.violation),
+              holds]
+    }
+
+}
+
+/**
+ * Reports the obligations an instruction leaves unknown whose goal was not reported.
+ * */
+fn reportUnknown(instr: &YILInstr, reported: [&YILObligation]) {
+    match instr {
+        b: &YILBlock => { for i in b.instrs { reportUnknown(i, reported); } }
+        t: &YILTryCatch => {
+            for i in t.tryPart { reportUnknown(i, reported); }
+            for i in t.catchPart { reportUnknown(i, reported); }
+        }
+        t: &YILTryFinally => {
+            for i in t.tryPart { reportUnknown(i, reported); }
+            for i in t.finPart { reportUnknown(i, reported); }
+        }
+        o: &YILObligation => {
+            for r in reported { if (r is o) return; }
+            diagnostic::report(copy ErrorMsg::warn(o.loc, unknownMessage(o), notes-> bounds::clauseNotes(o)));
+        }
+        _ => {}
+    }
+}
+
+/**
+ * @returns: true iif an instruction holds an obligation or an assumption
+ * */
+fn hasContract(instr: &YILInstr)-> bool {
+    match instr {
+        b: &YILBlock => { for i in b.instrs { if (hasContract(i)) return true; } }
+        t: &YILTryCatch => {
+            for i in t.tryPart { if (hasContract(i)) return true; }
+            for i in t.catchPart { if (hasContract(i)) return true; }
+        }
+        t: &YILTryFinally => {
+            for i in t.tryPart { if (hasContract(i)) return true; }
+            for i in t.finPart { if (hasContract(i)) return true; }
+        }
+        _: &YILObligation => { return true; }
+        _: &YILAssume => { return true; }
+        _ => {}
+    }
+
+    false
+}
+
+/**
+ * @returns: the message of an obligation the compiler cannot prove
+ * */
+fn unknownMessage(o: &YILObligation)-> code::Error {
+    if (o.kind != ObligationKind::CLAUSE) return format(LoweringErrorMessage::INVARIANT_UNKNOWN, o.clause, o.place());
+
+    format(LoweringErrorMessage::OBLIGATION_UNKNOWN, o.clause, o.callee)
+}
+
+/**
+ * @returns: the largest identifier of a label an instruction defines or jumps to
+ * */
+fn maxLabel(instr: &YILInstr)-> usize {
+    let mut res = 0us;
+    match instr {
+        b: &YILBlock => { for i in b.instrs { res = max(res, maxLabel(i)); } }
+        t: &YILTryCatch => {
+            for i in t.tryPart { res = max(res, maxLabel(i)); }
+            for i in t.catchPart { res = max(res, maxLabel(i)); }
+        }
+        t: &YILTryFinally => {
+            for i in t.tryPart { res = max(res, maxLabel(i)); }
+            for i in t.finPart { res = max(res, maxLabel(i)); }
+        }
+        l: &YILLabel => { res = l.id; }
+        g: &YILGoto => { res = g.label.id; }
+        c: &YILCondJmp => { res = max(c.then.id, c.else_.id); }
+        _ => {}
+    }
+
+    res
+}
+
+/**
+ * @returns: the largest of `a` and `b`
+ * */
+fn max(a: usize, b: usize)-> usize {
+    if (a > b) { a } else { b }
+}
