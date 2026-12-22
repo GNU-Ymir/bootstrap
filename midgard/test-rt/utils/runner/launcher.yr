@@ -9,7 +9,7 @@ use utils::runner::{parameterized_test, test_duration, test_outcome, helpers};
 
 use core::exception::assertion;
 use core::unittest;
-use utils::{args, colors, filters, progress};
+use utils::{args, colors, filters, goals, progress};
 use utils::coverage::{conv, format, load, store, tree};
 use std::io;
 use std::log;
@@ -126,14 +126,15 @@ pub class UnittestLauncher {
         let dmut progress = copy Progress(total-> toLaunch.len - open, open-> open, workers-> workers, bar-> self._capture);
         let dmut outcomes = copy MailBox!{TestOutcome} ();
         let dmut sampled: [[c8] => u64] = copy [];
+        let dmut goals = copy GoalRecord();
         setSampling(testArgs.cases, testArgs.seed);
 
         if parallel {
 #if !NO_THREADS
-            self.runParallel(toLaunch, testArgs, workers, alias progress, alias outcomes, alias sampled, ref already);
+            self.runParallel(toLaunch, testArgs, workers, alias progress, alias outcomes, alias sampled, alias goals, ref already);
 #end
         } else {
-            self.runList(toLaunch, testArgs, alias progress, alias outcomes, alias sampled, ref already);
+            self.runList(toLaunch, testArgs, alias progress, alias outcomes, alias sampled, alias goals, ref already);
         }
 
         progress:.finish();
@@ -146,6 +147,10 @@ pub class UnittestLauncher {
         self.reportSampled(sampled, testArgs.seed);
 
         TestFilters::dumpSuccessFile(already);
+        goals:.store(if args.len != 0us { args[0] } else { "" },
+                     copy [name for name, _ in self._paramTests],
+                     failed-> copy [testOfCase(f.name) for f in failures],
+                     stopped-> failed && testArgs.hasStopFirst);
         self.storeCoverage();
 
         if testArgs.hasDurations {
@@ -245,21 +250,26 @@ pub class UnittestLauncher {
      *    - testArgs: the parsed arguments of this run
      *    - progress: told about each case of a parameterized test, and when its generator is exhausted
      *    - sampled: receives the number of cases of each test whose domain is sampled(see `core::unittest::points`)
+     *    - goals: receives the goals each case of a test over intervals reaches
      *    - already: the success/failure of the tests, a selected case marked as not passed yet
      *    - launch: called with the name and body of each case
      * */
-    fn forEachCase(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut sampled: [[c8] => u64], ref dmut already: [[c8] => bool], launch: dg ([c8], dg ()-> void)-> bool) {
+    fn forEachCase(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut sampled: [[c8] => u64], dmut goals: &GoalRecord, ref dmut already: [[c8] => bool], launch: dg ([c8], dg ()-> void)-> bool) {
         for test in tests {
             if let Ok(p) = self._paramTests[test] {
                 let (closure, func) = p.provider();
                 let body = p.test;
                 let mut set: *void = null;
                 let mut k = 0us;
+                let mut overIntervals = false;
+                let mut skipped = false;
 
                 while _yrt_next_parameter_set(closure, func, ref set) {
                     if k == 0us {
                         let n = takeSampled();
                         if n != 0u64 { sampled[test] = n; }
+                        overIntervals = takeStarted();
+                        if overIntervals { goals:.enter(); }
                     }
 
                     let name = test ~ "[" ~ conv::to![c8](k) ~ "]";
@@ -268,10 +278,14 @@ pub class UnittestLauncher {
 
                     if TestFilters::select(name, filters-> testArgs.filters, resume-> testArgs.hasResume, already-> ref already) {
                         progress:.found();
-                        if !launch(name, copy || => { body(s); }) return;
+                        let run: dg ()-> void = if overIntervals { goals:.recording(test, copy || => { body(s); }) } else { copy || => { body(s); } };
+                        if !launch(name, run) return;
+                    } else {
+                        skipped = true;
                     }
                 }
 
+                if overIntervals && !skipped { goals:.complete(test); }
                 progress:.exhausted();
             } else if let Ok(f) = self._tests[test] {
                 if !launch(test, f) return;
@@ -289,12 +303,13 @@ pub class UnittestLauncher {
      *    - progress: told about each test that starts and completes
      *    - outcomes: receives the outcome of each test
      *    - sampled: receives the number of cases of each test whose domain is sampled
+     *    - goals: receives the goals each case of a test over intervals reaches
      *    - already: the success/failure of the tests of the previous run
      * */
-    fn runList(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut sampled: [[c8] => u64], ref dmut already: [[c8] => bool]) {
+    fn runList(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut sampled: [[c8] => u64], dmut goals: &GoalRecord, ref dmut already: [[c8] => bool]) {
         let hasStopFirst = testArgs.hasStopFirst;
 
-        self.forEachCase(tests, testArgs, alias progress, alias sampled, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
+        self.forEachCase(tests, testArgs, alias progress, alias sampled, alias goals, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
             let worker = progress:.started(displayName(test));
             let outcome = self.runOne(test, f);
             outcomes:.send(outcome);
@@ -359,14 +374,15 @@ pub class UnittestLauncher {
      *    - progress: told about each test that starts and completes
      *    - outcomes: receives the outcome of each test
      *    - sampled: receives the number of cases of each test whose domain is sampled
+     *    - goals: receives the goals each case of a test over intervals reaches
      *    - already: the success/failure of the tests of the previous run
      * */
-    fn runParallel(self, toLaunch: [[c8]], testArgs: TestRunnerArgument, workers: usize, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut sampled: [[c8] => u64], ref dmut already: [[c8] => bool]) {
+    fn runParallel(self, toLaunch: [[c8]], testArgs: TestRunnerArgument, workers: usize, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut sampled: [[c8] => u64], dmut goals: &GoalRecord, ref dmut already: [[c8] => bool]) {
         let dmut pool = copy TaskPool(nbThreads-> cast!u32(workers));
         let dmut stopped = copy [false];
         let hasStopFirst = testArgs.hasStopFirst;
 
-        self.forEachCase(toLaunch, testArgs, alias progress, alias sampled, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
+        self.forEachCase(toLaunch, testArgs, alias progress, alias sampled, alias goals, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
             self.submitOne(alias pool, alias progress, alias outcomes, alias stopped, hasStopFirst, test, f);
             !stopped[0]
         });
