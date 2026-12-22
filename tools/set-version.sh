@@ -8,8 +8,9 @@
 #     released with it, and looked up under include/ymir/<major.minor>
 #
 # Both are truncated to major.minor, the directory/lib-name convention of the
-# .deb. brokkr's VERSION is the whole version, and gyllir.toml.override gets the commit and the
-# date of the tree (see below). Run automatically as a pre-build command, see gyllir.toml.
+# .deb. The VERSION of brokkr and the one of ymirfmt are the whole version, and
+# gyllir.toml.override gets the commit and the date of the tree (see below). Run
+# automatically as a pre-build command, see gyllir.toml.
 set -e
 
 VERSION=$(sed -nE '/^\[/q; s/^version = "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' gyllir.toml)
@@ -36,6 +37,9 @@ rewrite ymirc/src/ymirc/global/common.yr \
     -e "s/^pub lazy MIDGARD_VERSION = \"[^\"]*\";/pub lazy MIDGARD_VERSION = \"$SHORT\";/"
 
 rewrite brokkr/src/brokkr/driver/version.yr \
+    -e "s/^pub lazy VERSION = \"[^\"]*\";/pub lazy VERSION = \"$VERSION\";/"
+
+rewrite ymirfmt/cli/src/cli/version.yr \
     -e "s/^pub lazy VERSION = \"[^\"]*\";/pub lazy VERSION = \"$VERSION\";/"
 
 # The short commit (-dirty when a tracked file differs from it) and the UTC date of the checkout,

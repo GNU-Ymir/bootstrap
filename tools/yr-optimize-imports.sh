@@ -37,7 +37,7 @@ if [ $# -eq 0 ]; then
     # both the committed and the not yet committed changes, since this runs
     # before a commit; sort -u because a file can appear in both lists
     set -- $( { git diff --name-only "$DEFAULT_BRANCH"...HEAD; git status --porcelain | cut -c4-; } \
-                  | grep -E '^(ymirc|ymirfmt)/(src|test)/.*\.yr$' | sort -u)
+                  | grep -E '^(ymirc|ymirfmt|ymirfmt/cli)/(src|test)/.*\.yr$' | sort -u)
 fi
 
 FILES=""
