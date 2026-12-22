@@ -50,6 +50,18 @@ typedef struct  _yrt_exception_header_t {
     // Set in phase 1
     _Unwind_Word cfa;
 
+    // True iff it is a panic, that only a boundary catches
+    uint8_t isPanic;
+
+    // The contract clause a panic reports violated, NULL for any other one
+    const char* clause;
+
+    // True iff the next catch it enters is the one of a boundary
+    uint8_t atBoundary;
+
+    // The exceptions in flight when that boundary was entered
+    struct _yrt_exception_header_t * boundaryStack;
+
     // stack other thrown exception in the current thread
     struct _yrt_exception_header_t * next;
 
@@ -159,8 +171,37 @@ void _yrt_i_exc_exception_cleanup (_Unwind_Reason_Code code, struct _Unwind_Exce
 void _yrt_exc_throw (char *file, char *function, unsigned line, void* data);
 
 /**
+ * Raise a panic up to the innermost boundary of the thread
+ * @params:
+ *    - clause: the violated contract clause, NULL for any other panic
+ *    - trace: the stack trace of the panic
+ * @info: prints the panic and aborts when the thread has no boundary, or already unwinds a panic
+ */
+__attribute__ ((noreturn)) void _yrt_i_exc_raise_panic (const char * file, const char * function, unsigned int line, const char * clause, _yrt_slice_t trace);
+
+/**
+ * Enter a boundary, the panics of the thread unwinding up to it until it is left
+ * @returns: the exceptions in flight, to give to `_yrt_exc_leave_boundary`
+ */
+void* _yrt_exc_enter_boundary ();
+
+/**
+ * Leave the innermost boundary of the thread
+ * @params:
+ *    - inFlight: what `_yrt_exc_enter_boundary` returned
+ *    - returned: false iff an exception or a panic leaves it, the next catch being the one of the boundary
+ */
+void _yrt_exc_leave_boundary (void* inFlight, uint8_t returned);
+
+/**
+ * Create the `&PanicError` a boundary returns, defined in core::exception::panicking
+ */
+void* _yrt_exc_create_panic (const char * file, const char * function, uint32_t line, const char * clause, _yrt_slice_t trace);
+
+/**
  * Runtime function called by the catch statement
  * @returns: the exception that was thrown (in the current thread)
+ * @info: raises a panic again, unless the catch is the one of a boundary, which raises anything else again
  */
 void* _yrt_exc_begin_catch (struct _Unwind_Exception* unwindHeader);
 

@@ -7,12 +7,18 @@
 __attribute__ ((noreturn)) void _yrt_i_exc_terminate (const char * msg, const char * file, const char * func, unsigned int line);
 
 /**
- * Terminate the program with a panic signal
+ * Print where a panic was raised, `clause` being the violated contract clause, NULL for any other panic
+ */
+void _yrt_i_exc_print_panic (const char* file, const char * function, unsigned int line, const char * clause);
+
+/**
+ * Raise a panic, unwound up to the innermost boundary of the thread
+ * @info: terminates the program with a panic signal when the thread has no boundary, or already unwinds a panic
  */
 void _yrt_exc_panic (const char* file, const char * function, unsigned int line);
 
 /**
- * Terminate the program with a panic signal, the contract clause `clause` being violated
+ * Raise a panic as `_yrt_exc_panic` does, the contract clause `clause` being violated
  */
 void _yrt_exc_contract_violation (const char* file, const char * function, unsigned int line, const char * clause);
 
