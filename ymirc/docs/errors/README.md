@@ -448,6 +448,8 @@ deliberately carry no code, and have no page here.
 | [E4429](E4429.md) | `CONTRACT_CTOR_SELF` | <> is built by the constructor, it has no value on entry |
 | [E4430](E4430.md) | `CONTRACT_OLD_BORROW` | old cannot capture the borrowing type <> |
 | [E4431](E4431.md) | `INVARIANT_UNROLLED` | an unrolled loop cannot take an invariant |
+| [E4432](E4432.md) | `INCLUSIVE_RANGE_INDEX` | an inclusive range cannot index a value of type <> |
+| [E4433](E4433.md) | `UNWRITTEN_RANGE_INDEX` | only a range written in the index can index a value of type <> |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
