@@ -4,7 +4,8 @@
 #   stage0  the compiler STAGE0_COMPILER, `<name> <version>` of a gyllir `[compiler]` table
 #           (.github/scripts/stage0-version.sh), builds ymirc and brokkr: /deb/stage0, without a std
 #   stage1  that brokkr builds midgard: /deb/stage1, brokkr and midgard
-#   stage2  that one builds every target again: /deb/release, the .deb that is released
+#   stage2  that one builds every target again, and ymirfmt: /deb/release, the .deb that is released
+#   install the .deb of stage2 installed on a bare image, ymirfmt checking a file there
 #   wasm    the brokkr of stage2 builds the midgard of wasm32-wasip1 with the clang of a wasi-sdk:
 #           /wasm/release, the zip released beside the .deb
 # `test` installs the stage1 .deb and builds the test executables of ymirc, brokkr, ymirfmt and midgard with
@@ -73,11 +74,23 @@ RUN dpkg -i /deb/stage0/*.deb \
 
 FROM stage1 AS stage2
 RUN dpkg -i /deb/stage1/*.deb \
-    && rm -rf ymirc/.target brokkr/.target midgard/.target \
+    && rm -rf ymirc/.target brokkr/.target midgard/.target ymirfmt/.target \
     && gyllir build brokkr --release \
     && gyllir build midgard.gymidgard_release --release \
     && for t in gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
-    && tools/make-deb.sh /deb/release --with-midgard
+    && gyllir build ymirfmt.cli --release \
+    && tools/make-deb.sh /deb/release --with-midgard --with-ymirfmt
+
+# Not built on the toolchain: what the .deb needs has to come from its own dependencies.
+FROM ubuntu:26.04 AS install
+COPY --from=stage2 /deb/release /deb
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /deb/*.deb \
+    && rm -rf /var/lib/apt/lists/*
+COPY ymirfmt/test_resources/format/alignment.yr ymirfmt/test_resources/format/alignment.fmt /check/
+RUN test "$(ymirfmt --version)" = "ymirfmt $(dpkg-query -W -f '${Version}' brokkr)" \
+    && ymirfmt --check /check/alignment.fmt \
+    && { status=0; ymirfmt --check /check/alignment.yr || status=$?; test "$status" -eq 1; }
 
 # gyllir archives with the `ar` of the PATH and merges the objects of a target with its `ld -r`: they
 # are the llvm-ar and the wasm-ld of the sdk, `ld` a script since lld picks its flavor from its name.
