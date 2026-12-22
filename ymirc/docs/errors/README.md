@@ -547,6 +547,9 @@ deliberately carry no code, and have no page here.
 | [E5020](E5020.md) | `OBLIGATION_COUNTER` | the solver finds values failing the clause <> of <> |
 | [E5021](E5021.md) | `INVARIANT_COUNTER` | the solver finds values failing the clause <> <> |
 | [E5022](E5022.md) | `MISMATCH_YIL_VERSION` | the YIL byte file has the version <> instead of <> |
+| [E5023](E5023.md) | `CLAUSE_UNTESTED` | no interval test reaches the clause <> of <> |
+| [E5024](E5024.md) | `INVARIANT_UNTESTED` | no interval test reaches the clause <> <> |
+| [E5025](E5025.md) | `ACCESS_COUNTER` | the solver finds values making the access out of bounds |
 
 ## Retired
 
