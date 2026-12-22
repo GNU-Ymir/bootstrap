@@ -2,8 +2,8 @@
 
 The Ymir compiler, self-hosted: `ymirc`, the frontend (`ymirc/`), `brokkr`, the
 compiler that lowers what `ymirc` produces through LLVM (`brokkr/`), `midgard`, the standard
-library they ship with (`midgard/`), and `ymirfmt`, the formatter (`ymirfmt/`). `brokkr`
-and `midgard` are released together, as one `brokkr_<version>_amd64.deb`, the midgard
+library they ship with (`midgard/`), and `ymirfmt`, the formatter (`ymirfmt/`). `brokkr`,
+`midgard` and `ymirfmt` are released together, as one `brokkr_<version>_amd64.deb`, the midgard
 of `wasm32-wasip1` beside it as `midgard-wasm32-wasip1_<version>.zip`.
 
 ## Frontend
@@ -54,13 +54,14 @@ and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; 
 gyllir build ymirc                                # ymirc/libymirc.a
 gyllir build brokkr --release                     # brokkr/bin/brokkr, ymirc included
 gyllir build midgard.gymidgard_release --release  # midgard, with -nostdinc: a brokkr of these sources builds it
-tools/make-deb.sh <dir> --with-midgard            # <dir>/brokkr_<version>_amd64.deb from what the lines above built
+gyllir build ymirfmt.cli --release                # ymirfmt/bin/ymirfmt
+tools/make-deb.sh <dir> --with-midgard --with-ymirfmt  # <dir>/brokkr_<version>_amd64.deb from what the lines above built
 tools/make-wasm-zip.sh <dir>                      # <dir>/midgard-wasm32-wasip1_<version>.zip from the midgard.gymidgard_wasm_* archives
 ```
 
 A release is built in three stages (`Dockerfile`): the compiler `.github/scripts/stage0-version.sh`
 names (the last brokkr of the minor before the one being built) builds brokkr, which builds midgard, and that pair
-builds everything again; the stage `wasm` then has that brokkr build the midgard of `wasm32-wasip1` with the
+builds everything again, and `ymirfmt`; the stage `wasm` then has that brokkr build the midgard of `wasm32-wasip1` with the
 wasi-sdk `WASI_SDK_VERSION` names in `YMIR_VERSION`. The version comes from the pull requests merged since the last tag
 (`.github/scripts/next-version.sh`): a minor for a `[feat]` or a `[breaking]`, a patch for `[fix]`
 only. `release.yml` runs on a commit whose CI passed, pushes the `chore: release <version>` commit
@@ -69,7 +70,7 @@ and its tag, and publishes the .deb and the zip, which `sudo unzip <zip> -d /usr
 
 ## Formatting
 
-`ymirfmt`, which `gyllir build ymirfmt.cli --release` writes into `ymirfmt/bin/`, is not in the .deb yet.
+The .deb installs `ymirfmt` as `/usr/bin/ymirfmt`, beside `brokkr`, with its bash completion.
 
 ```sh
 ymirfmt FILE...           # rewrites the files in their canonical form, the ones already in it not being written
@@ -133,7 +134,7 @@ ymirc/docs/errors/     one page per diagnostic code, indexed by ymirc/docs/error
 brokkr/                the LLVM compiler, its sources (src/) and unit tests (test/)
 ymirfmt/               the formatter library, its sources (src/), tests (test/) and their cases (test_resources/), and its command line (cli/)
 midgard/               the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
-packaging/             the control file of the .deb and the bash completion of brokkr
+packaging/             the control file of the .deb and the bash completions of brokkr and ymirfmt
 tools/                 the scripts of the repository (set-version, make-deb, gc-stats, ...)
 ```
 
