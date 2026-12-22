@@ -1,8 +1,9 @@
 # Ymir
 
 The Ymir compiler, self-hosted: `ymirc`, the frontend (`ymirc/`), `brokkr`, the
-compiler that lowers what `ymirc` produces through LLVM (`brokkr/`), and `midgard`, the standard
-library they ship with (`midgard/`). They are released together, as one `brokkr_<version>_amd64.deb`, the midgard
+compiler that lowers what `ymirc` produces through LLVM (`brokkr/`), `midgard`, the standard
+library they ship with (`midgard/`), and `ymirfmt`, the library of the formatter (`ymirfmt/`). `brokkr`
+and `midgard` are released together, as one `brokkr_<version>_amd64.deb`, the midgard
 of `wasm32-wasip1` beside it as `midgard-wasm32-wasip1_<version>.zip`.
 
 ## Frontend
@@ -23,7 +24,7 @@ The frontend pipeline has three stages:
 
 All three stages are driven by the `Parser` class (`ymirc/src/ymirc/parser.yr`).
 
-`ymirc/` and `midgard/` are packages with a `gyllir.toml` of their own, which the `gyllir.toml` of
+`ymirc/`, `ymirfmt/` and `midgard/` are packages with a `gyllir.toml` of their own, which the `gyllir.toml` of
 the root declares as path targets, each building its artifacts in its folder. The root declares
 `brokkr` itself, linking the `ymirc` path target:
 
@@ -31,13 +32,14 @@ the root declares as path targets, each building its artifacts in its folder. Th
 |---|---|
 | `ymirc` | `ymirc/libymirc.a`, the frontend library, which other packages (ymir-lsp) depend on with `link-targets = ["ymirc"]` |
 | `brokkr` | `brokkr/bin/brokkr`, the compiler |
+| `ymirfmt.ymirfmt` | `ymirfmt/libymirfmt.a`, the formatter library, writing the canonical form of a source |
 | `midgard.gymidgard_release`, `midgard.gymidgard_debug`, `midgard.gymidgard_tests` | `midgard/libgymidgard_*.a`, the runtime of midgard |
 | `midgard.midgard_tests` | midgard's test suite |
 | `midgard.gymidgard_wasm_release`, `midgard.gymidgard_wasm_debug`, `midgard.gymidgard_wasm_tests` | `midgard/libgymidgard_wasm_*.a`, the runtime of midgard for `wasm32-wasip1`, built with the clang of a wasi-sdk |
 
 A command run from the root builds every package with the compiler of the root (its `gyllir.toml`
 and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; one run from
-`ymirc/` or `midgard/` builds that package alone.
+`ymirc/`, `ymirfmt/` or `midgard/` builds that package alone.
 
 ## Requirements
 
@@ -70,6 +72,7 @@ The project has an extensive self-test suite comparing compiler output against g
 
 ```sh
 gyllir test ymirc
+gyllir test ymirfmt.ymirfmt   # the formatter alone, `ymirfmt` being ymirc's suite as well
 ```
 
 This builds and runs `ymirc/ymirc.test`, from `ymirc/`, where it reads its `test_resources/`. To
@@ -111,6 +114,7 @@ ymirc/test/            self-test suite sources
 ymirc/test_resources/  inputs and golden output files used by the self-tests
 ymirc/docs/errors/     one page per diagnostic code, indexed by ymirc/docs/errors/README.md
 brokkr/                the LLVM compiler, its sources (src/) and unit tests (test/)
+ymirfmt/               the formatter library, its sources (src/), tests (test/) and their cases (test_resources/)
 midgard/               the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
 packaging/             the control file of the .deb and the bash completion of brokkr
 tools/                 the scripts of the repository (set-version, make-deb, gc-stats, ...)

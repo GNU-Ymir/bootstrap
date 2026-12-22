@@ -1,0 +1,484 @@
+in renderer;
+
+use ymirfmt::format::{doc, span};
+
+use std::stream;
+
+/**
+ * The text of a document, on lines of at most `width` characters where its
+ * groups allow it
+ */
+@final
+pub class Renderer {
+
+    let _width: usize;
+
+    let dmut _out: &StringStream = copy StringStream();
+
+    // The bytes written in `_out`
+    let mut _written: usize = 0us;
+
+    // The line being written, and its bytes that are tokens, not to be trimmed
+    let mut _line: [c8]  = "";
+    let mut _kept: usize = 0us;
+
+    let mut _col: usize = 0us;
+
+    // Whether the last line written is empty
+    let mut _blank: bool = true;
+
+    // The widest line written
+    let mut _max: usize = 0us;
+
+    // The lines written
+    let mut _lines: usize = 0us;
+
+    let mut _spans: [Span] = [];
+
+    pub self (width: usize, col: usize = 0us)
+        with _width = width
+        , _line = spaces(col)
+        , _col = col
+    {}
+
+    /**
+     * Write `doc`, its line breaks indented by `ind`, flat if `flat`
+     */
+    pub fn render(mut self, doc: &Doc, ind: usize = 0us, flat: bool = false) {
+        let mut stack: [(usize, bool, &Doc)] = copy [(ind, flat, doc)];
+        while (stack.len != 0us) {
+            let (i, f, d) = stack[$ - 1us];
+            stack = stack[0us .. $ - 1us];
+            match d.kind {
+                DocKind::TOKEN => self:.token(d.text, d.first, d.last);
+                DocKind::RAW   => self:.raw(d.text);
+                DocKind::TEXT  => self:.write(d.text);
+                DocKind::SPLIT => self:.split(d, i);
+                DocKind::LINE => {
+                    if (f) self:.write(" ");
+                    else self:.newline(i);
+                }
+                DocKind::SOFT => {
+                    if (!f) self:.newline(i);
+                }
+                DocKind::HARD  => self:.newline(i);
+                DocKind::BLANK => self:.blank(i);
+                DocKind::GROUP => {
+                    let flatten = f || (!d.hard && self.fits((i, true, d.children[0us]), stack));
+                    stack ~= [(i, flatten, d.children[0us])];
+                }
+                DocKind::INDENT => {
+                    stack ~= [(i + d.n, f, d.children[0us])];
+                }
+                DocKind::ALIGN => {
+                    stack ~= [(self._col, f, d.children[0us])];
+                }
+                DocKind::CONCAT => {
+                    for j in 0us .. d.children.len {
+                        stack ~= [(i, f, d.children[d.children.len - 1us - j])];
+                    }
+                }
+                DocKind::LIST => {
+                    if (f || (!d.hard && self.fits((i, true, d), stack))) {
+                        stack ~= [(i, true, flatList(d))];
+                    } else {
+                        stack ~= [(i, false, self.brokenList(d, i))];
+                    }
+                }
+                DocKind::FILL => {
+                    let flatten = f || (!d.hard && self.fits((i, true, d), stack));
+                    for j in 0us .. d.children.len {
+                        let k = d.children.len - 1us - j;
+                        stack ~= [(i, flatten, d.children[k])];
+                        if (k != 0us)
+                            stack ~= [(i, flatten, copy Doc(DocKind::FILLSEP, children-> copy [d.children[k]]))];
+                    }
+                }
+                DocKind::FILLSEP => {
+                    let c = d.children[0us];
+                    if (f || (!c.hard && (self.fitsAfterSpace(c, i, stack) || self.fitsHead(c, i)))) self:.write(" ");
+                    else self:.newline(i);
+                }
+            }
+        }
+    }
+
+    /**
+     * @returns: whether a space then `d` fit on the current line
+     */
+    fn fitsAfterSpace(self, d: &Doc, ind: usize, rest: [(usize, bool, &Doc)])-> bool {
+        if (self._col + 1us + d.width > self._width) return false;
+        let r = copy Renderer(self._width, col-> self._col + 1us);
+        r.fits((ind, true, d), rest[0us .. (if (rest.len != 0us) { rest.len - 1us } else { 0us })])
+    }
+
+    /**
+     * @returns: whether `d` holds a string literal split even on a line of its own, indented by `ind`, and a space then
+     * its first piece fit on the current line
+     */
+    fn fitsHead(self, d: &Doc, ind: usize)-> bool {
+        if (ind + d.width <= self._width) return false;
+        let mut before = 0us;
+        for c in d.children {
+            if (c.kind == DocKind::SPLIT && c.text.len >= 3us) {
+                let content = c.text[1us .. $ - 1us];
+                let quoted  = before + 2us;
+                let cut     = cutAt(content, cast!i64(self._width) - cast!i64(ind + quoted));
+                return cut != 0us && self._col + 1us + quoted + source::width(content[0us .. cut]) <= self._width;
+            }
+
+            before += c.width;
+        }
+
+        false
+    }
+
+    /**
+     * @returns: the text written, ending with a line break
+     */
+    pub fn finish(mut self)-> [c8] {
+        self:.flush();
+        self._out[]
+    }
+
+    /**
+     * @returns: where the tokens were written
+     */
+    pub fn spans(self)-> [Span] {
+        self._spans
+    }
+
+    /**
+     * @returns: the width of the widest line written
+     */
+    pub fn widest(self)-> usize {
+        let cur = source::width(self._line);
+        if (cur > self._max) return cur;
+        self._max
+    }
+
+    /*!
+     * ====================================================================================================
+     * =======================================          LISTS          ====================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the layout of the broken list `d`: its items aligned after its
+     * opening, or indented on the lines following it when they would
+     * overflow there, its positional items sharing a line when they fit, and
+     * each named one on its own
+     */
+    fn brokenList(self, d: &Doc, ind: usize)-> &Doc {
+        let open  = d.children[0us];
+        let close = d.children[$ - 1us];
+        let items = d.children[1us .. $ - 1us];
+
+        let mut body: [&Doc] = [];
+        if (d.n != 0us) {
+            let mut pos: [&Doc] = [];
+            for j in 0us .. d.n {
+                if (j != 0us) pos ~= [Doc::mk(DocKind::LINE)];
+                pos ~= [items[j]];
+            }
+
+            body ~= [Doc::group(Doc::concat(pos))];
+        }
+
+        for j in d.n .. items.len {
+            if (body.len != 0us) body ~= [Doc::mk(DocKind::LINE)];
+            body ~= [items[j]];
+        }
+
+        let aligned     = Doc::concat(copy [open, Doc::align(Doc::concat(body)), close]);
+        let (a, aLines) = self.trial(aligned, ind);
+        if (a <= self._width && aLines <= items.len) return aligned;
+
+        let indented = Doc::concat(copy [open,
+                                         Doc::indent(4us, Doc::concat(copy [Doc::mk(DocKind::SOFT)] ~ body)),
+                                         Doc::mk(DocKind::SOFT),
+                                         close]);
+        let (b, bLines) = self.trial(indented, ind);
+        if (a <= self._width && (aLines <= bLines || b > self._width)) return aligned;
+        if (b <= self._width || b < a) return indented;
+        aligned
+    }
+
+    /**
+     * @returns: the width of the widest line of `d` rendered broken from the
+     * current column, and its number of lines
+     */
+    fn trial(self, d: &Doc, ind: usize)-> (usize, usize) {
+        let dmut r = copy Renderer(self._width, col-> self._col);
+        r:.render(d, ind-> ind);
+        (r.widest(), r._lines + 1us)
+    }
+
+    /*!
+     * ====================================================================================================
+     * =======================================          FITTING          ==================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: whether `first`, then what follows it on its line, fits in
+     * what is left of the current line
+     */
+    fn fits(self, first: (usize, bool, &Doc), rest: [(usize, bool, &Doc)])-> bool {
+        let mut rem                         = cast!i64(self._width) - cast!i64(self._col);
+        let mut cmds: [(usize, bool, &Doc)] = copy [first];
+        let mut next                        = rest.len;
+        while (rem >= 0i64) {
+            if (cmds.len == 0us) {
+                if (next == 0us) return true;
+                next -= 1us;
+                cmds = copy [rest[next]];
+            }
+
+            let (i, f, d) = cmds[$ - 1us];
+            cmds = cmds[0us .. $ - 1us];
+            match d.kind {
+                DocKind::TOKEN | DocKind::TEXT | DocKind::SPLIT | DocKind::RAW => {
+                    rem -= cast!i64(d.width);
+                    if (d.text.len != 0us && hasLineBreak(d.text)) return rem >= 0i64;
+                }
+                DocKind::LINE => {
+                    if (!f) return true;
+                    rem -= 1i64;
+                }
+                DocKind::SOFT => {
+                    if (!f) return true;
+                }
+                DocKind::HARD | DocKind::BLANK => return true;
+                DocKind::GROUP => {
+                    cmds ~= [(i, f && !d.hard, d.children[0us])];
+                }
+                DocKind::INDENT | DocKind::ALIGN => {
+                    cmds ~= [(i, f, d.children[0us])];
+                }
+                DocKind::CONCAT => {
+                    for j in 0us .. d.children.len {
+                        cmds ~= [(i, f, d.children[d.children.len - 1us - j])];
+                    }
+                }
+                DocKind::LIST => {
+                    if (f) {
+                        cmds ~= [(i, true, flatList(d))];
+                    } else {
+                        rem -= cast!i64(d.children[0us].width);
+                        return rem >= 0i64;
+                    }
+                }
+                DocKind::FILL => {
+                    if (f) {
+                        rem -= cast!i64(d.width);
+                    } else {
+                        rem -= cast!i64(d.children[0us].width);
+                        return rem >= 0i64;
+                    }
+                }
+                DocKind::FILLSEP => {
+                    if (!f) return true;
+                    rem -= 1i64;
+                }
+            }
+        }
+
+        false
+    }
+
+    /*!
+     * ====================================================================================================
+     * =======================================          WRITING          ==================================
+     * ====================================================================================================
+     */
+
+    fn token(mut self, text: [c8], first: usize, last: usize) {
+        let start         = self._written + self._line.len;
+        let mut lineStart = 0us;
+        for j in 0us .. text.len if text[j] == '\n' {
+            self._line ~= text[lineStart .. j];
+            self:.endLine(trim-> false);
+            lineStart = j + 1us;
+        }
+
+        self._line ~= text[lineStart .. $];
+        self._kept = self._line.len;
+        self._col = source::width(self._line);
+        self._spans ~= [Span(first, last, start, self._written + self._line.len)];
+    }
+
+    /**
+     * Write `text` as it is
+     */
+    fn raw(mut self, text: [c8]) {
+        let mut lineStart = 0us;
+        for j in 0us .. text.len if text[j] == '\n' {
+            self._line ~= text[lineStart .. j];
+            self:.endLine(trim-> false);
+            lineStart = j + 1us;
+        }
+
+        self._line ~= text[lineStart .. $];
+        self._col = source::width(self._line);
+    }
+
+    /**
+     * Write `text`, its continuation lines indented by the column it starts at
+     */
+    fn write(mut self, text: [c8]) {
+        let base          = self._col;
+        let mut lineStart = 0us;
+        for j in 0us .. text.len if text[j] == '\n' {
+            self._line ~= text[lineStart .. j];
+            self:.endLine(trim-> true);
+            self._line = spaces(base);
+            lineStart = j + 1us;
+        }
+
+        self._line ~= text[lineStart .. $];
+        self._col = source::width(self._line);
+    }
+
+    /**
+     * Write the string literal `d`, split at spaces into literals joined by
+     * `~` on lines indented by `base` if it overflows
+     */
+    fn split(mut self, d: &Doc, base: usize) {
+        if (self._col + d.width <= self._width || d.text.len < 3us) {
+            self:.token(d.text, d.first, d.last);
+            return;
+        }
+
+        let start    = self._written + self._line.len;
+        let mut rest = d.text[1us .. $ - 1us];
+        let mut lead = "\"";
+        loop {
+            let avail = cast!i64(self._width) - cast!i64(self._col) - cast!i64(lead.len) - 1i64;
+            let cut   = if (cast!i64(source::width(rest)) <= avail) { rest.len } else { cutAt(rest, avail) };
+            if (cut == 0us || cut >= rest.len) {
+                self._line ~= f"${lead}${rest}\"";
+                break;
+            }
+
+            self._line ~= f"${lead}${rest[0us .. cut]}\"";
+            self._kept = self._line.len;
+            self:.endLine(trim-> true);
+            self._line = spaces(base);
+            self._col = base;
+            rest = rest[cut .. $];
+            lead = "~ \"";
+        }
+
+        self._kept = self._line.len;
+        self._col = source::width(self._line);
+        self._spans ~= [Span(d.first, d.last, start, self._written + self._line.len)];
+    }
+
+    fn newline(mut self, ind: usize) {
+        if (self._kept != 0us || !isBlank(self._line)) {
+            self:.endLine(trim-> true);
+        }
+
+        self._line = spaces(ind);
+        self._col = ind;
+    }
+
+    fn blank(mut self, ind: usize) {
+        self:.newline(ind);
+        if (!self._blank) {
+            self._line = "";
+            self:.endLine(trim-> true);
+        }
+
+        self._line = spaces(ind);
+        self._col = ind;
+    }
+
+    /**
+     * End the current line, its trailing spaces removed if `trim`
+     */
+    fn endLine(mut self, trim: bool) {
+        let mut line = self._line;
+        if (trim) {
+            let mut e = line.len;
+            while (e > self._kept && (line[e - 1us] == ' ')) { e -= 1us; }
+            line = line[0us .. e];
+        }
+
+        let w = source::width(line);
+        if (w > self._max) self._max = w;
+        self._lines += 1us;
+        self._out:.write(line);
+        self._out:.write('\n');
+        self._written += line.len + 1us;
+        self._blank = (line.len == 0us);
+        self._line = "";
+        self._kept = 0us;
+        self._col = 0us;
+    }
+
+    fn flush(mut self) {
+        let mut e = self._line.len;
+        while (e > self._kept && self._line[e - 1us] == ' ') { e -= 1us; }
+        if (e != 0us) {
+            self._line = self._line[0us .. e];
+            self:.endLine(trim-> false);
+        }
+    }
+}
+
+/**
+ * @returns: the list `d` written on a line
+ */
+fn flatList(d: &Doc)-> &Doc {
+    let mut parts: [&Doc] = copy [d.children[0us]];
+    let items             = d.children[1us .. $ - 1us];
+    for j in 0us .. items.len {
+        if (j != 0us) parts ~= [Doc::mk(DocKind::LINE)];
+        parts ~= [items[j]];
+    }
+
+    parts ~= [d.children[$ - 1us]];
+    Doc::concat(parts)
+}
+
+/**
+ * @returns: where to cut the content of a string literal for its head to be
+ * at most `avail` characters long: after the last space fitting, or after the
+ * first one when none does; 0 when it has none
+ */
+fn cutAt(content: [c8], avail: i64)-> usize {
+    let mut best  = 0us;
+    let mut chars = 0i64;
+    for k in 0us .. content.len {
+        if ((cast!u8(content[k]) & 0xC0u8) != 0x80u8) chars += 1i64;
+        let isCut = content[k] == ' ' && (k == 0us || content[k - 1us] != '\\') && k + 1us < content.len;
+        if (isCut) {
+            if (chars <= avail || best == 0us) best = k + 1us;
+            if (chars > avail) break;
+        }
+    }
+
+    best
+}
+
+fn hasLineBreak(text: [c8])-> bool {
+    for c in text if c == '\n' {
+        return true;
+    }
+
+    false
+}
+
+fn isBlank(s: [c8])-> bool {
+    for c in s if c != ' ' {
+        return false;
+    }
+
+    true
+}
+
+fn spaces(n: usize)-> [c8] {
+    copy [' '; n]
+}

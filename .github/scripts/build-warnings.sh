@@ -41,7 +41,7 @@ count=0
 # annotation needs it from the root of the repository.
 locate() {
     local p
-    for p in "" ymirc/ midgard/; do
+    for p in "" ymirc/ midgard/ ymirfmt/; do
         if [ -f "$p$1" ]; then echo "$p$1"; return; fi
     done
     echo "$1"

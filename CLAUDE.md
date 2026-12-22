@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 and compiled by `brokkr`, in the package `ymirc/`. It parses Ymir source, performs semantic
 validation, and lowers the result to an intermediate language (YIL). This repository also holds `brokkr/`, the compiler
 lowering that YIL through LLVM (its own `brokkr/CLAUDE.md`), and `midgard/`, the standard library
-(`midgard/CLAUDE.md`), released together as one .deb; see `README.md` for the targets and the
+(`midgard/CLAUDE.md`), released together as one .deb, and `ymirfmt/`, the formatter library; see `README.md` for the targets and the
 three stages a release is built in.
 
 ## Issue tracking (Plane)
@@ -60,7 +60,7 @@ Commit policy:
 - commit message are just one line long
 
 Before committing, run `tools/yr-optimize-imports.sh`: it rewrites the `use` block of every
-`.yr` file under `ymirc/src/` and `ymirc/test/` the branch changed into its canonical form — nested groups
+`.yr` file under the `src/` and `test/` of `ymirc/` and `ymirfmt/` the branch changed into its canonical form — nested groups
 merged, duplicates dropped, roots sorted with `std` last. With no argument it finds those files
 itself, it is idempotent, and it rewrites nothing when a file is already tidy (so it never bumps
 an mtime and never makes `gyllir` recompile an untouched tree). It never touches
@@ -73,7 +73,7 @@ compilation**, so the run belongs before the final `gyllir test`, not after.
 ## Build / run / test
 
 Build system is `gyllir` (1.18.1 or later, built with the `brokkr` on `PATH`). The root
-`gyllir.toml` declares `ymirc` and `midgard` as path targets, the packages of `ymirc/` and
+`gyllir.toml` declares `ymirc`, `ymirfmt` and `midgard` as path targets, the packages of `ymirc/`, `ymirfmt/` and
 `midgard/` with a `gyllir.toml` of their own, and `brokkr` linking `ymirc`. Run the commands from
 the root, where they share its compiler and `.deps/`; they name the `ymirc` target, `brokkr`,
 `midgard` and `midgard.<target>` being the others. Each package keeps its `.target/` and its
@@ -90,6 +90,9 @@ artifacts in its own folder.
   build jobs of `gyllir test` are `--build-jobs N`, its `-j` is the one of the test runner.
   The binary is instrumented only when the build is asked a report: `./ymirc.test -cov` prints
   `TOTAL:0/0` after a plain `--dry`, so build it with `gyllir test ymirc --dry -cov` (`-m`, `-ct`).
+- `gyllir test ymirfmt.ymirfmt` → builds and runs `ymirfmt/ymirfmt.test`. `gyllir test ymirfmt` also
+  builds and runs the tests of `ymirc`, its path target. A case is `ymirfmt/test_resources/format/<name>.yr`
+  and its canonical form `<name>.fmt`, listed in `CASES` of `ymirfmt/test/format.yr`.
 - `gyllir build --release` / `gyllir test --release` for release-mode builds.
 
 ### Measuring allocation

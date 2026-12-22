@@ -1,0 +1,365 @@
+in implem;
+
+use ymirc::syntax::declaration::module;
+
+use ymirfmt::format::{builder, decl_range, doc, source, use_block};
+
+/**
+ * The separator written before a token
+ */
+pub enum Sep: u8
+| AUTO  = 0u8 // a space or nothing, from the tokens around it
+| NONE  = 1u8
+| SPACE = 2u8
+| PAD   = 3u8 // `_pad` spaces
+| LINE  = 4u8
+| HARD  = 5u8
+| SOFT  = 6u8; // nothing, or a line break
+
+/**
+ * What the layout of a token was decided as
+ */
+pub enum Role: u8
+| NONE         = 0u8
+| LAMBDA_CLOSE = 1u8 // the `|` closing the parameters of a lambda
+| CTOR         = 2u8 // the `self` of a constructor, spaced from its parameters
+| SPLIT        = 3u8 // a string literal that can be split, aligned on itself
+| SPLIT_CHAIN  = 4u8 // a string literal that can be split, aligned on the `~` chain it is an operand of
+| CLAUSE       = 5u8; // the word starting a contract clause or an invariant, an identifier elsewhere
+
+/**
+ * The document of the tokens of a source, written in their order
+ */
+@final
+pub class Printer {
+
+    pub let src: &Source;
+
+    let dmut _b: &Builder = copy Builder();
+
+    // The next token to write
+    let mut _cursor: usize = 0us;
+
+    // The separator before the next token
+    let mut _sep: Sep   = Sep::AUTO;
+    let mut _pad: usize = 0us;
+
+    // Whether an empty line of the source before the next token is kept
+    let mut _blankOk: bool = false;
+
+    // Whether the line breaks of the source are kept before the tokens the tree does not place
+    pub let mut preserve: bool = false;
+
+    // The gap whose comments were written, and how many of them
+    let mut _gapAt: usize   = 0us;
+    let mut _gapDone: usize = 0us;
+
+    // Whether a comment written forces a line break before the next token
+    let mut _forceHard: bool = false;
+
+    // Whether an own line comment was written before the next token, and
+    // what it is to be separated from it by
+    let mut _afterComment: bool = false;
+    let mut _commentSep: Sep    = Sep::HARD;
+
+    pub let dmut roles: [Role];
+
+    // The number of indentation levels the next lines are in
+    pub let mut depth: usize = 0us;
+
+    // The number of declarations the current one is in
+    pub let mut declDepth: usize = 0us;
+
+    let mut _decls: [DeclRange] = [];
+
+    let mut _uses: [UseBlock] = [];
+
+    // Whether the expression being written is an item of a list, out of any block
+    pub let mut inList: bool = false;
+
+    pub self (src: &Source)
+        with src = src
+        , roles = copy [Role::NONE; src.len]
+    {}
+
+    /**
+     * @returns: the layout of the module `m`
+     */
+    pub fn print(mut self, m: &ModuleDecl)-> &Doc {
+        let n      = self.src.len;
+        let mut lo = 0us;
+        if (!m.name.isEof && self.src.isTok(0us, "in")) {
+            for i in 0us .. n if self.src.isTok(i, ";") {
+                lo = i + 1us;
+                break;
+            }
+        }
+
+        DeclarationPrinter::declarations(alias self, m.block.decls, lo, n, topLevel-> true);
+        self:.flushTo(n);
+        self:.gap(n, all-> true);
+        self._b:.finish()
+    }
+
+    /**
+     * @returns: the tokens of the declarations, in their order
+     */
+    pub fn decls(self)-> [DeclRange] {
+        self._decls
+    }
+
+    /**
+     * @returns: the blocks of `use` declarations rewritten
+     */
+    pub fn uses(self)-> [UseBlock] {
+        self._uses
+    }
+
+    /**
+     * Record the tokens of a declaration
+     */
+    pub fn addDecl(mut self, d: DeclRange) {
+        self._decls ~= [d];
+    }
+
+    /**
+     * Record a block of `use` declarations rewritten
+     */
+    pub fn addUses(mut self, u: UseBlock) {
+        self._uses ~= [u];
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================          WRITING          =====================================
+     * ====================================================================================================
+     */
+
+    pub fn indent(mut self) {
+        self._b:.open(DocKind::INDENT, n-> INDENT);
+        self.depth += 1us;
+    }
+
+    pub fn dedent(mut self) {
+        self._b:.close();
+        self.depth -= 1us;
+    }
+
+    /**
+     * Open a group of kind `kind` starting with the token `at`, what comes
+     * before it written outside of it
+     */
+    pub fn open(mut self, kind: DocKind, at: usize, n: usize = 0us) {
+        self:.flushTo(at);
+        self:.gap(at, all-> true);
+        self:.separate(at);
+        self._sep = Sep::NONE;
+        self._afterComment = false;
+        self._forceHard = false;
+        self._b:.open(kind, n-> n);
+    }
+
+    pub fn openHere(mut self, kind: DocKind, n: usize = 0us) {
+        self._b:.open(kind, n-> n);
+    }
+
+    pub fn close(mut self) {
+        self._b:.close();
+    }
+
+    /**
+     * Separate the token `at` from the previous one by `sep`, an empty line of
+     * the source between them being kept if `blank`
+     */
+    pub fn sepAt(mut self, sep: Sep, at: usize, blank: bool = false) {
+        self:.flushTo(at);
+        if (self._cursor != at) return;
+        self._sep = sep;
+        self._blankOk = blank;
+    }
+
+    /**
+     * Separate the token `at` from the previous one by `n` spaces
+     */
+    pub fn padAt(mut self, n: usize, at: usize) {
+        self:.flushTo(at);
+        if (self._cursor != at) return;
+        self._sep = Sep::PAD;
+        self._pad = n;
+    }
+
+    /**
+     * Write the tokens up to `to`, excluded
+     */
+    pub fn flushTo(mut self, to: usize) {
+        let end = if (to > self.src.len) { self.src.len } else { to };
+        while (self._cursor < end) {
+            self:.tok(self._cursor);
+        }
+    }
+
+    /**
+     * Write the token `i`, after the tokens preceding it, the comments before
+     * it and its separator
+     */
+    pub fn tok(mut self, i: usize) {
+        if (i < self._cursor) return;
+        self:.flushTo(i);
+        self:.gap(i, all-> true);
+        self:.separate(i);
+        if (self.roles[i] == Role::SPLIT) {
+            self._b:.add(Doc::align(Doc::split(self.src.at(i), i)));
+        } else if (self.roles[i] == Role::SPLIT_CHAIN) {
+            self._b:.add(Doc::split(self.src.at(i), i));
+        } else {
+            self._b:.add(Doc::token(self.src.at(i), i, i));
+        }
+
+        self:.wrote(i + 1us);
+    }
+
+    /**
+     * Write the comma `i` after `sep`, at the start of a line if it breaks one,
+     * the `//` comment following it left at the end of the previous line
+     */
+    pub fn leadingComma(mut self, i: usize, sep: Sep) {
+        self:.flushTo(i);
+        let next     = self.src.gaps[i + 1us].comments;
+        let mut done = 0us;
+        if (self.src.gaps[i].comments.len == 0us && next.len != 0us && next[0us].isLine && next[0us].breaks == 0u32) {
+            self:.gap(i + 1us, all-> false);
+            done = self._gapDone;
+        }
+
+        self:.sepAt(sep, i);
+        self:.tok(i);
+        self._gapAt = i + 1us;
+        self._gapDone = done;
+        self:.sepAt(Sep::SPACE, i + 1us);
+    }
+
+    /**
+     * Write `text` in place of the tokens `first .. last`
+     */
+    pub fn replace(mut self, first: usize, last: usize, text: [c8]) {
+        self:.flushTo(first);
+        self:.gap(first, all-> true);
+        self:.separate(first);
+        self._b:.add(Doc::token(text, first, last));
+        self:.wrote(last + 1us);
+    }
+
+    fn wrote(mut self, next: usize) {
+        self._cursor = next;
+        self._sep = Sep::AUTO;
+        self._blankOk = false;
+        self._forceHard = false;
+        self._afterComment = false;
+    }
+
+    /**
+     * Write the comments of the gap before the token `i`: the ones on the
+     * line of the previous token, and if `all` the ones on their own lines
+     */
+    pub fn gap(mut self, i: usize, all: bool) {
+        if (self._gapAt != i) {
+            self._gapAt = i;
+            self._gapDone = 0us;
+        }
+
+        let g  = self.src.gaps[i];
+        let cs = g.comments;
+        while (self._gapDone < cs.len && cs[self._gapDone].breaks == 0u32 && !cs[self._gapDone].isRaw && i != 0us
+               && !self._afterComment) {
+            let c = cs[self._gapDone];
+            self._b:.add(Doc::text(f" ${c.text}"));
+            if (c.isLine) self._forceHard = true;
+            self._gapDone += 1us;
+        }
+
+        if (!all) return;
+        while (self._gapDone < cs.len) {
+            let c = cs[self._gapDone];
+            if (self._afterComment && self._commentSep == Sep::SPACE) {
+                self._b:.add(Doc::text(" "));
+            } else {
+                self:.lineBreak(c.breaks);
+            }
+
+            if (c.isRaw) {
+                self._b:.add(copy Doc(DocKind::RAW, text-> c.text));
+            } else {
+                self._b:.add(Doc::text(c.text));
+            }
+
+            self._gapDone += 1us;
+            let nextBreaks = if (self._gapDone < cs.len) { cs[self._gapDone].breaks } else { g.breaks };
+            self._afterComment = true;
+            self._forceHard = false;
+            self._commentSep = if (c.isLine || nextBreaks != 0u32) { Sep::HARD } else { Sep::SPACE };
+        }
+    }
+
+    /**
+     * Write the comments before the bracket `close` ending a block, an empty
+     * line of the source before each being kept
+     */
+    pub fn closingGap(mut self, close: usize) {
+        self._blankOk = true;
+        self:.gap(close, all-> true);
+        self._blankOk = false;
+    }
+
+    /**
+     * Write a line break, an empty line if the source had one there and it is kept
+     */
+    fn lineBreak(mut self, breaks: u32) {
+        if (self._blankOk && breaks >= 2u32) {
+            self._b:.add(Doc::mk(DocKind::BLANK));
+        } else {
+            self._b:.add(Doc::mk(DocKind::HARD));
+        }
+    }
+
+    /**
+     * Write the separator before the token `i`
+     */
+    fn separate(mut self, i: usize) {
+        if (i >= self.src.len) return;
+        let g = self.src.gaps[i];
+        if (self._afterComment) {
+            if (self._commentSep == Sep::HARD) self:.lineBreak(g.breaks);
+            else self._b:.add(Doc::text(" "));
+            self._afterComment = false;
+            return;
+        }
+
+        if (self._forceHard) {
+            self:.lineBreak(g.breaks);
+            self._forceHard = false;
+            return;
+        }
+
+        match self._sep {
+            Sep::AUTO => {
+                if (self.preserve && g.breaks != 0u32 && i != 0us) {
+                    self._b:.add(Doc::mk(DocKind::HARD));
+                } else if (i != 0us && Spacing::spaced(self, i - 1us, i)) {
+                    self._b:.add(Doc::text(" "));
+                }
+            }
+            Sep::NONE  => {}
+            Sep::SPACE => self._b:.add(Doc::text(" "));
+            Sep::PAD   => self._b:.add(Doc::text(spaces(self._pad)));
+            Sep::LINE  => self._b:.add(Doc::mk(DocKind::LINE));
+            Sep::HARD  => self:.lineBreak(g.breaks);
+            Sep::SOFT  => self._b:.add(Doc::mk(DocKind::SOFT));
+        }
+
+        self._sep = Sep::NONE;
+    }
+}
+
+fn spaces(n: usize)-> [c8] {
+    copy [' '; n]
+}

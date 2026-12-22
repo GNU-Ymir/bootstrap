@@ -7,7 +7,7 @@
 #   stage2  that one builds every target again: /deb/release, the .deb that is released
 #   wasm    the brokkr of stage2 builds the midgard of wasm32-wasip1 with the clang of a wasi-sdk:
 #           /wasm/release, the zip released beside the .deb
-# `test` installs the stage1 .deb and builds the test executables of ymirc, brokkr and midgard with
+# `test` installs the stage1 .deb and builds the test executables of ymirc, brokkr, ymirfmt and midgard with
 # it, which the CI runs: that brokkr is built from these sources already, so the tests do not wait
 # for stage2, which the CI builds as a check of its own.
 #
@@ -106,4 +106,4 @@ RUN dpkg -i /deb/release/*.deb \
 FROM stage1 AS test
 RUN dpkg -i /deb/stage1/*.deb \
     && rm -rf ymirc/.target brokkr/.target \
-    && bash -o pipefail -c '{ gyllir test ymirc --dry -cov && gyllir test brokkr --dry && gyllir build midgard.midgard_tests; } 2>&1 | tee build.log'
+    && bash -o pipefail -c '{ gyllir test ymirc --dry -cov && gyllir test brokkr --dry && gyllir test ymirfmt.ymirfmt --dry && gyllir build midgard.midgard_tests; } 2>&1 | tee build.log'
