@@ -39,7 +39,9 @@ use ymirc::errors;
 use ymirc::global::{core_, state};
 use ymirc::lexing::{keys, word};
 use ymirc::lint::{lowering::_, lowering::nogc, node::_};
+use ymirc::lint::expander::value::call;
 use ymirc::lint::optimizer::copyprop;
+use ymirc::semantic::symbol;
 use ymirc::semantic::generator::{_, value::_, value::literal};
 use ymirc::semantic::generator::type::native;
 use ymirc::utils::format;
@@ -51,6 +53,12 @@ use std::io;
  * it, whose address is taken instead of the one of the function.
  * */
 def CHECKED_SUFFIX = "_requires";
+
+/**
+ * The suffix of the name of the frame checking the requires clauses of a method before
+ * dispatching its call through the vtable of its receiver.
+ * */
+def DISPATCH_SUFFIX = "_requires_dispatch";
 
 /**
  * Expands the clauses of the contracts.
@@ -326,7 +334,35 @@ pub mod ContractExpander {
      * marks the result its ensures clause says nothing of
      */
     pub fn appliesTo(proto: &PrototypeValue)-> bool {
+        ContractExpander::verifyContract(proto);
         proto.contract.byCallers || ContractExpander::assumesEnsures(proto) || ContractExpander::marksHole(proto.contract)
+    }
+
+    /**
+     * Panic if the frame of the prototype assumes the requires clauses its declaration writes
+     * while the prototype does not hold them, its calls thus checking nothing.
+     */
+    fn verifyContract(proto: &PrototypeValue) {
+        if proto !of MethodPrototypeValue || proto of UnionMethodPrototypeValue || proto.contract.requires.len != 0us return;
+
+        let written = match proto.sym {
+            f: &FunctionSymbol => { f.decl.contract.requires.len }
+            c: &CtorSymbol => { c.decl.contract.requires.len }
+            _ => { 0us }
+        };
+
+        if written != 0us {
+            eprintln("internal contract expansion error: ", proto, " is used without its contract");
+            panic;
+        }
+    }
+
+    /**
+     * @returns: the parameters of the frame of the prototype its clauses read, its receiver first
+     */
+    fn paramsOf(proto: &PrototypeValue)-> [&ProtoVarDeclValue] {
+        if let Ok(r) = proto.contract.receiver return copy [r] ~ proto.params;
+        proto.params
     }
 
     /**
@@ -356,6 +392,7 @@ pub mod ContractExpander {
      * Expand what a call of a function with a contract makes before entering it: the arguments
      * held in variables, read by the clauses in place of the parameters, the values `old`
      * captures, and the obligations of the requires clauses. Enters a scope `afterCall` exits.
+     * The clauses of a method or a constructor read its receiver, the first argument.
      *
      * @params:
      *   - context: the expansion context
@@ -366,14 +403,15 @@ pub mod ContractExpander {
      * @returns: the arguments to pass to the call
      */
     pub fn beforeCall(dmut context: &Expander, loc: &Word, proto: &PrototypeValue, args: [&YILValue], ref mut list: StmtList)-> [&YILValue] {
-        if args.len < proto.params.len {
-            eprintln("internal contract expansion error: ", proto.params.len, " parameters for ", args.len, " arguments");
+        let params = ContractExpander::paramsOf(proto);
+        if args.len < params.len {
+            eprintln("internal contract expansion error: ", params.len, " parameters for ", args.len, " arguments");
             panic;
         }
 
         let mut res: [&YILValue] = [];
         for i, a in args {
-            if a of YILIntValue || i >= proto.params.len {
+            if a of YILIntValue || i >= params.len || (params[i].isSelf && ContractExpander::isVarAddress(a)) {
                 res ~= [a];
             } else {
                 let (v, _) = ValueExpander::createVarForBlock(alias context, loc, NONE_TYPE, a.type, ref list, withValue-> a);
@@ -382,9 +420,14 @@ pub mod ContractExpander {
         }
 
         context:.enterBlock();
-        for i, p in proto.params if !p.isLazy {
-            if p.isReference {
+        for i, p in params if !p.isLazy {
+            if let addr: &YILAddrValue = res[i] && p.isReference {
+                context:.registerVariable(p.uniqId, addr.value);
+            } else if p.isReference {
                 context:.registerVariable(p.uniqId, copy YILUnrefValue(loc, context:.finalizeType(p.type), res[i]));
+            } else if p.isSelf {
+                let type = context:.finalizeType(p.type);
+                context:.registerVariable(p.uniqId, if res[i].type == type { res[i] } else { copy YILCastValue(loc, type, res[i]) });
             } else {
                 context:.registerVariable(p.uniqId, res[i]);
             }
@@ -423,9 +466,14 @@ pub mod ContractExpander {
      *   - proto:   the prototype called
      *   - result:  the result of the call, unit if it returns nothing
      *   - list:    the statement list to append the assumptions to
+     *   - ofCtor:  the call built `result`, the receiver its clauses read
      */
-    pub fn afterCall(dmut context: &Expander, loc: &Word, proto: &PrototypeValue, result: &YILValue, ref mut list: StmtList) {
+    pub fn afterCall(dmut context: &Expander, loc: &Word, proto: &PrototypeValue, result: &YILValue, ref mut list: StmtList, ofCtor: bool = false) {
         if context:.exitCallContract() {
+            if let Ok(r) = proto.contract.receiver && (ofCtor && result !of YILUnit) {
+                context:.registerVariable(r.uniqId, result);
+            }
+
             let callee = ContractExpander::calleeName(proto);
             let mut errors: [&ErrorMsg] = [];
             for e in proto.contract.ensures {
@@ -446,16 +494,18 @@ pub mod ContractExpander {
      * @params:
      *   - context: the expansion context
      *   - proto:   a function whose address is taken
+     *   - slot:    the index in the vtable of the slot a method is called through, none if it is called directly
      * @returns: the name of the frame the address is the one of: the function itself, or the
      * frame checking its requires clauses before calling it when its callers check them, a call
      * through the address checking nothing
      */
-    pub fn addressOf(dmut context: &Expander, proto: &PrototypeValue)-> [c8] {
+    pub fn addressOf(dmut context: &Expander, proto: &PrototypeValue, slot: (usize)? = none)-> [c8] {
+        ContractExpander::verifyContract(proto);
         let name = Mangler::mangle(proto);
         if !proto.contract.byCallers return name;
 
-        let checked = name ~ CHECKED_SUFFIX;
-        ContractExpander::finalizeCheckedFrame(alias context, proto, name, checked);
+        let checked = name ~ (if slot.hasValue { DISPATCH_SUFFIX } else { CHECKED_SUFFIX });
+        ContractExpander::finalizeCheckedFrame(alias context, proto, name, checked, slot);
 
         checked
     }
@@ -468,8 +518,9 @@ pub mod ContractExpander {
      *   - proto:   the function
      *   - name:    the name of its frame
      *   - checked: the name of the frame inserted
+     *   - slot:    the index in the vtable of the slot to call, none to call the frame itself
      */
-    fn finalizeCheckedFrame(dmut context: &Expander, proto: &PrototypeValue, name: [c8], checked: [c8]) {
+    fn finalizeCheckedFrame(dmut context: &Expander, proto: &PrototypeValue, name: [c8], checked: [c8], slot: (usize)?) {
         let loc = proto.loc;
         let bases = context:.suspendScopes();
         let mut list = StmtList();
@@ -480,7 +531,7 @@ pub mod ContractExpander {
 
         let mut decls: [&YILVarDecl] = [];
         let mut args: [&YILValue] = [];
-        for p in proto.params {
+        for p in ContractExpander::paramsOf(proto) {
             let varId = context:.generateVarId();
             let type = context:.finalizeType(p.type);
             let declType = if (p.isReference) { context.typeExpander:.finalizePointer(type) } else { type };
@@ -502,14 +553,23 @@ pub mod ContractExpander {
         }
 
         let retType = context:.finalizeType(proto.retType);
-        let call = copy YILNameCallValue(loc, retType, name, args);
+        let call: &YILValue = match slot {
+            Ok(index: _) => {
+                let fptr = CallExpander::createVtableAccess(alias context, loc, args[0us], index, ref list);
+                copy YILPtrCallValue(loc, retType, fptr, args)
+            }
+            _ => {
+                context:.registerTouchSym(name, proto.implLoc);
+                copy YILNameCallValue(loc, retType, name, args)
+            }
+        };
+
         if retType of YILVoid {
             list:.append(copy YILCall(loc, call));
         } else {
             list:.append(copy YILReturn(loc, call));
         }
 
-        context:.registerTouchSym(name, proto.implLoc);
         context:.exitBlock();
         context:.exitFrame();
         let touching = context:.exitSymbol();
@@ -523,6 +583,14 @@ pub mod ContractExpander {
                                                    body-> copy YILBlock(loc, list[]),
                                                    isWeak-> true,
                                                    refs-> touching));
+    }
+
+    /**
+     * @returns: true iif the value is the address of a variable, which reading it through leaves as it is
+     */
+    fn isVarAddress(v: &YILValue)-> bool {
+        if let a: &YILAddrValue = v return a.value of YILVar;
+        false
     }
 
 }
