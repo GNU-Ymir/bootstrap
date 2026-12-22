@@ -27,7 +27,7 @@ check lives:
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
 | `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 334 |
-| `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr` | 13 |
+| `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr`, `SmtErrorMessage` -- `src/ymirc/lint/smt/errors.yr` | 22 |
 
 Each page carries an example wherever a case in the suite raises the code: the
 snippet is quoted from `test_resources/`, so it is one the suite keeps compiling.
@@ -544,6 +544,8 @@ deliberately carry no code, and have no page here.
 | [E5017](E5017.md) | `INVARIANT_UNKNOWN` | the compiler cannot prove the clause <> <> |
 | [E5018](E5018.md) | `BOUNDS_UNKNOWN` | the compiler cannot prove the access in bounds |
 | [E5019](E5019.md) | `CONTRACT_HOLE` | the <> clause of <> is a hole |
+| [E5020](E5020.md) | `OBLIGATION_COUNTER` | the solver finds values failing the clause <> of <> |
+| [E5021](E5021.md) | `INVARIANT_COUNTER` | the solver finds values failing the clause <> <> |
 | [E5022](E5022.md) | `MISMATCH_YIL_VERSION` | the YIL byte file has the version <> instead of <> |
 
 ## Retired

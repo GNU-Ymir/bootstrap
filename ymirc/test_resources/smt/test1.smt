@@ -1,0 +1,11 @@
+; ad22c144b80fcd94b6bce8f6f7236b716ffd641d2d4022130930040e06e90a40
+(set-option :produce-models true)
+(set-logic QF_NIA)
+(declare-const i0 Int)
+(assert (and (<= (- 2147483648) i0) (<= i0 2147483647)))
+(define-fun d1 () Int (- (mod (+ (* i0 2) 2147483648) 4294967296) 2147483648))
+(define-fun d2 () Int (- d1 (* 2 (ite (= (< d1 0) (< 2 0)) (div (abs d1) (abs 2)) (- (div (abs d1) (abs 2)))))))
+(define-fun d3 () Int (ite (= d2 0) 1 0))
+(define-fun d4 () Bool (and true (not (not (= d3 0)))))
+(assert d4)
+(check-sat)
