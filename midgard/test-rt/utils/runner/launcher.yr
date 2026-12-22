@@ -5,9 +5,8 @@
 
 in launcher;
 
-use utils::runner::{parameterized_test, test_duration, test_outcome, helpers};
+use utils::runner::{parameterized_test, test_case, test_duration, test_outcome, helpers};
 
-use core::exception::assertion;
 use core::unittest;
 use utils::{args, colors, filters, goals, progress};
 use utils::coverage::{conv, format, load, store, tree};
@@ -236,7 +235,7 @@ pub class UnittestLauncher {
     }
 
     /**
-     * Call `launch` with the name and body of every case of `tests` to run, in order, until it
+     * Call `launch` with every case of `tests` to run, in order, until it
      * returns false
      *
      * A parameterized test is a case `<test>[<k>]` per parameter set its generator yields, the
@@ -252,9 +251,9 @@ pub class UnittestLauncher {
      *    - sampled: receives the number of cases of each test whose domain is sampled(see `core::unittest::points`)
      *    - goals: receives the goals each case of a test over intervals reaches
      *    - already: the success/failure of the tests, a selected case marked as not passed yet
-     *    - launch: called with the name and body of each case
+     *    - launch: called with each case
      * */
-    fn forEachCase(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut sampled: [[c8] => u64], dmut goals: &GoalRecord, ref dmut already: [[c8] => bool], launch: dg ([c8], dg ()-> void)-> bool) {
+    fn forEachCase(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut sampled: [[c8] => u64], dmut goals: &GoalRecord, ref dmut already: [[c8] => bool], launch: dg (TestCase)-> bool) {
         for test in tests {
             if let Ok(p) = self._paramTests[test] {
                 let (closure, func) = p.provider();
@@ -274,12 +273,13 @@ pub class UnittestLauncher {
 
                     let name = test ~ "[" ~ conv::to![c8](k) ~ "]";
                     let s = set;
+                    let point = takePoint();
                     k += 1us;
 
                     if TestFilters::select(name, filters-> testArgs.filters, resume-> testArgs.hasResume, already-> ref already) {
                         progress:.found();
                         let run: dg ()-> void = if overIntervals { goals:.recording(test, copy || => { body(s); }) } else { copy || => { body(s); } };
-                        if !launch(name, run) return;
+                        if !launch(TestCase(name, run, point-> point)) return;
                     } else {
                         skipped = true;
                     }
@@ -288,7 +288,7 @@ pub class UnittestLauncher {
                 if overIntervals && !skipped { goals:.complete(test); }
                 progress:.exhausted();
             } else if let Ok(f) = self._tests[test] {
-                if !launch(test, f) return;
+                if !launch(TestCase(test, f)) return;
             }
         }
     }
@@ -309,9 +309,9 @@ pub class UnittestLauncher {
     fn runList(self, tests: [[c8]], testArgs: TestRunnerArgument, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut sampled: [[c8] => u64], dmut goals: &GoalRecord, ref dmut already: [[c8] => bool]) {
         let hasStopFirst = testArgs.hasStopFirst;
 
-        self.forEachCase(tests, testArgs, alias progress, alias sampled, alias goals, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
-            let worker = progress:.started(displayName(test));
-            let outcome = self.runOne(test, f);
+        self.forEachCase(tests, testArgs, alias progress, alias sampled, alias goals, ref already, copy |test: TestCase|-> bool => {
+            let worker = progress:.started(displayName(test.name));
+            let outcome = self.runOne(test);
             outcomes:.send(outcome);
             progress:.completed(worker, outcome.ok);
 
@@ -320,43 +320,34 @@ pub class UnittestLauncher {
     }
 
     /**
-     * Run a single test, in the calling thread
+     * Run a single test, in the calling thread, a panic failing it(see `TestCase::run`)
      *
      * This is the one place a test is actually executed: the sequential path calls it in a loop
      * (see `runList`), the parallel path calls it once per task(see `runParallel`).
      *
      * @params:
-     *    - test: the name of the test
-     *    - func: the body of the test
+     *    - test: the test to run
      *
      * @returns: the outcome of the test, what it printed being kept if it failed
      * */
-    fn runOne(self, test: [c8], func: dg ()-> void)-> TestOutcome {
-        let name = displayName(test);
+    fn runOne(self, test: TestCase)-> TestOutcome {
+        let name = displayName(test.name);
         let start = Instant::now();
-        let mut error: (&Exception)? = none;
 
         __LOG__.debug("run ", name);
         if self._capture { _yrt_capture_begin(); }
 
-        {
-            self.runTest(func);
-        } catch {
-            err: &Exception => {
-                error = err?;
-            }
-        }
-
+        let error = test.run();
         let output = if self._capture { _yrt_capture_end() } else { "" };
         let micros = (Instant::now() - start).allMicros;
 
         if !error.hasValue {
             __LOG__.debug("passed ", name);
-            return TestOutcome(test, micros);
+            return TestOutcome(test.name, micros);
         }
 
         __LOG__.debug("failed ", name);
-        return TestOutcome(test, micros, output-> output, error-> error);
+        return TestOutcome(test.name, micros, output-> output, error-> error, inputs-> test.inputs());
     }
 
 #if !NO_THREADS
@@ -382,8 +373,8 @@ pub class UnittestLauncher {
         let dmut stopped = copy [false];
         let hasStopFirst = testArgs.hasStopFirst;
 
-        self.forEachCase(toLaunch, testArgs, alias progress, alias sampled, alias goals, ref already, copy |test: [c8], f: dg ()-> void|-> bool => {
-            self.submitOne(alias pool, alias progress, alias outcomes, alias stopped, hasStopFirst, test, f);
+        self.forEachCase(toLaunch, testArgs, alias progress, alias sampled, alias goals, ref already, copy |test: TestCase|-> bool => {
+            self.submitOne(alias pool, alias progress, alias outcomes, alias stopped, hasStopFirst, test);
             !stopped[0]
         });
 
@@ -401,15 +392,14 @@ pub class UnittestLauncher {
      *    - outcomes: receives the outcome of the test
      *    - stopped: set once a test failed if `hasStopFirst`
      *    - hasStopFirst: true iff execution must stop at the first failure
-     *    - test: the name of the test
-     *    - func: the body of the test
+     *    - test: the test to run
      * */
-    fn submitOne(self, dmut pool: &TaskPool, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut stopped: [bool], hasStopFirst: bool, test: [c8], func: dg ()-> void) {
+    fn submitOne(self, dmut pool: &TaskPool, dmut progress: &Progress, dmut outcomes: &MailBox!{TestOutcome}, dmut stopped: [bool], hasStopFirst: bool, test: TestCase) {
         pool:.submit((copy async || => {
             if (stopped[0]) return;
 
-            let worker = progress:.started(displayName(test));
-            let outcome = self.runOne(test, func);
+            let worker = progress:.started(displayName(test.name));
+            let outcome = self.runOne(test);
             outcomes:.send(outcome);
             progress:.completed(worker, outcome.ok);
             if (!outcome.ok && hasStopFirst) stopped[0] = true;
@@ -478,7 +468,7 @@ pub class UnittestLauncher {
             let mut set: *void = null;
             while _yrt_next_parameter_set(closure, func, ref set) {
                 let s = set;
-                let outcome = self.runOne(name, copy || => { body(s); });
+                let outcome = self.runOne(TestCase(name, copy || => { body(s); }));
                 setFailed(!outcome.ok);
                 if !outcome.ok { last = outcome?; }
             }
@@ -519,11 +509,9 @@ pub class UnittestLauncher {
         for failure in failures if testOfCase(failure.name) !in reductions {
             let name = displayName(failure.name);
             if let Ok(err) = failure.error {
-                if testOfCase(failure.name) in sampled {
-                    __LOG__.error("failed ", name, ", sampled with --seed ", seed, "\n", err);
-                } else {
-                    __LOG__.error("failed ", name, "\n", err);
-                }
+                let sampling = if testOfCase(failure.name) in sampled { f", sampled with --seed ${seed}" } else { "" };
+                let inputs = if failure.inputs.len != 0us { "\n  case : " ~ failure.inputs } else { "" };
+                __LOG__.error("failed ", name, sampling, inputs, "\n", err);
             }
 
             if failure.output.len != 0us {
@@ -652,39 +640,5 @@ pub class UnittestLauncher {
         }
 
         CoverageFormat::report(report, testArgs.hasCoverage, testArgs.hasCallTree, withMissing-> testArgs.hasMissing);
-    }
-
-    /**
-     * Run a unittest
-     *
-     * @params:
-     *     - func: the function of the unit test
-     *
-     * @throws:
-     *    - the exception thrown by the test if it fails
-     * */
-    fn runTest(self, func: dg ()-> void)
-        throws Exception
-    {
-        self.fake_throw(true);
-        func();
-    }
-
-    /*!
-     * ====================================================================================================
-     * ====================================================================================================
-     * ====================================          PRIVATE          =====================================
-     * ====================================================================================================
-     * ====================================================================================================
-     */
-
-    /**
-     * Some cheating util, to make the compiler accept the try/catch block, when the actual throwing part is the unittes.
-     *
-     * */
-    fn fake_throw(self, b: bool)
-        throws AssertError
-    {
-        assert(b);
     }
 }

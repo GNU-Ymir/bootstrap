@@ -635,7 +635,7 @@ hits/call-counts across files, and that generated/compiler-synthesized functions
 `std::concurrency::TaskPool` of N threads, in the one test process:
 
 - The master walks the tests (`forEachCase`, resuming parameterized generators as it goes) and
-  submits one task per case, closing over its name and delegate. A worker never touches the registry: `runOne(name, dg)` runs the test on the
+  submits one task per case, closing over its `TestCase`. A worker never touches the registry: `runOne(test)` runs the test on the
   calling thread and returns a `TestOutcome`, which the task sends to a
   `std::concurrency::MailBox` and reports to the shared `utils::progress::Progress`.
 - Once `pool:.join()` returns (every task has finished), the master drains that mailbox into
@@ -653,8 +653,10 @@ Things that will bite you here:
   runtime and the suite so. A test that creates threads must release them (`TaskPool::dispose`,
   `.value` on a `spawn`): a leaked pool stays parked in the process for
   the rest of the run.
-- **A test that crashes the process takes the whole run down.** There is no worker process to
-  lose and attribute the crash to; the segfault handler prints the trace of the faulty thread.
+- **A panic fails its test, a crash takes the whole run down.** `TestCase::run` runs the body in
+  `catchPanic`, a panic (a violated contract, an access out of bounds) being reported, and reduced,
+  as an exception is. A segfault, a stack overflow, a panic during the unwinding of another one or in
+  a thread the test spawned still aborts: there is no worker process to lose.
 - **SIGINT and SIGTERM keep a handler of the runner** (`test-rt/run.c`) that does what `SIG_DFL`
   does: SDL and the like install theirs only over `SIG_DFL`, turning Ctrl+C into a quit event no
   test polls, and the run went on with gyllir gone (MID-189). Don't remove it as a no-op.
