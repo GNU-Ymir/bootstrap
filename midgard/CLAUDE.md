@@ -310,6 +310,9 @@ Three top-level modules declared in `midgard/__lib__.yr`:
   runner (`reduce`, `setFailed`, `takeReduction`), it replays the first failing point of a sample
   and yields the smaller ones its `Reducer` tries, a parameter at a time, halving its distance to
   0 or to its lower bound, the later bounds recomputed.
+  The runner (`test-rt/utils/goals.yr`) also records the goals the compiler left unknown that each
+  test over intervals reaches (`_yrt_unittest_reach_goal`), and writes those of the tests that passed
+  with every case run into `.ymir_tested_goals`, which `gyllir verify` reads to ask no test for them.
   `core::exception::Exception` is the root of the exception
   hierarchy; in `DEBUG_LIB` builds it captures a stack trace at construction. `core::nidhogg` is
   the garbage collector (see below).

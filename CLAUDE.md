@@ -384,6 +384,10 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    files without the goals the proofs prove. The values failing an obligation are an error when
    they are certain (`SmtQuery.isCertain`: no loop, call, memory read or clause left out decides
    the goal); any other refuted goal keeps its run-time check.
+   What is left unknown is warned of or listed (`smt/report`), unless an interval test reached it:
+   a unittest build marks its undecided goals (`lint/tested`, `_yrt_unittest_reach_goal`), the runner
+   of midgard writes the ones the passing interval tests reach into `.ymir_tested_goals`, and
+   `-fproofs` reads it. A goal is named by the text of its function, its place in it and its clause.
    `FrameEncoder` encodes a goal in SSA over the control flow graph, cut at the heads of the
    loops, in a theory of `SmtTheory`: bounded integers by default, bitvectors with
    `-fsmt-bitvectors`.
