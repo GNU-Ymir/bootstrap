@@ -65,6 +65,16 @@ host's by default), `-freport-obligations` (report the obligations of the contra
 prove, checked at run time, with their goal and what is known where they stand, and the holes `invariant none`
 and `ensures none` with the goals depending on them, which a normal compilation keeps silent), `-v`; `brokkr --help` lists them.
 
+`-fcodegen-jobs <n>` generates the code of an ELF object with `n` threads (one by default, and for any other output). The module is
+cleaned up (`sroa`, `early-cse`, `simplifycfg`), then cut into parts of about the same number of instructions, four per thread
+and none under 5000, each optimized and emitted in an LLVM context of its own. A symbol is defined in one part; the others
+import the body of a function of at most 200 instructions, to inline it. `ld -r` merges the parts, and `objcopy
+--localize-hidden` makes the symbols they share local again.
+
+`-fwhole-program` drops what an executable does not use before the optimizations: its Ymir symbols become internal, the weak
+ones, which midgard may define as well, are kept only when used. It is refused with `-shared` and `-rdynamic`, and is not to be
+given for an object whose Ymir symbols another one, or a library loaded at run time, names.
+
 The command line is gyc's: `-fversion=<ident>[=<value>]`, `-O3`, `-Idir`, `-iprefix <dir>`, `-imultilib <dir>` (ignored), and the link line: `-lm`, `-Ldir`, `-Wl,...` (soname, `-Bsymbolic`, rpath, `--whole-archive`), `-shared`, `-rdynamic`, `-static`, `-pie`, `-nomidgardlib`,
 `-funittest`, `-fno-coverage`, and the `.o`, `.a` and `.so` inputs, handed to `cc` in the order they are written. The argument
 after an option taking a value is that value, whatever it looks like (`-fyil out.o`). A command line that is malformed, or asks for
