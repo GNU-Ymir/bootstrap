@@ -76,6 +76,7 @@ The .deb installs `ymirfmt` as `/usr/bin/ymirfmt`, beside `brokkr`, with its bas
 ```sh
 ymirfmt FILE...           # rewrites the files in their canonical form, the ones already in it not being written
 ymirfmt --check FILE...   # writes no file, prints the diff to the canonical form
+ymirfmt --remove-use 3:5,4:12 FILE   # removes the imports ending at these lines and columns, the ones of a warning E3038
 ymirfmt < FILE            # writes the canonical form of the standard input, `--check` printing its diff
 ```
 

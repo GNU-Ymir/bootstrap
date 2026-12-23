@@ -65,6 +65,12 @@ host's by default), `-freport-obligations` (report the obligations of the contra
 prove, checked at run time, with their goal and what is known where they stand, and the holes `invariant none`
 and `ensures none` with the goals depending on them, which a normal compilation keeps silent), `-v`; `brokkr --help` lists them.
 
+`-fdiagnostics-format=json` prints the errors and the warnings on the error output as JSON instead of text, one object per
+line, all of them where the text stops at the first ones without `-v`: an LSP `Diagnostic` (`range`, `severity`, `code`,
+`message`, `relatedInformation`), with the file in `uri`, absent from an error that names no place. The lines and the
+characters start at 0, the characters are counted in bytes. A malformed command line, and what the C compiler, the linker,
+`-v` and `-fproofs` print, are still text.
+
 `-fcodegen-jobs <n>` generates the code of an ELF object with `n` threads (one by default, and for any other output). The module is
 cleaned up (`sroa`, `early-cse`, `simplifycfg`), then cut into parts of about the same number of instructions, four per thread
 and none under 5000, each optimized and emitted in an LLVM context of its own. A symbol is defined in one part; the others
