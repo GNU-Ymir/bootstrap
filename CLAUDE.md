@@ -72,14 +72,15 @@ compilation**, so the run belongs before the final `gyllir test`, not after.
 
 ## Build / run / test
 
-Build system is `gyllir` (1.18.1 or later, built with the `brokkr` on `PATH`). The root
+Build system is `gyllir` (the release the `[gyllir]` table names or later), run with the brokkr the
+`[compiler]` table pins. The root
 `gyllir.toml` declares `ymirc`, `ymirfmt` and `midgard` as path targets, the packages of `ymirc/`, `ymirfmt/` and
 `midgard/` with a `gyllir.toml` of their own, and `brokkr` linking `ymirc`. Run the commands from
 the root, where they share its compiler and `.deps/`; they name the `ymirc` target, `brokkr`,
 `midgard` and `midgard.<target>` being the others. Each package keeps its `.target/` and its
 artifacts in its own folder.
 
-- `gyllir build ymirc` → `ymirc/libymirc.a`. **The `ymirc` target is a library**, so it does *not*
+- `gyllir build ymirc` → `ymirc/libymirc.ylib`. **The `ymirc` target is a library**, so it does *not*
   link a runnable compiler. Any `ymirc`, `ymirc.test` or `libymirc.a` sitting in the repo root is a
   leftover from an older layout and is almost certainly stale — do not use it to check
   behavior. To run the compiler over a `.yr` snippet, write a test (see below), or use the
@@ -104,7 +105,7 @@ the nidhogg collector (`NIDHOGG_STATS=1`): `tools/gc-stats.sh [--release] [-j N]
 makes a full build of a gyllir project (this one by default, `-C DIR` for another, `-t
 midgard.gymidgard_release` for midgard alone) at a revision (the working tree by default) in a
 scratch directory, leaving the `.target/` alone, and prints the collector cycles, bytes allocated, GC time against user CPU, and peak
-live heap. With no `--gyc` and no `[compiler]` table, it builds with the `brokkr` of `PATH`. What it measures is the frontend of the compiler, not the one of the tree: a frontend change
+live heap. With no `--gyc`, it builds with the brokkr the `[compiler]` table pins. What it measures is the frontend of the compiler, not the one of the tree: a frontend change
 is measured by rebuilding the ymir-dev preview (`uv run preview --no-midgard`) on each side of it
 and passing `--gyc ymirc`, with the same project, REV and `-j` both times.
 
@@ -262,7 +263,7 @@ depends on it twice:
   `utils::newSession`), never from `/usr/include/ymir/<version>`.
 - **The runtime.** `ymirc.test` runs on the midgard library of the brokkr that built it, which
   decides for instance the order of the maps of the frontend. The CI builds it with the brokkr of
-  the tree; the one of `PATH` is the last release.
+  the tree; the one `gyllir.toml` pins is a release.
 
 To regenerate such a golden as the CI sees it, build `ymirc.test` with the preview brokkr of
 ymir-dev, whose library is the midgard of the tree at its last `preview` (not `--no-midgard`):
@@ -273,7 +274,7 @@ printf '\n[compiler]\nbin = "%s"\n' "$(realpath ../../target/bin/brokkr)" >> gyl
 rm -rf ymirc/.target && gyllir test ymirc --dry
 ```
 
-Remove that `[compiler]` table and `ymirc/.target` again to go back to the brokkr of `PATH`.
+Remove that `[compiler]` table and `ymirc/.target` again to go back to the brokkr `gyllir.toml` pins.
 
 `test_resources/diagnostics/test17.err` fails on any checkout not rooted at `/bootstrap`: the
 golden embeds the absolute path of the file. It is unrelated to whatever you are changing.

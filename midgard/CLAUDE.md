@@ -166,42 +166,22 @@ passes the address of the caller's storage slot itself. Confirmed by compiling w
 ## Build / run / test
 
 Build system is `gyllir` (`gyllir.toml` in this folder, a path target of the root `gyllir.toml`:
-`gyllir build midgard.<target>` from the root), driven by targets that each invoke the
-Ymir compiler, looked up as `gyc` on `PATH` (`compiler = "gyc"` in `gyllir.toml`). CMake
+`gyllir build midgard.<target>` from the root), run with the brokkr the root `gyllir.toml` pins. CMake
 (`CMakeLists.txt`) has been removed — do not reintroduce a `.build/`/`cmake ..`/`make` flow.
 
-The tree targets the gyc named by `YMIR_BOOTSTRAP_VERSION` in `YMIR_VERSION`, which may not be
-released yet; an older gyc on `PATH` is not expected to compile it (1.5.3, for instance, lacks the
-`__key` macro rule `std::config::json` uses and still emits the slice ABI of parameterized tests).
-Until that release is installed, build with the in-development compiler: edit `compiler` in
-`gyllir.toml` to an absolute path (`compiler = "/home/emile/ymir/gcc/gcc-install/bin/gyc"`), and
+To build with another compiler, name it in the `gyllir.toml.override` of the root (`[compiler]`, `bin = "<path>"`), and
 **`gyllir clean` first**: `.target/` is keyed by target and build kind only, never by compiler,
-so switching without a clean relinks objects the other compiler produced. gyllir has no env-var or
-`--compiler` override — the toml key is the only knob. Keep gyc's unused-import check,
+so switching without a clean relinks objects the other compiler produced. Keep the unused-import check,
 `Warning[E3038] : no symbol is resolved through the use of ...`, at zero.
 Note that it only credits a `use` when a symbol is reached through the *shortened* path, so
 `use std::env;` pairs with `setVar(...)`, not with `std::env::setVar(...)`.
 
-Two separate versions live at the repo root, and mixing them up is the classic bug here:
-
-- `gyllir.toml`'s top-level `version` — midgard's own release (also the git tag each release is
-  cut under), and the version `install` derives `MIDGARD_SHORT_VERSION` (major.minor, e.g. `1.2`)
-  from for the install include dir below. It has to be this one: `gyc` resolves
-  `include/ymir/<ver>` from the midgard release *it* was built against. It is the only copy (the
-  old root `VERSION` file is gone); read it with `.github/scripts/midgard-version.sh`.
-- `YMIR_VERSION` (`YMIR_BOOTSTRAP_VERSION`/`GYLLIR_VERSION`/`GCC_VERSION`) — the gyc/gyllir release
-  this library is *built with*, used to fetch those compilers' `.deb`s in CI/the `Dockerfile`. It
-  runs ahead of midgard's version and must never leak into an artifact name.
-
-- Build: `gyllir build`. Builds every target in `gyllir.toml` in dependency order: `gymidgard_debug`
-  and `gymidgard_release` (compile `midgard/__lib__.yr`), `gymidgard_debug_unit` (same, with
-  `-funittest`), `gymidgard_tests` (compiles `test-rt/__lib__.yr`) — each bundling the C sources
-  under `rt/*.c` (`c-sources` in its `gyllir.toml` target) alongside its own `.yr` object code —
-  then `midgard_tests`, the compiled test binary, linked against `gymidgard_debug_unit` and
-  `gymidgard_tests`. Intermediate objects land under `.target/`; the final artifacts
-  (`libgymidgard_debug.a`, `libgymidgard_release.a`, `libgymidgard_tests.a`, `libgymidgard_debug_unit.a`,
-  `midgard_tests`) are copied to the repo root — unversioned names, unlike the old CMake
-  `gymidgard-*_<midgardShortVersion>` scheme.
+- Build: `gyllir build midgard.<target>`. `gymidgard_debug` and `gymidgard_release` compile
+  `midgard/__lib__.yr`, `gymidgard_tests` compiles `test-rt/__lib__.yr`, each bundling the C sources of its
+  `c-sources` alongside its own `.yr` object code, and `midgard_tests`, the test binary, links
+  `gymidgard_debug` and `gymidgard_tests`. The libraries are `static` targets: a `library` one is a `.ylib`, its `.a`
+  holding the C objects only. Intermediate objects land under `.target/`, the artifacts (`libgymidgard_*.a`,
+  `midgard_tests`) in this folder.
 - The optimization of the libraries is in their flags, Ymir and C alike: `-O3` for
   `gymidgard_release`, `-O1 -g` for `gymidgard_debug`. The `Dockerfile` and the preview build
   `gymidgard_release` (and `gymidgard_wasm_release`) with `--release`, gyllir then compiling the YIL
@@ -222,11 +202,7 @@ Two separate versions live at the repo root, and mixing them up is the classic b
   repeated, a test running (once) when it passes any of the patterns: `-f "algorithm::*" -f
   "algorithm::*::*"` reaches both depths. `-l` lists what the patterns select without running it
   (`test-rt/utils/filters.yr`).
-- `sudo ./install` copies `midgard/**/*.yr` into `/usr/include/ymir/<midgardShortVersion>` and the
-  `gyc` internal include dir (version component from `gyllir.toml`, GCC major from `YMIR_VERSION`).
-  There is currently no equivalent step for installing the built static libs system-wide (the old
-  `sudo make install` rule went away with `CMakeLists.txt`) — copy `libgymidgard_*.a` to
-  `/usr/lib/` by hand if you need that, until this is scripted.
+- `tools/make-deb.sh --with-midgard`, from the root, packages the libraries and the `.yr` sources into the .deb of brokkr.
 - `./.ymir_test_success` (repo root, not `.build/`) caches per-test pass/fail state, consumed by
   `--resume`.
 - `dev/check-examples.sh` compiles the code examples of the doc comments (`-j N` for parallelism,
@@ -234,10 +210,8 @@ Two separate versions live at the repo root, and mixing them up is the classic b
   `-k` to keep the generated files, `-v` for the full compiler output of a failure). It runs as its
   own CI job — see "Doc example checking" below.
 - The `*_wasm_*` targets build midgard and its tests for `wasm32-wasip1`, with the clang of the
-  wasi-sdk brokkr finds through `WASI_SDK_PATH`. gyllir archives with the `ar` of the `PATH` and merges
-  the objects of a target with its `ld -r`, so the build needs a `PATH` where they are the `llvm-ar` and
-  the `wasm-ld` of the sdk (`ld` a script running it, lld picking its flavor from its name): ymir-dev's
-  `uv run preview --wasm` does it. The test binary runs under
+  wasi-sdk `WASI_SDK_PATH` names, or of the one gyllir installs; ymir-dev's
+  `uv run preview --wasm` builds them. The test binary runs under
   `wasmtime run -W exceptions=y -W max-wasm-stack=4194304 --dir .::. --dir /tmp::/tmp midgard_wasm_tests`.
 
 ### The ymir-dev workspace (`../..`)

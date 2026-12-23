@@ -10,7 +10,7 @@ gyllir test brokkr
 ```
 
 `brokkr` is a target of the root `gyllir.toml`, linking its `ymirc` path target, the package
-`../ymirc/`. It is built by the compiler of that manifest, with the toolchain `YMIR_VERSION` records. It links
+`../ymirc/`. It is built by the compiler of that manifest, with the gyllir its `[gyllir]` table names. It links
 `libLLVM-21` (`apt install llvm-21-dev`).
 
 ```sh
