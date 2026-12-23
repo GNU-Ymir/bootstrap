@@ -30,9 +30,9 @@ the root declares as path targets, each building its artifacts in its folder. Th
 
 | target | artifact |
 |---|---|
-| `ymirc` | `ymirc/libymirc.a`, the frontend library, which other packages (ymir-lsp) depend on with `link-targets = ["ymirc"]` |
+| `ymirc` | `ymirc/libymirc.ylib`, the frontend library, which other packages (ymir-lsp) depend on with `link-targets = ["ymirc"]` |
 | `brokkr` | `brokkr/bin/brokkr`, the compiler |
-| `ymirfmt.ymirfmt` | `ymirfmt/libymirfmt.a`, the formatter library, writing the canonical form of a source |
+| `ymirfmt.ymirfmt` | `ymirfmt/libymirfmt.ylib`, the formatter library, writing the canonical form of a source |
 | `ymirfmt.cli` | `ymirfmt/bin/ymirfmt`, the command line of the formatter |
 | `midgard.gymidgard_release`, `midgard.gymidgard_debug`, `midgard.gymidgard_tests` | `midgard/libgymidgard_*.a`, the runtime of midgard |
 | `midgard.midgard_tests` | midgard's test suite |
@@ -44,14 +44,15 @@ and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; 
 
 ## Requirements
 
-- A `brokkr` on `PATH`, the compiler a package is built with when it pins none.
-- The [`gyllir`](https://github.com/GNU-Ymir/Gyllir) build tool.
+- `brokkr`: gyllir installs the release the `[compiler]` table of `gyllir.toml` pins, for a command run from the root. A
+  package built from its own folder takes the one of `PATH`.
+- The [`gyllir`](https://github.com/GNU-Ymir/Gyllir) build tool, of the release the `[gyllir]` table of `gyllir.toml` names or later.
 - `gmp`, `mpfr` and `llvm-21` development libraries.
 
 ## Building
 
 ```sh
-gyllir build ymirc                                # ymirc/libymirc.a
+gyllir build ymirc                                # ymirc/libymirc.ylib
 gyllir build brokkr --release                     # brokkr/bin/brokkr, ymirc included
 gyllir build midgard.gymidgard_release --release  # midgard, with -nostdinc: a brokkr of these sources builds it
 gyllir build ymirfmt.cli --release                # ymirfmt/bin/ymirfmt
@@ -62,7 +63,7 @@ tools/make-wasm-zip.sh <dir>                      # <dir>/midgard-wasm32-wasip1_
 A release is built in three stages (`Dockerfile`): the compiler `.github/scripts/stage0-version.sh`
 names (the last brokkr of the minor before the one being built) builds brokkr, which builds midgard, and that pair
 builds everything again, and `ymirfmt`; the stage `wasm` then has that brokkr build the midgard of `wasm32-wasip1` with the
-wasi-sdk `WASI_SDK_VERSION` names in `YMIR_VERSION`. The version comes from the pull requests merged since the last tag
+wasi-sdk gyllir installs. The version comes from the pull requests merged since the last tag
 (`.github/scripts/next-version.sh`): a minor for a `[feat]` or a `[breaking]`, a patch for `[fix]`
 only. `release.yml` runs on a commit whose CI passed, pushes the `chore: release <version>` commit
 and its tag, and publishes the .deb and the zip, which `sudo unzip <zip> -d /usr` extracts into the

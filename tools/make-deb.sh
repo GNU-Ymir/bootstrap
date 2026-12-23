@@ -22,10 +22,10 @@ done
 
 VERSION=$(sed -nE '/^\[/q; s/^version = "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' gyllir.toml)
 SHORT=${VERSION%.*}
-LLVM=$(sed -nE 's/^LLVM_VERSION=([0-9]+).*/\1/p' YMIR_VERSION)
+LLVM=$(tools/toolchain-versions.sh | sed -n 's/^LLVM_VERSION=//p')
 
 test -n "$VERSION" || { echo "make-deb: could not read 'version' from gyllir.toml" >&2; exit 1; }
-test -n "$LLVM" || { echo "make-deb: could not read LLVM_VERSION from YMIR_VERSION" >&2; exit 1; }
+test -n "$LLVM" || { echo "make-deb: could not read the major of LLVM from gyllir.toml" >&2; exit 1; }
 test -x brokkr/bin/brokkr || { echo "make-deb: no brokkr/bin/brokkr, build the brokkr target first" >&2; exit 1; }
 
 PKG=$(mktemp -d)

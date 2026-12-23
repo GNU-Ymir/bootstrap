@@ -61,11 +61,13 @@ fi
 # the [compiler] table names the binary by bin, or pins by version a release
 # gyllir installs in its cache, the brokkr of PATH otherwise
 BIN=$(sed -nE '/^\[compiler\]/,/^\[/ s/^bin *= *"(.*)"/\1/p' gyllir.toml)
+COMPILER=$(sed -nE '/^\[compiler\]/,/^\[/ s/^name *= *"(.*)"/\1/p' gyllir.toml)
+COMPILER=${COMPILER:-brokkr}
 PINNED=$(sed -nE '/^\[compiler\]/,/^\[/ s/^version *= *"(.*)"/\1/p' gyllir.toml)
 if [ -z "$GYC" ] && [ -n "$BIN" ]; then
     GYC="$BIN"
 elif [ -z "$GYC" ] && [ -n "$PINNED" ]; then
-    GYC="${GYLLIR_CACHE_DIR:-$HOME/.local/gyllir}/compiler/$PINNED/usr/bin/gyc"
+    GYC="${GYLLIR_CACHE_DIR:-$HOME/.local/gyllir}/compiler/$COMPILER/$PINNED/usr/bin/$COMPILER"
 fi
 GYC=$(command -v "${GYC:-brokkr}") || {
     echo "gc-stats: no compiler to build with" >&2

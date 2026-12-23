@@ -10,26 +10,6 @@ It is one component of a larger Ymir toolchain checkout: `gyc` (the GCC-based Ym
 builds and links against Midgard, and the `midgard` sources are installed as system-wide Ymir
 includes.
 
-## Getting started
-
-Building and testing this repo requires a `gyc` toolchain matching the version this repo
-targets (`YMIR_VERSION` at the repo root) already installed on the machine — this repo does not
-build `gyc` itself. If you don't already have a matching `gyc` on `PATH` (check with `gyc
---version`), bootstrap one:
-
-```sh
-./dev/init-dev-env.sh
-```
-
-This downloads the `gyc` release matching `YMIR_VERSION` from the
-[gymir releases](https://github.com/GNU-Ymir/gymir/releases), installs it system-wide (expects
-a Debian/Ubuntu-derived system with `apt`/`sudo`), and runs `./install` (see
-[Installing](#installing)) so this repo's own `.yr` sources are where that `gyc` looks for
-them. It's safe to re-run any time `YMIR_VERSION` changes.
-
-Once `gyc` is available, see [Building](#building) below to compile Midgard itself and
-[Running tests](#running-tests) to check your setup.
-
 ## Layout
 
 - `midgard/` — the library sources, organized as three top-level modules:
@@ -49,34 +29,22 @@ Once `gyc` is available, see [Building](#building) below to compile Midgard itse
 
 ## Building
 
-Requires a working `gyc` toolchain (looked up as `gyc` on `PATH`, `compiler = "gyc"` in
-`gyllir.toml`) and `gyllir` itself.
+Requires `gyllir`, which installs the brokkr release the root `gyllir.toml` pins. From the root of the
+repository:
 
 ```sh
-gyllir build
+gyllir build midgard.gymidgard_release --release
+gyllir build midgard.midgard_tests
 ```
 
-Midgard's own version lives in `gyllir.toml`'s `version` field; the ymir bootstrap version this
-library is *compiled with* is a separate value, in `YMIR_VERSION` at the repo root (neither is
-hardcoded). Intermediate objects land under `.target/`; this produces at the repo root:
+Intermediate objects land under `midgard/.target/`, and the artifacts in `midgard/`:
 
 - `libgymidgard_release.a` / `libgymidgard_debug.a` — the compiled Midgard library (release and
   debug builds).
-- `libgymidgard_debug_unit.a` / `libgymidgard_tests.a` — the unit-test-instrumented library build
-  and the test-runner support library.
+- `libgymidgard_tests.a` — the test-runner support library.
 - `midgard_tests` — the compiled Midgard test suite binary.
 
-### Installing
-
-```sh
-sudo ./install          # installs the .yr sources as system Ymir includes
-```
-
-`install` copies `midgard/**/*.yr` into `/usr/include/ymir/<midgardShortVersion>` and the `gyc`
-internal include path (the version component from `gyllir.toml`, GCC major from `YMIR_VERSION`), so
-other Ymir projects can `use std::...` / `use core::...` against this library. There is currently
-no equivalent step for installing the built static libraries system-wide — copy
-`libgymidgard_*.a` to `/usr/lib/` by hand if you need that.
+The .deb of brokkr installs the libraries and the `.yr` sources (`tools/make-deb.sh`).
 
 ## Running tests
 

@@ -6,21 +6,19 @@
 #   stage1  that brokkr builds midgard: /deb/stage1, brokkr and midgard
 #   stage2  that one builds every target again, and ymirfmt: /deb/release, the .deb that is released
 #   install the .deb of stage2 installed on a bare image, ymirfmt checking a file there
-#   wasm    the brokkr of stage2 builds the midgard of wasm32-wasip1 with the clang of a wasi-sdk:
+#   wasm    the brokkr of stage2 builds the midgard of wasm32-wasip1 with the wasi-sdk gyllir installs:
 #           /wasm/release, the zip released beside the .deb
 # `test` installs the stage1 .deb and builds the test executables of ymirc, brokkr, ymirfmt and midgard with
 # it, which the CI runs: that brokkr is built from these sources already, so the tests do not wait
 # for stage2, which the CI builds as a check of its own.
 #
-# The build-args have no default on purpose - YMIR_VERSION at the repo root is the single source of
-# truth for the toolchain, and every CI workflow computes them from it. To build locally:
-#   . ./YMIR_VERSION
-#   docker build --build-arg GYLLIR_VERSION="$GYLLIR_VERSION" --build-arg LLVM_VERSION="$LLVM_VERSION" \
+# The build-args have no default on purpose - gyllir.toml is the single source of truth for the
+# toolchain, and every CI workflow reads them from it with tools/toolchain-versions.sh. To build locally:
+#   docker build $(tools/toolchain-versions.sh | sed 's/^/--build-arg /') \
 #                --build-arg STAGE0_COMPILER="$(.github/scripts/stage0-version.sh "$(.github/scripts/next-version.sh --patch-if-none)")" .
 ARG GYLLIR_VERSION
 ARG LLVM_VERSION
 ARG STAGE0_COMPILER
-ARG WASI_SDK_VERSION
 
 FROM ubuntu:26.04 AS toolchain
 ARG GYLLIR_VERSION
@@ -28,7 +26,7 @@ ARG LLVM_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN test -n "$GYLLIR_VERSION" && test -n "$LLVM_VERSION" || \
-    (echo "GYLLIR_VERSION and LLVM_VERSION build-args are required - see YMIR_VERSION" >&2 && exit 1)
+    (echo "GYLLIR_VERSION and LLVM_VERSION build-args are required - see tools/toolchain-versions.sh" >&2 && exit 1)
 
 # What the brokkr .deb depends on, the LLVM and the gmp/mpfr it is built against, and what the
 # gyllir installing the stage 0 brokkr needs (curl, dpkg-deb).
@@ -92,25 +90,12 @@ RUN test "$(ymirfmt --version)" = "ymirfmt $(dpkg-query -W -f '${Version}' brokk
     && ymirfmt --check /check/alignment.fmt \
     && { status=0; ymirfmt --check /check/alignment.yr || status=$?; test "$status" -eq 1; }
 
-# gyllir archives with the `ar` of the PATH and merges the objects of a target with its `ld -r`: they
-# are the llvm-ar and the wasm-ld of the sdk, `ld` a script since lld picks its flavor from its name.
-# brokkr finds the sdk in /opt/wasi-sdk, its default WASI_SDK_PATH.
+# gyllir installs the wasi-sdk it pins, whose clang, llvm-ar and wasm-ld it builds these targets with.
 FROM stage2 AS wasm
-ARG WASI_SDK_VERSION
-RUN test -n "$WASI_SDK_VERSION" || (echo "the WASI_SDK_VERSION build-arg is required - see YMIR_VERSION" >&2 && exit 1)
-RUN apt-get update && apt-get install -y --no-install-recommends zip && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL -o /tmp/wasi-sdk.tar.gz \
-        "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
-    && mkdir -p /opt/wasi-sdk /opt/wasi-bin \
-    && tar -xzf /tmp/wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components=1 \
-    && rm -f /tmp/wasi-sdk.tar.gz \
-    && ln -s /opt/wasi-sdk/bin/llvm-ar /opt/wasi-bin/ar \
-    && printf '#!/bin/sh\nexec /opt/wasi-sdk/bin/wasm-ld "$@"\n' > /opt/wasi-bin/ld \
-    && chmod 0755 /opt/wasi-bin/ld
+RUN apt-get update && apt-get install -y --no-install-recommends zip && rm -rf /var/lib/apt/lists/*
 RUN dpkg -i /deb/release/*.deb \
-    && PATH="/opt/wasi-bin:$PATH" gyllir build midgard.gymidgard_wasm_release --release \
-    && for t in gymidgard_wasm_debug gymidgard_wasm_tests; do \
-           PATH="/opt/wasi-bin:$PATH" gyllir build "midgard.$t" || exit 1; done \
+    && gyllir build midgard.gymidgard_wasm_release --release \
+    && for t in gymidgard_wasm_debug gymidgard_wasm_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-wasm-zip.sh /wasm/release
 
 # The compiler output is kept in the image rather than only in the build log: a warning is
