@@ -414,8 +414,8 @@ Stacks, registers and objects are scanned conservatively, interior pointers incl
   a thread that read the flag at 0 (`formal/AssistEarly.cfg`). A thread still owing more than
   `DEBT_MAX` once the heap is past the goal (the expected work counts the objects holding no
   pointer, an overestimate), or allocating past the hard limit (the goal plus as much again) while
-  a cycle runs, waits in `pace`, out of the allocation: what is allocated during a marking is black, nothing else
-  bounds a thread allocating faster than the collector marks.
+  a cycle runs or is due, waits in `pace`, out of the allocation: what is allocated during a marking is black,
+  nothing else bounds a thread allocating faster than the collector starts and marks.
 - `NIDHOGG_MEMLIMIT` (bytes, or with a `K`/`M`/`G`/`T` suffix, `iB` optional) lowers the goal to
   15/16 of the limit and the hard limit to the limit, never closer to the live heap than 1MiB or a
   sixteenth of it (`limits`): a live heap past the limit makes the cycles run back to back, not
