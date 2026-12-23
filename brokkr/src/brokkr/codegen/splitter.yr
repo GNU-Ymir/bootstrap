@@ -1,0 +1,324 @@
+in splitter;
+
+use brokkr::{error, llvm};
+
+use std::conv;
+
+/**
+ * The passes cleaning the functions up before the split, for the parts to import smaller ones
+ */
+lazy CLEANUP = "function(sroa,early-cse,simplifycfg)";
+
+/**
+ * The instructions of the largest function imported into the parts that do not define it, large enough for the
+ * operators of a quaternion or a matrix to be inlined
+ */
+def IMPORT_LIMIT = 200us;
+
+/**
+ * The instructions a part is worth splitting a module for
+ */
+def PART_SIZE = 5000us;
+
+/**
+ * The visibility of a symbol shared by the parts of a module only
+ */
+def HIDDEN = 1u32;
+
+/**
+ * Splits a module into parts optimized and emitted by a thread each. A symbol is defined in one part, the others
+ * declaring it, and importing its body when it is small enough to be inlined
+ */
+pub class Splitter {
+
+    prv {
+        let _target: &Target;
+
+        let _module: LLVMModuleRef;
+
+        // The number of parts
+        let mut _nb: usize;
+
+        // The part defining each function, in the order of the module
+        let mut _functions: [mut usize] = [];
+
+        // True for the functions the parts not defining them import
+        let mut _imported: [mut bool] = [];
+
+        // The part defining each global, in the order of the module
+        let mut _globals: [mut usize] = [];
+
+        // The next part to emit
+        let mut _next: usize = 0us;
+
+        // The number of symbols named to be shared by the parts
+        let mut _named: usize = 0us;
+    }
+
+    /**
+     * @params:
+     *    - tgt: the target the parts are emitted for
+     *    - m: the module to split
+     *    - nb: the number of parts, fewer when they would be smaller than `partSize` instructions
+     *    - partSize: the instructions a part is worth splitting the module for
+     * @throws:
+     *    - BackendError: if LLVM fails to clean the module up
+     */
+    pub self (tgt: &Target, m: LLVMModuleRef, nb: usize, partSize: usize = PART_SIZE)
+        with _target = tgt
+        , _module = m
+        , _nb = nb
+        throws BackendError
+    {
+        tgt.runPasses(m, CLEANUP);
+        self:.planFunctions(partSize);
+        self:.planGlobals();
+    }
+
+    /**
+     * @returns: the number of parts the module is split into
+     */
+    pub fn nbParts(self)-> usize {
+        self._nb
+    }
+
+    /**
+     * Optimize and emit the parts, one object file each, a thread taking the next one when it is done with its own
+     * @params:
+     *    - outputs: the object file of each part
+     *    - threads: the number of threads
+     * @throws:
+     *    - BackendError: if LLVM fails on one of them
+     */
+    pub fn emit(mut self, outputs: [[c8]], threads: usize)
+        throws BackendError
+    {
+        let bitcode = LLVMWriteBitcodeToMemoryBuffer(self._module);
+        let mut workers: [mut future-> [c8]] = [];
+        for _ in 0us .. threads {
+            workers ~= copy [spawn self:.emitParts(bitcode, outputs)];
+        }
+
+        let mut failure: [c8] = "";
+        for i in 0us .. workers.len {
+            let msg = workers[i].value;
+            if msg.len != 0us { failure = msg; }
+        }
+
+        LLVMDisposeMemoryBuffer(bitcode);
+        if failure.len != 0us {
+            throw copy BackendError(failure);
+        }
+    }
+
+    /**
+     * Optimize and emit parts until none is left
+     * @returns: what failed, empty when nothing did
+     */
+    fn emitParts(mut self, bitcode: LLVMMemoryBufferRef, outputs: [[c8]])-> [c8] {
+        let mut i = self:.takePart();
+        while i < outputs.len {
+            let msg = self.emitPart(bitcode, i, outputs[i]);
+            if msg.len != 0us { return msg; }
+
+            i = self:.takePart();
+        }
+
+        ""
+    }
+
+    /**
+     * @returns: the next part to emit, past the last one when none is left
+     */
+    fn takePart(mut self)-> usize {
+        let mut res = 0us;
+        atomic self {
+            res = self._next;
+            self._next += 1us;
+        }
+
+        res
+    }
+
+    /**
+     * Optimize and emit a part, in an LLVM context of its own
+     * @returns: what failed, empty when nothing did
+     */
+    fn emitPart(self, bitcode: LLVMMemoryBufferRef, part: usize, output: [c8])-> [c8] {
+        let ctx = LLVMContextCreate();
+        let view = LLVMCreateMemoryBufferWithMemoryRange(
+            LLVMGetBufferStart(bitcode), LLVMGetBufferSize(bitcode), "part".toStringZ(), 0i32);
+        let dmut whole: LLVMModuleRef = null;
+        if LLVMGetBitcodeModuleInContext2(ctx, view, alias &whole) != 0i32 {
+            return "cannot read back the module to split";
+        }
+
+        let m = LLVMModuleCreateWithNameInContext("part".toStringZ(), ctx);
+        LLVMSetTarget(m, self._target.triple.toStringZ());
+        LLVMSetModuleDataLayout(m, self._target.dataLayout);
+        let res = self.compilePart(whole, m, part, output);
+        LLVMDisposeModule(m);
+        LLVMContextDispose(ctx);
+        res
+    }
+
+    /**
+     * Move into `m` what the part defines and imports of `whole`, whose functions are read only then, and emit it
+     * @returns: what failed, empty when nothing did
+     */
+    fn compilePart(self, whole: LLVMModuleRef, m: LLVMModuleRef, part: usize, output: [c8])-> [c8] {
+        let tgt = copy Target(self._target.triple, self._target.optLevel);
+        self.release(whole, part, imports-> false);
+        tgt.runPasses(whole, "elim-avail-extern");
+        self.release(whole, part, imports-> true);
+        if LLVMLinkModules2(m, whole) != 0i32 {
+            return "cannot split the module";
+        }
+
+        tgt.optimize(m, dropUnused-> true);
+        tgt.emit(m, output);
+        ""
+    } catch {
+        err: &BackendError => { err.msg }
+    }
+
+    /**
+     * Make available externally the symbols of `m` another part defines: the ones to import, or the others
+     */
+    fn release(self, m: LLVMModuleRef, part: usize, imports: bool) {
+        let mut i = 0us;
+        let mut f = LLVMGetFirstFunction(m);
+        while f != null {
+            if LLVMIsDeclaration(f) == 0i32 && self._functions[i] != part && self._imported[i] == imports {
+                LLVMSetLinkage(f, Linkage::AVAILABLE_EXTERNALLY);
+            }
+
+            f = LLVMGetNextFunction(f);
+            i += 1us;
+        }
+
+        i = 0us;
+        let mut g = LLVMGetFirstGlobal(m);
+        while g != null {
+            let next    = LLVMGetNextGlobal(g);
+            let linkage = LLVMGetLinkage(g);
+            if LLVMIsDeclaration(g) == 0i32 && self._globals[i] != part {
+                if linkage == Linkage::APPENDING {
+                    if imports { LLVMDeleteGlobal(g); }
+                } else if linkage != Linkage::PRIVATE && isImportable(g) == imports {
+                    LLVMSetLinkage(g, Linkage::AVAILABLE_EXTERNALLY);
+                }
+            }
+
+            g = next;
+            i += 1us;
+        }
+    }
+
+    /**
+     * Give each function a part, the parts being runs of functions of about the same number of instructions
+     */
+    fn planFunctions(mut self, partSize: usize) {
+        let mut weights: mut [usize] = [];
+        let mut total = 0us;
+        let mut f = LLVMGetFirstFunction(self._module);
+        while f != null {
+            let w = instructions(f);
+            weights ~= [w];
+            total += w;
+            self._imported ~= [w <= IMPORT_LIMIT && LLVMGetLinkage(f) != Linkage::WEAK_ANY && LLVMGetLinkage(f) != Linkage::LINK_ONCE_ANY];
+            self:.share(f);
+            f = LLVMGetNextFunction(f);
+        }
+
+        let worth = total / partSize + 1us;
+        if self._nb > worth { self._nb = worth; }
+
+        let mut before = 0us;
+        for w in weights {
+            self._functions ~= [if total == 0us { 0us } else { before * self._nb / total }];
+            before += w;
+        }
+        for i in 0us .. self._functions.len {
+            if self._functions[i] >= self._nb { self._functions[i] = self._nb - 1us; }
+        }
+    }
+
+    /**
+     * Give each global a part, the first one holding the constructors
+     */
+    fn planGlobals(mut self) {
+        let mut count = 0us;
+        let mut g = LLVMGetFirstGlobal(self._module);
+        while g != null {
+            count += 1us;
+            g = LLVMGetNextGlobal(g);
+        }
+
+        let mut i = 0us;
+        g = LLVMGetFirstGlobal(self._module);
+        while g != null {
+            let linkage = LLVMGetLinkage(g);
+            self._globals ~= [if linkage == Linkage::APPENDING { 0us } else { i * self._nb / count }];
+            if linkage != Linkage::PRIVATE || LLVMIsGlobalConstant(g) == 0i32 {
+                self:.share(g);
+            }
+
+            g = LLVMGetNextGlobal(g);
+            i += 1us;
+        }
+    }
+
+    /**
+     * Let every part name the definition of `symbol`, and keep it in its own, used there or not
+     */
+    fn share(mut self, symbol: LLVMValueRef) {
+        if LLVMIsDeclaration(symbol) != 0i32 { return; }
+
+        let linkage = LLVMGetLinkage(symbol);
+        if linkage == Linkage::LINK_ONCE_ANY {
+            LLVMSetLinkage(symbol, Linkage::WEAK_ANY);
+        } else if linkage == Linkage::LINK_ONCE_ODR {
+            LLVMSetLinkage(symbol, Linkage::WEAK_ODR);
+        } else if linkage == Linkage::INTERNAL || linkage == Linkage::PRIVATE {
+            let dmut len = 0us;
+            let _ = LLVMGetValueName2(symbol, alias &len);
+            if len == 0us {
+                let name = "__brokkr_part." ~ to!{[c8]} (self._named);
+                LLVMSetValueName2(symbol, name.ptr, name.len);
+                self._named += 1us;
+            }
+
+            LLVMSetLinkage(symbol, Linkage::EXTERNAL);
+            LLVMSetVisibility(symbol, HIDDEN);
+        }
+    }
+}
+
+/**
+ * @returns: true if a part may read the value of the global `g` another one defines
+ */
+fn isImportable(g: LLVMValueRef)-> bool {
+    LLVMIsGlobalConstant(g) != 0i32 && LLVMGetLinkage(g) != Linkage::WEAK_ANY
+}
+
+/**
+ * @returns: the number of instructions of a function
+ */
+fn instructions(f: LLVMValueRef)-> usize {
+    if LLVMIsDeclaration(f) != 0i32 { return 0us; }
+
+    let mut res = 0us;
+    let mut b = LLVMGetFirstBasicBlock(f);
+    while b != null {
+        let mut i = LLVMGetFirstInstruction(b);
+        while i != null {
+            res += 1us;
+            i = LLVMGetNextInstruction(i);
+        }
+
+        b = LLVMGetNextBasicBlock(b);
+    }
+
+    res
+}
