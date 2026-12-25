@@ -1,0 +1,378 @@
+/*
+ * Implements the verification of the `@pure` functions, whose result only depends on
+ * their arguments and that change nothing their caller can see.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::value::purity
+ * @File: ymirc/semantic/validator/value/purity.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-25
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in purity;
+
+use ymirc::errors;
+use ymirc::lexing::{keys, word};
+use ymirc::semantic::symbol;
+use ymirc::semantic::generator::{global, mangler, type::_, value::_};
+use ymirc::utils::format;
+
+/**
+ * PurityVerification module
+ *
+ * Refuses in a `@pure` frame what is not pure. In a lambda, or in the instance of a template,
+ * it is recorded instead to infer its purity, cf. `PurityFrame`, and nothing is verified in
+ * any other frame.
+ */
+pub mod PurityVerification {
+
+    /**
+     * Ensure that a `@pure` frame only calls `@pure` functions.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     location of the call
+     *   - proto:   prototype of the called function
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure` and the called function is not
+     */
+    pub fn verifyCall(dmut context: &ValidationContext, loc: &Word, proto: &PrototypeValue)
+        throws ErrorMsg
+    {
+        if proto.isPure return;
+        if PurityVerification::isInferred(proto) {
+            context:.addInferredCallee(loc, proto);
+            return;
+        }
+
+        if !PurityVerification::refuses(alias context, loc) return;
+
+        throw PurityVerification::createError(context, loc, format(ValidateErrorMessage::PURE_CALL, PurityVerification::nameOf(proto)));
+    }
+
+    /**
+     * @returns: true iff a call whose first parameter is `object` is the `remove` of a map, which
+     *           modifies nothing but the map
+     */
+    pub fn isMapRemove(object: &Value)-> bool {
+        if let r: &ReferencerValue = object { r.value of MapAliaserValue } else { false }
+    }
+
+    /**
+     * Ensure that a `@pure` frame only calls a function pointer or a delegate when the
+     * function it holds is known to be pure.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     location of the call
+     *   - callee:  the function pointer or the delegate called
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure` and the function is unknown, or is not pure
+     */
+    pub fn verifyCallee(dmut context: &ValidationContext, loc: &Word, callee: &Value)
+        throws ErrorMsg
+    {
+        let held = if let f: &StructFieldAccessValue = callee && f.name == DelegateKeys::FUNC { f.object } else { callee };
+        if let Ok(proto) = PurityVerification::functionOf(held) {
+            PurityVerification::verifyCall(alias context, loc, proto);
+        } else if PurityVerification::refuses(alias context, loc) {
+            throw PurityVerification::createError(context, loc, format(ValidateErrorMessage::PURE_CALL_VALUE, held));
+        }
+    }
+
+    /**
+     * Ensure that a `@pure` frame only destroys values whose destructor is `@pure`.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     location of the value the frame destroys
+     *   - type:    type of the value
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure` and the value is an entity whose destructor is not
+     */
+    pub fn verifyDestroy(dmut context: &ValidationContext, loc: &Word, type: &Type)
+        throws ErrorMsg
+    {
+        if !type.isMovable return;
+
+        if let c: &ClassPtrType = type && c.sym.isEntity {
+            if let dtor: &PrototypeValue = c.inner.dtor && (!dtor.isPure && PurityVerification::refuses(alias context, loc)) {
+                throw PurityVerification::createError(context, loc, format(ValidateErrorMessage::PURE_DTOR, c.sym.path),
+                                                      notes-> copy [copy ErrorMsg::note(dtor.loc, format(ValidateErrorMessage::NOGC_DTOR_HERE))]);
+            }
+        }
+    }
+
+    /**
+     * Ensure that a `@pure` frame only uses the globals nothing can modify.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     location of the reference
+     *   - sym:     the symbol of the global variable
+     *   - gv:      the global variable
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure` and the global is mutable, or declared in another language
+     */
+    pub fn verifyGlobal(dmut context: &ValidationContext, loc: &Word, sym: &GlobalVarSymbol, gv: &GlobalVarGenerator)
+        throws ErrorMsg
+    {
+        if (!gv.isMutable && !sym.isExtern) || !PurityVerification::refuses(alias context, loc) return;
+
+        let msg = if gv.isMutable { ValidateErrorMessage::PURE_GLOBAL } else { ValidateErrorMessage::PURE_EXTERN_GLOBAL };
+        throw PurityVerification::createError(context, loc, format(msg, sym.path));
+    }
+
+    /**
+     * Ensure that a `@pure` frame does not use an operation depending on, or changing, something
+     * else than its arguments.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     location of the operation
+     *   - name:    the name of the operation
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure`
+     */
+    pub fn verifyOperation(dmut context: &ValidationContext, loc: &Word, name: [c8])
+        throws ErrorMsg
+    {
+        if !PurityVerification::refuses(alias context, loc) return;
+        throw PurityVerification::createError(context, loc, format(ValidateErrorMessage::PURE_OPERATION, name));
+    }
+
+    /**
+     * Ensure that a `@pure` frame does not read a lazy parameter, whose value is computed by its caller.
+     *
+     * @params:
+     *   - context: validation context
+     *   - loc:     location of the reference
+     *   - value:   the declaration of the variable referred to
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure` and the variable is a lazy parameter
+     */
+    pub fn verifyRead(dmut context: &ValidationContext, loc: &Word, value: &Value)
+        throws ErrorMsg
+    {
+        if let p: &ProtoVarDeclValue = value && (p.isLazy && PurityVerification::refuses(alias context, loc)) {
+            throw PurityVerification::createError(context, loc, format(ValidateErrorMessage::PURE_LAZY, p.name));
+        }
+    }
+
+    /**
+     * Ensure that a `@pure` frame only modifies what its caller cannot see: its local variables
+     * and what it allocated itself.
+     *
+     * @params:
+     *   - context: validation context
+     *   - value:   the modified value
+     *   - whole:   true iff the value is handed out to be modified(alias, ref, address, move)
+     *
+     * @throws:
+     *   - ErrorMsg if the frame is `@pure` and the value is reached through a parameter, or enclosed
+     */
+    pub fn verifyModify(dmut context: &ValidationContext, value: &Value, whole: bool)
+        throws ErrorMsg
+    {
+        let purity = if let Ok(p) = context.getPurity() && p.isTracked { p } else { return; };
+        let (root, borrowed) = PurityVerification::rootOf(value);
+        let reached = borrowed || (whole && !value.type.isMovable && value.type.needsExplicitAlias);
+
+        let isVisible = match root {
+            v: &VarRefValue if v.isSelf && purity.selfAccess == SelfAccess::ALL => { false }
+            v: &VarRefValue if v.isSelf && purity.selfAccess == SelfAccess::FIELDS => { reached }
+            v: &VarRefValue if v.isParam => { v.isReference || reached }
+            c: &ClosureFieldAccessValue => { c.isByRef || reached }
+            GlobalVarRefValue() => { true }
+            _ => { false }
+        };
+
+        if isVisible && PurityVerification::refuses(alias context, value.loc) {
+            throw PurityVerification::createError(context, value.loc, format(ValidateErrorMessage::PURE_MODIFY, root));
+        }
+    }
+
+    /**
+     * Find the value holding a value, e.g. `a` for `a[0].f`.
+     *
+     * @params:
+     *   - value: the value
+     * @returns: the value holding it, itself if it is no element, and true iff it is reached
+     *           through a borrow the holder makes
+     */
+    fn rootOf(value: &Value)-> (&Value, bool) {
+        match value {
+            a: &ArrayAccessValue => { PurityVerification::rootOf(a.array) }
+            s: &SliceAccessValue => { (PurityVerification::rootOf(s.slice)._0, true) }
+            t: &TupleFieldAccessValue => { PurityVerification::rootOf(t.object) }
+            o: &OptionFieldAccessValue => { PurityVerification::rootOf(o.object) }
+            c: &ClassFieldAccessValue => { (PurityVerification::rootOf(c.object)._0, true) }
+            m: &MapAccessValue => { (PurityVerification::rootOf(m.map)._0, true) }
+            d: &DereferencerValue => { (PurityVerification::rootOf(d.value)._0, true) }
+            a: &AddressValue => { PurityVerification::rootOf(a.value) }
+            s: &SliceCtorValue => { PurityVerification::rootOf(s.ptr) }
+            f: &StructFieldAccessValue => {
+                let (root, borrowed) = PurityVerification::rootOf(f.object);
+                let isHeld = if let c: &ClassPtrType = f.object.type { c.isStruct } else { false };
+                (root, borrowed || !isHeld)
+            }
+            p: &MathPointerOperatorValue => { PurityVerification::rootOf(if (p.left.type of PointerType) { p.left } else { p.right }) }
+            c: &CastValue => { PurityVerification::rootOf(c.value) }
+            a: &AliaserValue => { PurityVerification::rootOf(a.value) }
+            a: &ClassAliaserValue => { PurityVerification::rootOf(a.value) }
+            r: &ReferencerValue => { PurityVerification::rootOf(r.value) }
+            b: &BlockValue if (b.isSet && b.values.len != 0us) => { PurityVerification::rootOf(b.values[$ - 1us]) }
+            _ => { (value, false) }
+        }
+    }
+
+    /**
+     * @returns: the function held by `callee`, none if it is unknown
+     */
+    fn functionOf(callee: &Value)-> (&PrototypeValue)? {
+        match callee {
+            f: &ProtoFuncPtrValue => { (f.proto)? }
+            n: &NameDelegateValue => { let p: &PrototypeValue = n.proto; p? }
+            m: &MethodDelegateValue => { let p: &PrototypeValue = m.proto; p? }
+            v: &VarRefValue => { PurityVerification::functionOf(v.value) }
+            c: &CastValue => { PurityVerification::functionOf(c.value) }
+            _ => { none }
+        }
+    }
+
+    /**
+     * Resolve the calls of the `@pure` functions whose callee is inferred, a lambda or the
+     * instance of a template, once everything is validated.
+     *
+     * @params:
+     *   - context: validation context, its validation over
+     *
+     * @throws:
+     *   - ErrorMsg if a function called is not pure, itself or through what it calls
+     */
+    pub fn resolve(context: &ValidationContext)
+        throws ErrorMsg
+    {
+        let goals = context.purityContext.goals;
+        if goals.len == 0us return;
+
+        let frames = copy [Mangler::mangle(f._0) => f._1 for f in context.purityContext.frames];
+
+        let mut errors: [&ErrorMsg] = [];
+        for g in goals {
+            let dmut visited: [[c8] => ()] = copy [];
+            if let Ok((proto, violation)) = PurityVerification::findImpure(frames, g.callee, alias visited) {
+                let err = copy ErrorMsg::fatal(g.loc, format(ValidateErrorMessage::PURE_CALL, PurityVerification::nameOf(g.callee)),
+                                               notes-> copy [copy ErrorMsg::note(g.pureLoc, format(ValidateErrorMessage::PURE_HERE)),
+                                                             copy ErrorMsg::note(violation, format(ValidateErrorMessage::PURE_VIOLATION, PurityVerification::nameOf(proto)))]);
+                errors ~= [copy ErrorMsg::fatal(g.referent.loc, format(ValidateErrorMessage::VALIDATING_SYMBOL, g.referent.path.toStr()),
+                                                notes-> copy [err])];
+            }
+        }
+
+        if errors.len != 0us {
+            throw copy ErrorMsg::list(errors);
+        }
+    }
+
+    /**
+     * Find a function that is not pure among those a call of `proto` reaches.
+     *
+     * @params:
+     *   - frames:  the purity of the frames, by mangled name
+     *   - proto:   the function called
+     *   - visited: the functions already searched, by mangled name
+     *
+     * @returns: the function, and where it is not pure, none if everything reached is pure
+     */
+    fn findImpure(frames: [[c8] => &PurityFrame], proto: &PrototypeValue, dmut visited: [[c8] => ()])-> ((&PrototypeValue, &Word))? {
+        let name = Mangler::mangle(proto);
+        if name in visited return none;
+        visited[name] = ();
+
+        let frame = if let Ok(f) = frames[name] { f } else { return (proto, proto.loc)?; };
+        if !frame.loc.isEof return none;
+        if !frame.violation.isEof return (proto, frame.violation)?;
+
+        for c in frame.callees {
+            if let Ok(found) = PurityVerification::findImpure(frames, c, alias visited) {
+                return (found)?;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: true iff the purity of `proto` is inferred: it is a lambda, or the instance of a
+     *           template that nothing overrides
+     */
+    fn isInferred(proto: &PrototypeValue)-> bool {
+        match proto {
+            NamePrototypeValue() => { true }
+            UnionMethodPrototypeValue() => { false }
+            m: &MethodPrototypeValue => {
+                for v in m.classRef.vtable if v.sym is m.sym { return false; }
+                m.templateMapper.hasValue
+            }
+            _ => { proto.templateMapper.hasValue }
+        }
+    }
+
+    /**
+     * @returns: the name of a function in the errors
+     */
+    fn nameOf(proto: &PrototypeValue)-> &SymbolPath {
+        match proto {
+            n: &NamePrototypeValue => { n.name }
+            u: &UnionMethodPrototypeValue => { u.name }
+            _ => { proto.sym.path }
+        }
+    }
+
+    /**
+     * Record that the current frame does something that is not pure at `loc`.
+     *
+     * @returns: true iff the frame has to refuse it
+     */
+    fn refuses(dmut context: &ValidationContext, loc: &Word)-> bool {
+        context:.setImpure(loc);
+        !context.getPureLoc().isEof
+    }
+
+    /**
+     * @returns: the error `msg` raised at `loc`, naming the attribute it violates
+     */
+    fn createError(context: &ValidationContext, loc: &Word, msg: Error, notes: [&ErrorMsg] = [])-> &ErrorMsg {
+        copy ErrorMsg::fatal(loc, msg,
+                             notes-> copy [copy ErrorMsg::note(context.getPureLoc(), format(ValidateErrorMessage::PURE_HERE))] ~ notes)
+    }
+}

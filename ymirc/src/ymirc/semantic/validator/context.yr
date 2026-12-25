@@ -52,7 +52,7 @@ use ymirc::errors::snippet::suggestion;
 use ymirc::lexing::{keys, word};
 use ymirc::semantic::{declarator, index, interpret, symbol};
 use ymirc::semantic::generator;
-use ymirc::semantic::generator::{type::_, value::_};
+use ymirc::semantic::generator::{global, type::_, value::_};
 use ymirc::syntax::expression::_;
 use ymirc::syntax::declaration::block;
 use ymirc::utils::{format, list};
@@ -72,6 +72,7 @@ pub mod ::def_;
 pub mod ::lambda;
 pub mod ::reads;
 pub mod ::mock;
+pub mod ::purity;
 pub mod ::recursive;
 pub mod ::template_;
 pub mod ::scope;
@@ -282,6 +283,12 @@ pub class ValidationContext {
 
     /// Stack tracking the `@nogc` attribute of the current frame.
     let dmut _inNoGC                    : &WordList = copy WordList();
+
+    /// Stack tracking the purity of the current frame.
+    let dmut _purity                    : &List!{dmut &PurityFrame} = copy List!{dmut &PurityFrame} ();
+
+    /// The calls of the `@pure` frames whose callee is inferred, and the purity of the frames.
+    let dmut _purityContext             : &PurityContext = copy PurityContext ();
 
     /// Stack tracking active scope-guard constructs(`scope(exit|success|failure)`).
     let dmut _inScopeGuard              : &WordList = copy WordList();
@@ -789,6 +796,9 @@ pub class ValidationContext {
         self._inUnsafeContext:.push(EOF_WORD); // @unsafe on top of the frame
         self._inUnsafeContextUsed:.push(EOF_WORD); // an unsafe operation was found
         self._inNoGC:.push(EOF_WORD); // @nogc on top of the frame
+        self._purity:.push(copy PurityFrame(if isLambda { self.getPureLoc() } else { EOF_WORD },
+                                            isInferred-> isLambda,
+                                            isTrial-> isLambda && self.isPurityTrial()));
 
         // scope guards of upper frame have no impact on inner frames
         self._inScopeGuard:.push(EOF_WORD); // exit, success, failure
@@ -806,7 +816,6 @@ pub class ValidationContext {
         // Poping everything that was pushed in enterForeign
         self._functionReturns:.pop();
         self._returns:.pop();
-        self._inLambda:.pop();
         self._inFunctionBody:.pop();
         self._inCtorPreBody:.pop();
         self._yieldTypes:.pop();
@@ -832,6 +841,8 @@ pub class ValidationContext {
         self._inUnsafeContext:.pop();
         self._inUnsafeContextUsed:.pop();
         self._inNoGC:.pop();
+        self:.exitPurity();
+        self._inLambda:.pop();
         self._inScopeGuard:.pop();
         self._inProtectedRegion:.pop();
         self._inContract:.pop();
@@ -951,6 +962,13 @@ pub class ValidationContext {
     }
 
     /**
+     * @returns: the location of the last unsafe operation of the current unsafe context, EOF_WORD if none
+     * */
+    pub fn getUnsafeUsedLoc(self)-> &Word {
+        self._inUnsafeContextUsed.back
+    }
+
+    /**
      * Set the location of an unsafe operation
      * */
     pub fn setUnsafeContextUsed(mut self, loc: &Word) {
@@ -979,6 +997,114 @@ pub class ValidationContext {
      * */
     pub fn getNoGCLoc(self)-> &Word {
         self._inNoGC.back
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          PURE CONTEXT          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Set the purity of the frame being validated
+     * @params:
+     *    - loc:        the location of its `@pure` attribute, EOF_WORD if none
+     *    - selfAccess: what the frame can modify through its `self`
+     *    - isInferred: true iff its purity is inferred
+     * */
+    pub fn enterPurity(mut self, loc: &Word, selfAccess: SelfAccess = SelfAccess::NONE, isInferred: bool = false) {
+        self._purity.back = copy PurityFrame(loc, selfAccess-> selfAccess, isInferred-> isInferred);
+    }
+
+    /**
+     * Leave the purity of the current frame, the frame a lambda is written in doing what it does
+     * */
+    fn exitPurity(mut self) {
+        let frame = self._purity.back;
+        self._purity:.pop();
+        if self._inLambda.back && !self._purity.isEmpty { self._purity.back:.absorb(frame); }
+    }
+
+    /**
+     * Enter an expression validated as the current frame is, to be discarded: what it does is not
+     * recorded in the frame
+     * */
+    pub fn enterPurityTrial(mut self) {
+        let dmut frame = if let Ok(p) = self.getPurity() {
+            copy PurityFrame(p.loc, selfAccess-> p.selfAccess, isInferred-> p.isInferred, isTrial-> true)
+        } else {
+            copy PurityFrame(EOF_WORD, isTrial-> true)
+        };
+        self._purity:.push(alias frame);
+    }
+
+    /**
+     * Quit the expression entered by `enterPurityTrial`
+     * */
+    pub fn quitPurityTrial(mut self) {
+        self._purity:.pop();
+    }
+
+    /**
+     * @returns: true iff what the current frame does is discarded
+     * */
+    fn isPurityTrial(self)-> bool {
+        if let Ok(p) = self.getPurity() { p.isTrial } else { false }
+    }
+
+    /**
+     * Record that the current frame does something that is not pure at `loc`
+     * */
+    pub fn setImpure(mut self, loc: &Word) {
+        if !self._purity.isEmpty { self._purity.back:.setViolation(loc); }
+    }
+
+    /**
+     * Record that the current frame calls at `loc` a function whose purity is inferred
+     * */
+    pub fn addInferredCallee(mut self, loc: &Word, callee: &PrototypeValue) {
+        if self._purity.isEmpty return;
+
+        self._purity.back:.addCallee(callee);
+        let pureLoc = self.getPureLoc();
+        if !pureLoc.isEof && !self.isPurityTrial() {
+            self._purityContext:.addGoal(copy PurityGoal(loc, pureLoc, callee, self.referent));
+        }
+    }
+
+    /**
+     * Record the purity of the current frame as the one of `frame`, its generator
+     * */
+    pub fn recordPurity(mut self, frame: &FrameGenerator) {
+        if let Ok(p) = self.getPurity() && p.isTracked {
+            self._purityContext:.addFrame(frame, p);
+        }
+    }
+
+    /**
+     * @returns: the calls of the `@pure` frames to resolve, and the purity of the frames
+     * */
+    @field
+    pub fn purityContext(self)-> &PurityContext {
+        self._purityContext
+    }
+
+    /**
+     * @returns: the location of the `@pure` attribute the current frame respects, EOF_WORD if none
+     * */
+    pub fn getPureLoc(self)-> &Word {
+        if self._purity.isEmpty return EOF_WORD;
+        self._purity.back.loc
+    }
+
+    /**
+     * @returns: the purity of the current frame, none outside of a frame
+     * */
+    pub fn getPurity(self)-> (&PurityFrame)? {
+        if self._purity.isEmpty return none;
+        (self._purity.back)?
     }
 
     /*!
@@ -2154,6 +2280,7 @@ pub class ValidationContext {
         if (self._symbols.len != 0us) {
             for i in 0 .. self._symbols.back.len {
                 if let Ok(g) = self._symbols.back:[i].content[name] {
+                    PurityVerification::verifyRead(alias self, loc, g);
                     self._usedSyms.back:[i].content[name] = loc;
                     return g?;
                 }
@@ -2174,7 +2301,8 @@ pub class ValidationContext {
      *   - value: the mutated value
      *   - whole: true iff the value is handed out(alias, ref, address, move), which
      *            consumes all the mutability its variable declares
-     * @throws: ErrorMsg if a contract clause is being validated, which has no side effect
+     * @throws: ErrorMsg if a contract clause is being validated, which has no side effect, or if
+     *          a `@pure` function modifies what its caller can see
      */
     pub fn consumeMutability(mut self, value: &Value, whole: bool = false)
         throws ErrorMsg
@@ -2190,6 +2318,8 @@ pub class ValidationContext {
             a: &ArrayValue => { for v in a.values { self:.consumeMutability(v, whole-> whole); } return; }
             _ => {}
         }
+
+        PurityVerification::verifyModify(alias self, value, whole-> whole);
 
         let (root, inner) = VariableVerification::rootVariable(value);
         let var = if let Ok(r) = root { r } else { return; };
@@ -2301,6 +2431,7 @@ pub class ValidationContext {
         let syms = closureType.vars;
         for i in 0us .. syms.len {
             if let Ok(g) = syms[i].content[name] {
+                PurityVerification::verifyRead(alias self, loc, g);
                 let value = self.enclose(loc, g);
                 closureType.used:[i].content[name] = EOF_WORD; // set as used in the upper frame
                 closureType.used:[i].mutated[name] = MutabilityLevel::DEEP;
