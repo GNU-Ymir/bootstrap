@@ -33,11 +33,12 @@
 
 in encoder;
 
+use ymirc::global::core_;
 use ymirc::lexing::keys;
 use ymirc::lint::node::{_, global::_, instr::_, type::_, value::_};
 use ymirc::lint::optimizer;
-use ymirc::lint::optimizer::{bounds, zone};
-use ymirc::lint::smt::{builder, term, theory};
+use ymirc::lint::optimizer::{bounds, defuse, zone};
+use ymirc::lint::smt::{builder, memory, term, theory};
 use ymirc::utils::{bigint, format};
 
 use std::algorithm::sorting;
@@ -51,8 +52,13 @@ use std::algorithm::sorting;
  * standing at its head. Every other
  * integer is followed in SSA, a path reaching an instruction through the conditions of the jumps
  * it takes and the assumptions and the obligations it passes. A value the encoding does not
- * follow (memory, a global, a variable whose address escaped, the result of a call) is a value
- * nothing constrains.
+ * follow (a global, a variable whose address escaped, the result of a call) is a value nothing
+ * constrains.
+ *
+ * A pointer is a name, two pointers of the same name being equal, and a location reached through
+ * one is followed as a variable is, by the name of the pointer and the fields leading to it. A
+ * write forgets the locations of the other pointers it may change (`memory::mayAlias`), and a call
+ * forgets them all.
  * */
 pub class FrameEncoder {
 
@@ -104,6 +110,20 @@ pub class FrameEncoder {
     // The term of every location in the block being encoded, by key
     let mut _terms: [[c8] => mut [c8]] = copy [];
 
+    // The versions of the memory at the instruction being encoded
+    let mut _memory: &SmtMemory = copy SmtMemory(0us);
+
+    // The term of every location read in memory before it is written, by version and key
+    let mut _loads: [[c8] => mut [c8]] = copy [];
+
+    // The number of versions of the memory, and of names given to a pointer
+    let mut _versions: usize = 0us;
+    let mut _pointers: usize = 0us;
+
+    // True iif the instruction being encoded calls a function, what it reads in memory being then
+    // read before or after the call writes it
+    let mut _isCalling: bool = false;
+
     // The variables a read of takes a value nothing constrains, unless a term follows it
     let mut _havoc: [usize => mut ()] = copy [];
 
@@ -116,8 +136,9 @@ pub class FrameEncoder {
     // The condition of the last conditional jump, and its term
     let mut _jump: ((&YILValue, [c8]))? = none;
 
-    // `_terms`, `_havoc` and `_havocAll` leaving every block, by block
+    // `_terms`, `_memory`, `_havoc` and `_havocAll` leaving every block, by block
     let mut _outTerms: [usize => mut [[c8] => mut [c8]]] = copy [];
+    let mut _outMemory: [usize => mut &SmtMemory] = copy [];
     let mut _outHavoc: [usize => mut [usize => mut ()]] = copy [];
     let mut _outAll: [usize => mut bool] = copy [];
 
@@ -239,16 +260,15 @@ pub class FrameEncoder {
     }
 
     /**
-     * @returns: the variables the loop whose head is the block `head` writes
+     * @returns: the instructions of the loop whose head is the block `head`
      * */
-    fn loopWrites(self, head: usize)-> [usize] {
+    fn loopInstrs(self, head: usize)-> [&YILInstr] {
         let forward = self.reach(head, forward-> true);
         let backward = self.reach(head, forward-> false);
 
-        let mut res: [usize] = [];
+        let mut res: [&YILInstr] = [];
         for b in self._graph.getBlocks() {
-            if (b.getUid() !in forward || b.getUid() !in backward) continue;
-            for i in b.getInstrs() { res ~= self._du.ofInstr(i).getAllDefs(); }
+            if (b.getUid() in forward && b.getUid() in backward) res ~= b.getInstrs();
         }
 
         res
@@ -308,8 +328,9 @@ pub class FrameEncoder {
 
             match instr {
                 a: &YILAffect => {
-                    if (hasCall(a.left) || hasCall(a.right)) self._isExact = false;
+                    self:.enterCall(a);
                     self:.assign(a.left, a.right);
+                    self._isCalling = false;
                 }
                 v: &YILVarDecl => { self:.havocVar(v.id); }
                 a: &YILAssume => {
@@ -322,10 +343,17 @@ pub class FrameEncoder {
                 }
                 c: &YILCondJmp => {
                     if (ord == self._goal) self:.violate(c);
-                    if (hasCall(c.cond)) self._isExact = false;
+                    self:.enterCall(c);
                     self._jump = (c.cond, self:.boolOf(c.cond))?;
+                    self._isCalling = false;
                 }
-                _: &YILCall => { self._isExact = false; }
+                c: &YILCall => {
+                    if let Ok((left, right)) = barrierStore(c) { self:.assign(left, right); continue; }
+
+                    self:.enterCall(c);
+                    self._isExact = false;
+                    self._isCalling = false;
+                }
                 _ => {}
             }
         }
@@ -344,6 +372,7 @@ pub class FrameEncoder {
 
         self._edges[uid] = edges;
         self._outTerms[uid] = copy self._terms;
+        self._outMemory[uid] = self._memory;
         self._outHavoc[uid] = copy self._havoc;
         self._outAll[uid] = self._havocAll;
         self._jump = none;
@@ -389,6 +418,7 @@ pub class FrameEncoder {
         self._terms = copy [];
         self._havoc = copy [];
         self._havocAll = false;
+        self._memory = copy SmtMemory(0us);
 
         let mut normal: [(usize, [c8])] = [];
         let mut conds: [[c8]] = [];
@@ -415,9 +445,13 @@ pub class FrameEncoder {
             else { self:.merge(normal); }
         }
 
+        if (self._havocAll) self:.forget(none);
+
         self._reach[uid] = self._path;
         if (uid in self._heads) {
-            for id in self.loopWrites(uid) { self:.enterLoop(id); }
+            let instrs = self.loopInstrs(uid);
+            for i in instrs { for id in self._du.ofInstr(i).getAllDefs() { self:.enterLoop(id); } }
+            for i in instrs { self:.forget(self.memoryWrites(i)); }
             if let Ok(z) = self._zones[uid] { self:.assumeZone(z); }
         }
     }
@@ -468,11 +502,16 @@ pub class FrameEncoder {
      * */
     fn merge(mut self, preds: [(usize, [c8])]) {
         let mut keys: [[c8] => mut ()] = copy [];
+        let mut mems: [&SmtMemory] = [];
         for p in preds {
+            if let Ok(m) = self._outMemory[p.0] { mems ~= [m]; }
             if let Ok(h) = self._outHavoc[p.0] { for id, _ in h { self._havoc[id] = (); } }
             if let Ok(a) = self._outAll[p.0] { if (a) self._havocAll = true; }
             if let Ok(ts) = self._outTerms[p.0] { for k, _ in ts { keys[k] = (); } }
         }
+
+        let version = self:.nextVersion();
+        for i, m in mems { self._memory = if (i == 0us) { m } else { self._memory.merge(m, version) }; }
 
         let mut sorted: [mut [c8]] = copy [k for k, _ in keys];
         sorted = sort(alias sorted, |a, b| => a < b);
@@ -490,6 +529,8 @@ pub class FrameEncoder {
 
             if (same && values.len != 0us) {
                 self._terms[k] = values[0us].1;
+            } else if (self.typeOfKey(k) of YILPointer) {
+                self._terms[k] = self:.newPointer();
             } else {
                 let m = self:.bound(self._out:.merge(self.sortOfKey(k)), self.typeOfKey(k));
                 for v in values { self._out:.flow(m, v.0, v.1?); }
@@ -505,6 +546,11 @@ pub class FrameEncoder {
     fn valueLeaving(mut self, uid: usize, key: [c8])-> ([c8])? {
         if let Ok(ts) = self._outTerms[uid] {
             if let Ok(t) = ts[key] { return t?; }
+        }
+
+        if (isInMemory(key)) {
+            if let Ok(m) = self._outMemory[uid] { return self:.load(m, key)?; }
+            return none;
         }
 
         if let Ok(a) = self._outAll[uid] { if (a) return none; }
@@ -550,7 +596,8 @@ pub class FrameEncoder {
      */
 
     /**
-     * @returns: the key of the location the value is, a variable or a field of one, none if the encoding does not follow it
+     * @returns: the key of the location the value is, a variable, what a pointer points at, or a
+     * field of one, none if the encoding does not follow it
      * */
     fn keyOf(mut self, value: &YILValue)-> ([c8])? {
         match value {
@@ -566,6 +613,10 @@ pub class FrameEncoder {
                     if let Ok(k) = self:.keyOf(f.tuple) { return self:.fieldKey(k, tu, f.index, f.name)?; }
                 }
             }
+            u: &YILUnrefValue => {
+                if (self._isCalling) return none;
+                if let Ok(p) = self:.pointerOf(u.value) return format("*%", p)?;
+            }
             _ => {}
         }
 
@@ -576,7 +627,7 @@ pub class FrameEncoder {
      * @returns: the key of the field of index `index` or named `name` of the tuple in the location of key `key`
      * */
     fn fieldKey(mut self, key: [c8], tu: &YILTuple, index: usize, name: [c8])-> [c8] {
-        let part = fieldPart(tu, index, name);
+        let part = memory::fieldPart(tu, index, name);
         let k = key ~ "." ~ part;
         if (part == SliceKeys::LEN) {
             if let Ok(m) = bounds::maxLength(tu) { self._lengths[k] = m; }
@@ -590,7 +641,12 @@ pub class FrameEncoder {
      * */
     fn assign(mut self, left: &YILValue, right: &YILValue) {
         if let Ok(k) = self:.keyOf(left) {
-            self:.store(k, left.type, right?);
+            if (isInMemory(k)) { self:.storeInMemory(k, left.type, right); }
+            else { self:.store(k, left.type, right?); }
+        } else if (self.isInMemory(left)) {
+            self:.forget(memory::writtenPlaces(left));
+        } else if let Ok(id) = self._du.baseVar(left) && hasCast(left) {
+            self:.havocVar(id);
         }
     }
 
@@ -612,14 +668,16 @@ pub class FrameEncoder {
             return;
         }
 
+        if (type of YILPointer) {
+            self._types[key] = type;
+            self._terms[key] = self:.pointerIn(right);
+            return;
+        }
+
         if let tu: &YILTuple = type {
             if (tu.isUnion) { self:.havocVar(idOf(key)); return; }
             for i, inner in tu.inners {
-                let field: (&YILValue)? = if let Ok(r) = right {
-                    if let t: &YILTupleValue = r && i < t.values.len { t.values[i]? }
-                    else { (copy YILFieldValue(r.loc, inner, r, i))? }
-                } else { none };
-
+                let field: (&YILValue)? = if let Ok(r) = right { fieldOf(r, inner, i)? } else { none };
                 self:.store(self:.fieldKey(key, tu, i, ""), inner, field);
             }
         }
@@ -635,7 +693,10 @@ pub class FrameEncoder {
 
         self:.havocVar(id);
         for k in keys {
-            if let Ok(t) = self._types[k] { self._terms[k] = self:.limit(self:.bound(self._out:.loopValue(self._theory.sortOf(t)), t), k); }
+            if let Ok(t) = self._types[k] {
+                if (t of YILPointer) { self._terms[k] = self:.newPointer(); continue; }
+                self._terms[k] = self:.limit(self:.bound(self._out:.loopValue(self._theory.sortOf(t)), t), k);
+            }
         }
     }
 
@@ -654,6 +715,7 @@ pub class FrameEncoder {
      * @returns: the term of the location of key `key` and of type `type` in the block being encoded
      * */
     fn read(mut self, key: [c8], type: &YILType)-> [c8] {
+        if (isInMemory(key)) return self:.readInMemory(key, type);
         if let Ok(t) = self._terms[key] { return t; }
 
         self._types[key] = type;
@@ -674,6 +736,12 @@ pub class FrameEncoder {
         if let Ok(i) = self._inputs[key] { return i; }
 
         let type = self.typeOfKey(key);
+        if (type of YILPointer) {
+            let p = self:.newPointer();
+            self._inputs[key] = p;
+            return p;
+        }
+
         let i = self:.bound(self._out:.input(self._theory.sortOf(type), self.describe(key), type), type);
         self:.limit(i, key);
         self._inputs[key] = i;
@@ -697,9 +765,11 @@ pub class FrameEncoder {
     }
 
     /**
-     * @returns: a new integer of the type nothing constrains
+     * @returns: a new integer of the type nothing constrains, or a new pointer
      * */
     fn fresh(mut self, type: &YILType)-> [c8] {
+        if (type of YILPointer) return self:.newPointer();
+
         self:.bound(self._out:.fresh(self._theory.sortOf(type)), type)
     }
 
@@ -717,7 +787,7 @@ pub class FrameEncoder {
      * @returns: the constant `name`, the value of the location of key `key`, asserted to be a length a slice can have when it is one
      * */
     fn limit(mut self, name: [c8], key: [c8])-> [c8] {
-        if let Ok(m) = self._lengths[key] { return self:.atMost(name, m, self.typeOfKey(key)); }
+        if let Ok(m) = self._lengths[untyped(key)] { return self:.atMost(name, m, self.typeOfKey(key)); }
 
         name
     }
@@ -754,6 +824,224 @@ pub class FrameEncoder {
         }
 
         res
+    }
+
+    /*!
+     * ================================================================================
+     * ================================================================================
+     * ============================          MEMORY          ==========================
+     * ================================================================================
+     * ================================================================================
+     */
+
+    /**
+     * @returns: a name no other pointer has
+     * */
+    fn newPointer(mut self)-> [c8] {
+        self._pointers += 1us;
+        format("%", self._pointers)
+    }
+
+    /**
+     * @returns: a version no location of the memory has
+     * */
+    fn nextVersion(mut self)-> usize {
+        self._versions += 1us;
+        self._versions
+    }
+
+    /**
+     * @returns: the name of the pointer the value is, none if the encoding does not follow it
+     * */
+    fn pointerOf(mut self, value: &YILValue)-> ([c8])? {
+        if let c: &YILCastValue = value {
+            if (isSameObject(c.type, c.value.type)) return self:.pointerOf(c.value);
+            return none;
+        }
+
+        if (value.type !of YILPointer) return none;
+        if let Ok(k) = self:.keyOf(value) return self:.read(k, value.type)?;
+
+        none
+    }
+
+    /**
+     * @returns: the name of the pointer the value is, a new one if there is none or if the encoding does not follow it
+     * */
+    fn pointerIn(mut self, value: (&YILValue)?)-> [c8] {
+        if let Ok(v) = value {
+            if let Ok(p) = self:.pointerOf(v) return p;
+        }
+
+        self:.newPointer()
+    }
+
+    /**
+     * @returns: the term of the location in memory of key `key`, of type `type`
+     * */
+    fn readInMemory(mut self, key: [c8], type: &YILType)-> [c8] {
+        let k = key ~ "@" ~ memory::kindOf(type);
+        if let Ok(t) = self._terms[k] { return t; }
+
+        self._types[k] = type;
+        let t = self:.load(self._memory, k);
+        self._terms[k] = t;
+        t
+    }
+
+    /**
+     * @returns: the term of the location of key `key` in a memory that wrote nothing to it
+     * */
+    fn load(mut self, mem: &SmtMemory, key: [c8])-> [c8] {
+        let name = format("%:%", mem.versionOf(placeOf(key)), key);
+        if let Ok(t) = self._loads[name] { return t; }
+
+        let t = self:.limit(self:.fresh(self.typeOfKey(key)), key);
+        self._loads[name] = t;
+        t
+    }
+
+    /**
+     * Store a value in the location in memory of key `key` and of type `type`, the value read
+     * before anything is written.
+     * */
+    fn storeInMemory(mut self, key: [c8], type: &YILType, right: &YILValue) {
+        let mut values: [([c8], &YILType, [c8])] = [];
+        self:.gather(key, type, right, ref values);
+
+        if let Ok(places) = memory::placesOf(pathIn(key), type) {
+            for p in places { self:.forgetPlace(p, keep-> pointerIn(key)); }
+        } else {
+            self:.forget(none);
+        }
+
+        for v in values {
+            self._types[v.0] = v.1;
+            self._terms[v.0] = if (v.1 of YILPointer) { v.2 } else { self._out:.define(self._theory.sortOf(v.1), v.2) };
+        }
+    }
+
+    /**
+     * Add to `values` the key, the type and the term of every integer and every pointer a store of
+     * `right` in the location in memory of key `key` writes.
+     * */
+    fn gather(mut self, key: [c8], type: &YILType, right: &YILValue, ref mut values: [([c8], &YILType, [c8])]) {
+        let k = key ~ "@" ~ memory::kindOf(type);
+        if (type of YILPointer) {
+            values ~= [(k, type, self:.pointerIn(right?))];
+        } else if (bitsOf(type) != 0us) {
+            let t = if (bitsOf(right.type) != 0us) {
+                self._theory.resize(self:.term(right), right.type, type, isSigned(right.type))
+            } else {
+                self:.limit(self:.fresh(type), k)
+            };
+
+            values ~= [(k, type, t)];
+        } else if let tu: &YILTuple = type && !tu.isUnion {
+            for i, inner in tu.inners { self:.gather(self:.fieldKey(key, tu, i, ""), inner, fieldOf(right, inner, i), ref values); }
+        }
+    }
+
+    /**
+     * Forget the locations in memory a write to one of the places may change, all of them if there is none.
+     * */
+    fn forget(mut self, places: ([[c8]])?) {
+        if let Ok(ps) = places {
+            for p in ps { self:.forgetPlace(p); }
+            return;
+        }
+
+        let mut kept: [[c8] => mut [c8]] = copy [];
+        for k, t in self._terms { if (!isInMemory(k)) kept[k] = t; }
+
+        self._terms = alias kept;
+        self._memory = copy SmtMemory(self:.nextVersion());
+    }
+
+    /**
+     * Forget the locations in memory a write to the place may change, but the other fields of the
+     * object the pointer named `keep` points at.
+     * */
+    fn forgetPlace(mut self, place: [c8], keep: [c8] = "") {
+        let mut kept: [[c8] => mut [c8]] = copy [];
+        for k, t in self._terms {
+            let isOther = keep != "" && isInMemory(k) && pointerIn(k) == keep && pathIn(k) != memory::splitPlace(place).0;
+            if (!isInMemory(k) || isOther || !memory::mayAlias(placeOf(k), place)) kept[k] = t;
+        }
+
+        self._terms = alias kept;
+        self._memory = self._memory.write(place, self:.nextVersion());
+    }
+
+    /**
+     * Forget what the calls of an instruction may write, if it has one, the variables they are given the address of included.
+     * */
+    fn enterCall(mut self, instr: &YILInstr) {
+        for v in valuesOf(instr) {
+            if (!hasCall(v)) continue;
+
+            self._isExact = false;
+            for id in self._du.ofInstr(copy YILCall(v.loc, v)).getAllDefs() { self:.havocVar(id); }
+
+            let places = self.callWrites(v);
+            if let Ok(ps) = places && ps.len == 0us { continue; }
+
+            self._isCalling = true;
+            self:.forget(places);
+        }
+    }
+
+    /**
+     * @returns: the places in memory an instruction may write, none if it may write any location
+     * */
+    fn memoryWrites(self, instr: &YILInstr)-> ([[c8]])? {
+        let mut res: [[c8]] = [];
+        for v in valuesOf(instr) {
+            if let Ok(p) = self.callWrites(v) { res ~= p; }
+            else { return none; }
+        }
+
+        if let a: &YILAffect = instr && self.isInMemory(a.left) {
+            if let Ok(p) = memory::writtenPlaces(a.left) { res ~= p; }
+            else { return none; }
+        }
+
+        res?
+    }
+
+    /**
+     * @returns: the places in memory the calls of a value may write, none if they may write any location
+     * */
+    fn callWrites(self, value: &YILValue)-> ([[c8]])? {
+        let mut res: [[c8]] = [];
+        for v in defuse::subValues(value) {
+            if let p: &YILPtrCallValue = v && !p.isPure { return none; }
+            if let n: &YILNameCallValue = v && !n.isPure {
+                if (!memory::runtimeKeepsMemory(n.funcName)) return none;
+
+                for i, mode in defuse::runtimeParamModes(n.funcName) {
+                    if (mode != ParamMode::OUT && mode != ParamMode::INOUT) continue;
+                    if (i >= n.params.len) return none;
+                    if let a: &YILAddrValue = n.params[i] {
+                        if (!self.isInMemory(a.value)) continue;
+                        if let Ok(p) = memory::writtenPlaces(a.value) { res ~= p; continue; }
+                    }
+
+                    return none;
+                }
+            }
+        }
+
+        res?
+    }
+
+    /**
+     * @returns: true iif a pointer may point at the location the value is, no variable of the frame whose address is kept to it holding it
+     * */
+    fn isInMemory(self, value: &YILValue)-> bool {
+        if let Ok(id) = self._du.baseVar(value) return id in self._escaped;
+
+        true
     }
 
     /*!
@@ -798,9 +1086,14 @@ pub class FrameEncoder {
             v: &YILVar => {
                 if let Ok(k) = self:.keyOf(v) { return self:.read(k, type); }
             }
+            u: &YILUnrefValue => {
+                if (bitsOf(type) != 0us) {
+                    if let Ok(k) = self:.keyOf(u) { return self:.read(k, type); }
+                }
+            }
             f: &YILFieldValue => {
                 if let Ok(k) = self:.keyOf(f) { return self:.read(k, type); }
-                if let tu: &YILTuple = f.tuple.type && fieldPart(tu, f.index, f.name) == SliceKeys::LEN {
+                if let tu: &YILTuple = f.tuple.type && memory::fieldPart(tu, f.index, f.name) == SliceKeys::LEN {
                     if let Ok(m) = bounds::maxLength(tu) { return self:.atMost(self:.fresh(type), m, type); }
                 }
             }
@@ -836,11 +1129,22 @@ pub class FrameEncoder {
             BinaryOperators::DIV => { self:.divide(l, r, b.right, wide, isDivision-> true) }
             BinaryOperators::PERCENT => { self:.divide(l, r, b.right, wide, isDivision-> false) }
             _ => {
-                if let Ok(t) = self._theory.arith(b.op, l, r, wide, amount) { t } else { return none; }
+                if let Ok(t) = self._theory.arith(b.op, l, r, wide, amount) { t }
+                else if (isNegation(b.op, amount, wide)) { self:.negation(l, wide) }
+                else { return none; }
             }
         };
 
         self._theory.resize(res, wide, b.type, false)?
+    }
+
+    /**
+     * @returns: the negation of a boolean, a value nothing constrains when it is neither 0 nor 1, an integer of a byte then
+     * */
+    fn negation(mut self, t: [c8], type: &YILType)-> [c8] {
+        let zero = self._theory.zero(type);
+        let one = self._theory.literal(copy BigInt(1us), type);
+        format("(ite (= % %) % (ite (= % %) % %))", t, zero, one, t, one, zero, self:.fresh(type))
     }
 
     /**
@@ -903,19 +1207,128 @@ pub class FrameEncoder {
 }
 
 /**
- * @returns: the part of the key of the field of index `index` or named `name` of a tuple
+ * @returns: the field of index `index` and of type `type` of a tuple
  * */
-fn fieldPart(tu: &YILTuple, index: usize, name: [c8])-> [c8] {
-    if (name != "") return name;
-    if (index < tu.fieldNames.len && tu.fieldNames[index] != "") return tu.fieldNames[index];
+fn fieldOf(tuple: &YILValue, type: &YILType, index: usize)-> &YILValue {
+    if let t: &YILTupleValue = tuple && index < t.values.len { return t.values[index]; }
 
-    format("#%", index)
+    copy YILFieldValue(tuple.loc, type, tuple, index)
 }
 
 /**
- * @returns: the identifier of the variable of a key
+ * @returns: true iif the value is a location reached through a cast
+ * */
+fn hasCast(value: &YILValue)-> bool {
+    match value {
+        _: &YILCastValue => { true }
+        f: &YILFieldValue => { hasCast(f.tuple) }
+        a: &YILArrayAccessValue => { hasCast(a.value) }
+        _ => { false }
+    }
+}
+
+/**
+ * @returns: the values an instruction evaluates before it goes on
+ * */
+fn valuesOf(instr: &YILInstr)-> [&YILValue] {
+    match instr {
+        a: &YILAffect => { copy [a.left, a.right] }
+        c: &YILCall => { copy [c.content] }
+        c: &YILCondJmp => { copy [c.cond] }
+        r: &YILReturn => { copy [r.value] }
+        a: &YILAssume => { copy [a.test] }
+        o: &YILObligation => { copy [o.test] }
+        _ => { [] }
+    }
+}
+
+/**
+ * @returns: the location and the value of a store the write barrier of the collector makes, none if the call is not one
+ * */
+fn barrierStore(call: &YILCall)-> ((&YILValue, &YILValue))? {
+    if let n: &YILNameCallValue = call.content && n.params.len >= 2us {
+        if let dest: &YILAddrValue = n.params[0us] {
+            if (n.funcName == YRuntimeFuncs::NH_STORE_PTR) {
+                if let c: &YILCastValue = n.params[1us] return (dest.value, c.value)?;
+            }
+
+            if (n.funcName == YRuntimeFuncs::NH_STORE) {
+                if let src: &YILAddrValue = n.params[1us] return (dest.value, src.value)?;
+            }
+        }
+    }
+
+    none
+}
+
+/**
+ * @returns: true iif a pointer of type `from` cast to the type `to` points at the same fields, the
+ * classes starting with the fields of their ancestor
+ * */
+fn isSameObject(to: &YILType, from: &YILType)-> bool {
+    if (to == from) return true;
+    if let p: &YILPointer = to {
+        if let q: &YILPointer = from {
+            if let a: &YILTuple = p.inner {
+                if let b: &YILTuple = q.inner {
+                    return a.fieldNames.len != 0us && b.fieldNames.len != 0us && a.fieldNames[0us] != "" && a.fieldNames[0us] == b.fieldNames[0us];
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/**
+ * @returns: true iif the key is the one of a location in memory: `*`, the name of the pointer, its
+ * fields, and once it is read `@` and the kind of its type
+ * */
+fn isInMemory(key: [c8])-> bool {
+    key.len != 0us && key[0us] == '*'
+}
+
+/**
+ * @returns: the name of the pointer of the key of a location in memory
+ * */
+fn pointerIn(key: [c8])-> [c8] {
+    for i in 1us .. key.len { if (key[i] == '.' || key[i] == '@') return key[1us .. i]; }
+
+    if (key.len == 0us) { "" } else { key[1us .. $] }
+}
+
+/**
+ * @returns: the place of the key of a location in memory, what follows the name of its pointer
+ * */
+fn placeOf(key: [c8])-> [c8] {
+    for i in 0us .. key.len {
+        if (key[i] == '@') return key[i .. $];
+        if (key[i] == '.') return key[i + 1us .. $];
+    }
+
+    ""
+}
+
+/**
+ * @returns: the fields of the key of a location in memory
+ * */
+fn pathIn(key: [c8])-> [c8] {
+    memory::splitPlace(placeOf(key)).0
+}
+
+/**
+ * @returns: the key without the kind of its type
+ * */
+fn untyped(key: [c8])-> [c8] {
+    memory::splitPlace(key).0
+}
+
+/**
+ * @returns: the identifier of the variable of a key, 0 for a location in memory
  * */
 fn idOf(key: [c8])-> usize {
+    if (isInMemory(key)) return 0us;
+
     let mut n = 0us;
     for c in key {
         if (c == '.') break;
@@ -925,6 +1338,15 @@ fn idOf(key: [c8])-> usize {
     }
 
     n
+}
+
+/**
+ * @returns: true iif the operation on integers of the type is the one the negation of a boolean is written with, `x ^ 1`
+ * */
+fn isNegation(op: BinaryOperators, amount: (&BigInt)?, type: &YILType)-> bool {
+    if let Ok(a) = amount { return op == BinaryOperators::XOR && isBoolean(type) && a == 1; }
+
+    false
 }
 
 /**
