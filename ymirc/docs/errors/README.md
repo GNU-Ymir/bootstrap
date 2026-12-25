@@ -26,7 +26,7 @@ check lives:
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 336 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 346 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr`, `SmtErrorMessage` -- `src/ymirc/lint/smt/errors.yr` | 22 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -452,6 +452,16 @@ deliberately carry no code, and have no page here.
 | [E4433](E4433.md) | `UNWRITTEN_RANGE_INDEX` | only a range written in the index can index a value of type <> |
 | [E4434](E4434.md) | `ADDRESS_OF_MULTIPLE` | the operator <> on <> works with multiple candidates |
 | [E4435](E4435.md) | `NO_CANDIDATE_OF_TYPE` | no candidate of <> gives a value of type <> |
+| [E4436](E4436.md) | `PURE_CALL` | a pure function cannot call the impure function <> |
+| [E4437](E4437.md) | `PURE_CALL_VALUE` | a pure function cannot call the unknown function held by <> |
+| [E4438](E4438.md) | `PURE_DTOR` | a pure function cannot run the impure destructor of <> |
+| [E4439](E4439.md) | `PURE_GLOBAL` | a pure function cannot use the mutable global <> |
+| [E4440](E4440.md) | `PURE_EXTERN_GLOBAL` | a pure function cannot use the extern global <> |
+| [E4441](E4441.md) | `PURE_MODIFY` | a pure function cannot modify <> |
+| [E4442](E4442.md) | `PURE_LAZY` | a pure function cannot read the lazy parameter <> |
+| [E4443](E4443.md) | `PURE_OPERATION` | a pure function cannot use <> |
+| [E4444](E4444.md) | `PURE_RESUMABLE` | <> cannot be pure |
+| [E4445](E4445.md) | `PURE_OVERRIDE` | the override <> of a pure method must be pure |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
