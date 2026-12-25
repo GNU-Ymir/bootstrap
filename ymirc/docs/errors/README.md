@@ -26,7 +26,7 @@ check lives:
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
 | `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 334 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 336 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr`, `SmtErrorMessage` -- `src/ymirc/lint/smt/errors.yr` | 22 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -450,6 +450,8 @@ deliberately carry no code, and have no page here.
 | [E4431](E4431.md) | `INVARIANT_UNROLLED` | an unrolled loop cannot take an invariant |
 | [E4432](E4432.md) | `INCLUSIVE_RANGE_INDEX` | an inclusive range cannot index a value of type <> |
 | [E4433](E4433.md) | `UNWRITTEN_RANGE_INDEX` | only a range written in the index can index a value of type <> |
+| [E4434](E4434.md) | `ADDRESS_OF_MULTIPLE` | the operator <> on <> works with multiple candidates |
+| [E4435](E4435.md) | `NO_CANDIDATE_OF_TYPE` | no candidate of <> gives a value of type <> |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
