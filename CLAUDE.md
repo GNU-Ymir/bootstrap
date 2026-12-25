@@ -202,9 +202,8 @@ Either way, each case:
      handed, the write barriers of the garbage collector inserted. `test_resources/barriers/`
      is the directory dedicated to it.
    - `testN.warn` — expected formatted dump of the warnings reported without aborting the
-     compilation. A case carrying this file is compiled in **debug mode**, the only mode in
-     which a warning is reported instead of thrown; absent, a warning is fatal as any other
-     error. Compared whether or not the case compiles, so a case can carry both a `.warn`
+     compilation. Absent, the case is compiled with fatal warnings (`-Werror`), so that a warning
+     fails it as any other error. Compared whether or not the case compiles, so a case can carry both a `.warn`
      and an `.err`. `test_resources/warnings/` is the directory dedicated to it.
    - `testN.idx` — expected dump of the semantic index (`semantic::index`), one line per
      token of the package declaring or referring to an entity, and per entity it names. A case carrying this file is
@@ -338,8 +337,8 @@ it wrote** — it records what the program did, not what it should do. A failing
 outputs in `../../build/tests/`. `--wasm` leaves out the suites a WebAssembly program cannot run
 (`WASM_UNSUPPORTED` of `ymir_dev/tests.py`) and the cases with a `<name>.nowasm`, which says why.
 
-Gotchas: gyc prints its diagnostics on stdout; a warning (e.g. an unused `use`) is fatal in
-release but not with `-g`; a panic drops the stdout still buffered, so a panicking case should
+Gotchas: gyc prints its diagnostics on stdout; a warning (e.g. an unused `use`) is fatal with
+`-Werror` only; a panic drops the stdout still buffered, so a panicking case should
 not rely on what it printed before.
 
 ## Architecture: the pipeline
