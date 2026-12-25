@@ -1,0 +1,313 @@
+/*
+ * Validates the values left to choose among several candidates, cf. OverloadValue:
+ * the type expected by the context chooses the candidate.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::validator::value::operator::overload
+ * @File: ymirc/semantic/validator/value/operator/overload.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-25
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in overload;
+
+use ymirc::errors;
+use ymirc::lexing::{keys, word};
+use ymirc::semantic::generator::{type::_, value::_};
+use ymirc::semantic::validator::value::operator::call::{multsym, params};
+use ymirc::semantic::validator::value::operator::unary::{and, and_integ};
+use ymirc::syntax::expression::operator;
+use ymirc::utils::format;
+
+/**
+ * OverloadValidation module
+ *
+ * Chooses the candidate of an OverloadValue from the type its context expects: the one giving
+ * exactly this type, otherwise the only one whose type implicitly casts to it.
+ */
+pub mod OverloadValidation {
+
+    /**
+     * Choose the candidate giving a value of the type expected.
+     *
+     * @params:
+     *   - context: validation context
+     *   - value:   the value to choose
+     *   - type:    the type expected
+     *
+     * @returns: the value of the candidate, not cast to `type`
+     *
+     * @throws:
+     *   - NO_CANDIDATE_OF_TYPE if no candidate gives a value of this type
+     *   - WORKS_WITH_BOTH or ADDRESS_OF_MULTIPLE if several candidates do
+     *   - ErrorMsg if the candidate is invalid
+     */
+    pub fn resolve(dmut context: &ValidationContext, value: &OverloadValue, type: &Type)-> &Value
+        throws ErrorMsg
+    {
+        let types = if let o: &OverloadType = value.type { o.candidates } else { panic; };
+        let chosen = OverloadValidation::choose(types, type);
+        if (chosen.len == 0us) {
+            throw copy ErrorMsg::fatal(value.loc, format(ValidateErrorMessage::NO_CANDIDATE_OF_TYPE, value.target, type),
+                                       notes-> OverloadValidation::listCandidates(OverloadValidation::candidatesOf(value)));
+        }
+
+        if (chosen.len != 1us) throw OverloadValidation::createUnresolvedError(value);
+
+        let result = match value {
+            c: &OverloadCallValue => { MultSymCallValidation::select(alias context, c, chosen[0]) }
+            a: &OverloadAddressValue => {
+                context:.markSelectedValue(a.candidates[chosen[0]]);
+                context:.indexValueRef(a.target.nameLoc, a.candidates[chosen[0]]);
+                OverloadValidation::validateAddress(alias context, a.op, a.candidates[chosen[0]])
+            }
+            _ => { panic; }
+        };
+
+        ValueValidation::verifyResult(context, result);
+        context.cteInterpret:.reduce(result)
+    }
+
+    /**
+     * Validate the address of an overloaded function or method.
+     *
+     * @params:
+     *   - op:            the operator taking the address, `&` or `&?`
+     *   - target:        the symbol whose address is taken
+     *   - canBeOverload: whether the context expects a type, that chooses the candidate
+     *
+     * @returns: the address, whose candidate is left to choose
+     *
+     * @throws:
+     *   - UNDEFINED_UN_OP if no candidate is a function or a method
+     *   - ADDRESS_OF_MULTIPLE if the context expects no type
+     */
+    pub fn validateAddressOf(op: &UnaryExpr, target: &MultSymValue, canBeOverload: bool)-> &Value
+        throws ErrorMsg
+    {
+        let mut candidates: [&Value] = [];
+        let mut types: [&Type] = [];
+        for v in target.values {
+            if let Ok(t) = OverloadValidation::addressType(op, v) {
+                candidates ~= [v];
+                types ~= [t];
+            }
+        }
+
+        if (candidates.len == 0us) {
+            throw copy ErrorMsg::fatal(op.loc, format(ValidateErrorMessage::UNDEFINED_UN_OP, op.loc.str, target),
+                                       notes-> OverloadValidation::listCandidates(target.values));
+        }
+
+        if !canBeOverload throw OverloadValidation::createAddressError(op.loc, target);
+
+        copy OverloadAddressValue(op, target, candidates, types)
+    }
+
+    /**
+     * @returns: true iff the candidate of the value, or of the one it ends with, is left to choose
+     */
+    pub fn isUnresolved(value: &Value)-> bool {
+        value.type of OverloadType
+    }
+
+    /**
+     * Mark every candidate of an unresolved value as used, the `use` offering them being then
+     * reported as unused by none of them.
+     */
+    pub fn markCandidates(dmut context: &ValidationContext, value: &Value) {
+        match value {
+            b: &BlockValue => { if (b.values.len != 0us) OverloadValidation::markCandidates(alias context, b.values[$ - 1us]); }
+            c: &OverloadCallValue => { for i in c.candidates { context:.markSelectedValue(i); } }
+            a: &OverloadAddressValue => { for i in a.candidates { context:.markSelectedValue(i); } }
+            _ => {}
+        }
+    }
+
+    /**
+     * Verify that the candidate of each argument of a call can be chosen: the call has a single
+     * candidate, whose parameters are typed.
+     *
+     * @params:
+     *   - left:   the target of the call
+     *   - rights: the arguments of the call
+     *
+     * @throws:
+     *   - WORKS_WITH_BOTH or ADDRESS_OF_MULTIPLE for each argument left unresolved otherwise
+     */
+    pub fn verifyArguments(left: &Value, rights: [&Value])
+        throws ErrorMsg
+    {
+        let mut errors: [&ErrorMsg] = [];
+        for r in rights {
+            let arg = if let n: &NamedValue = r { n.value } else { r };
+            if let o: &OverloadValue = arg && !OverloadValidation::hasTypedParameters(left) {
+                errors ~= [OverloadValidation::createUnresolvedError(o)];
+            }
+        }
+
+        if (errors.len != 0us) throw copy ErrorMsg::list(errors);
+    }
+
+    /**
+     * @returns: the error of a value whose candidate cannot be chosen
+     */
+    pub fn createUnresolvedError(value: &OverloadValue)-> &ErrorMsg {
+        match value {
+            c: &OverloadCallValue => {
+                MultSymCallValidation::createCollisionError(c.loc, c.candidates, c.target, c.mappers, c.rights)
+            }
+            _ => {
+                OverloadValidation::createAddressError(value.loc, value.target)
+            }
+        }
+    }
+
+    /**
+     * @returns: the indices of the candidates giving a value of type `expected`
+     */
+    fn choose(types: [&Type], expected: &Type)-> [usize] {
+        let mut exact: [usize] = [];
+        let mut sameMut: [usize] = [];
+        for i, t in types {
+            if (t == expected) {
+                exact ~= [i];
+                if (t.sameMutability(expected)) sameMut ~= [i];
+            }
+        }
+
+        if (sameMut.len != 0us) return sameMut;
+        if (exact.len != 0us) return exact;
+
+        copy [i for i, t in types if OverloadValidation::isCastable(t, expected)]
+    }
+
+    /**
+     * @returns: true iff a value of type `type` implicitly casts to `expected`
+     */
+    fn isCastable(type: &Type, expected: &Type)-> bool {
+        if let (f: &FuncPtrType, d: &DelegateType) = (type, expected) {
+            return f == copy FuncPtrType(d.loc, d.references, d.lazys, d.params, d.retType, isMutable-> false);
+        }
+
+        {
+            TypeVerification::verifyCompatible(expected.loc, type.loc, expected, type);
+            true
+        } catch {
+            _ => { false }
+        }
+    }
+
+    /**
+     * @returns: true iff the call of `left` has a single candidate, and it declares the types of its parameters
+     */
+    fn hasTypedParameters(left: &Value)-> bool {
+        let callee = match left {
+            m: &MultSymValue => {
+                if (m.values.len != 1us) return false;
+                m.values[0]
+            }
+            _ => { left }
+        };
+
+        if (callee.type of FuncPtrType || callee.type of DelegateType) return true;
+        match callee {
+            p: &PrototypeValue => { !p.isCVariadic }
+            MethodDelegateValue() => { true }
+            CtorDelegateValue() => { true }
+            _ => { false }
+        }
+    }
+
+    /**
+     * @returns: the type of the address `op` takes of `value`, none when it is not a function or a method
+     */
+    fn addressType(op: &UnaryExpr, value: &Value)-> (&Type)? {
+        let proto: &PrototypeValue = match value {
+            CtorPrototypeValue() => { return none; }
+            DtorPrototypeValue() => { return none; }
+            MethodPrototypeValue() => { return none; }
+            NamePrototypeValue() => { return none; }
+            p: &PrototypeValue => { p }
+            m: &MethodDelegateValue => { m.proto }
+            _ => { return none; }
+        };
+
+        let types = copy [p.type for p in proto.params];
+        let references = copy [p.isReference for p in proto.params];
+        let lazys = copy [p.isLazy for p in proto.params];
+        if (op.op == UnaryOperators::AND_INTEG) {
+            {
+                let ret = copy OptionType(op.loc, proto.retType, isMutable-> proto.retType.isMutable,
+                                          errors-> TypeCreation::createOptionErrors(proto.throwers));
+                return (copy DelegateType(op.loc, references, lazys, types, ret, isMutable-> false))?;
+            } catch {
+                _ => { return none; }
+            }
+        }
+
+        if (value of MethodDelegateValue) return (copy DelegateType(op.loc, references, lazys, types, proto.retType, isMutable-> false))?;
+        (copy FuncPtrType(op.loc, references, lazys, types, proto.retType, isMutable-> false))?
+    }
+
+    /**
+     * Validate the address of the candidate chosen.
+     */
+    fn validateAddress(dmut context: &ValidationContext, op: &UnaryExpr, value: &Value)-> &Value
+        throws ErrorMsg
+    {
+        if (op.op == UnaryOperators::AND_INTEG) {
+            return UnaryAndIntegValidation::validateValue(alias context, op, value);
+        }
+
+        UnaryAndValidation::validateValue(alias context, op, value)
+    }
+
+    /**
+     * @returns: the candidates of the value
+     */
+    fn candidatesOf(value: &OverloadValue)-> [&Value] {
+        match value {
+            c: &OverloadCallValue => { c.candidates }
+            _ => { value.target.values }
+        }
+    }
+
+    /**
+     * @returns: the error of an address several candidates can give
+     */
+    fn createAddressError(loc: &Word, target: &MultSymValue)-> &ErrorMsg {
+        copy ErrorMsg::fatal(loc, format(ValidateErrorMessage::ADDRESS_OF_MULTIPLE, loc.str, target),
+                             notes-> OverloadValidation::listCandidates(target.values))
+    }
+
+    /**
+     * @returns: a note for each candidate
+     */
+    fn listCandidates(candidates: [&Value])-> [&ErrorMsg] {
+        copy [copy ErrorMsg::note(c.loc, copy CandidateMessage(c), oneLine-> true, withLoc-> true)
+              for c in candidates]
+    }
+}
