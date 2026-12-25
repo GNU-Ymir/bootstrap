@@ -1,0 +1,248 @@
+/*
+ * Declares SmtMemory, the versions of the locations a frame reaches through a pointer, and what tells two of them apart.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::smt::memory
+ * @File: ymirc/lint/smt/memory.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-25
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+
+in memory;
+
+use ymirc::lint::node::{type, type::_, value, value::_};
+use ymirc::lint::optimizer::defuse;
+use ymirc::lint::smt::term;
+use ymirc::utils::format;
+
+/**
+ * The versions of the memory at a point of a frame: two reads of a location in the same version
+ * give the same value. It is never modified, a write giving a new one.
+ *
+ * A place is what tells the locations apart, `<path>@<type>`: the names of the fields leading to
+ * the location from the pointer, separated by dots, and the kind of the integer or the pointer it
+ * holds, as `_data.len@u64`. The path is empty for a location a pointer points at directly.
+ * */
+pub class SmtMemory {
+
+    // The version of the locations no write in `_writes` may change
+    let _base: usize;
+
+    // The version the last write of every place gives the locations it may change, by place
+    let _writes: [[c8] => usize];
+
+    /**
+     * @returns: the memory whose every location is in the version `base`
+     * */
+    pub self (base: usize)
+        with _base = base
+        , _writes = copy []
+    {}
+
+    prv self (base: usize, writes: [[c8] => usize])
+        with _base = base
+        , _writes = writes
+    {}
+
+    /**
+     * @returns: the version of the locations of the place
+     * */
+    pub fn versionOf(self, place: [c8])-> usize {
+        let mut res = self._base;
+        for w, v in self._writes { if (v > res && mayAlias(w, place)) res = v; }
+
+        res
+    }
+
+    /**
+     * @returns: the memory once a write to the place gave `version` to the locations it may change
+     * */
+    pub fn write(self, place: [c8], version: usize)-> &SmtMemory {
+        let mut writes: [[c8] => mut usize] = copy [];
+        for w, v in self._writes { writes[w] = v; }
+
+        writes[place] = version;
+        copy SmtMemory(self._base, writes)
+    }
+
+    /**
+     * @returns: the memory entering a block this one and `o` enter, the locations whose version differs taking `version`
+     * */
+    pub fn merge(self, o: &SmtMemory, version: usize)-> &SmtMemory {
+        if (self._base != o._base) return copy SmtMemory(version);
+
+        let mut writes: [[c8] => mut usize] = copy [];
+        for w, v in self._writes { writes[w] = if (o.lastWrite(w) == v) { v } else { version }; }
+        for w, v in o._writes { writes[w] = if (self.lastWrite(w) == v) { v } else { version }; }
+
+        copy SmtMemory(self._base, writes)
+    }
+
+    /**
+     * @returns: the version the last write of the place gave, 0 if nothing writes it
+     * */
+    fn lastWrite(self, place: [c8])-> usize {
+        if let Ok(v) = self._writes[place] { v } else { 0us }
+    }
+
+}
+
+/**
+ * @returns: true iif two places reached through different pointers may be the same location
+ *
+ * The fields leading to a location from two pointers into the same object are the end of one
+ * another, and an integer is never read as one of another size, but through a pointer to a byte,
+ * which may point into anything.
+ * */
+pub fn mayAlias(a: [c8], b: [c8])-> bool {
+    if (isByte(a) || isByte(b)) return true;
+
+    let (pa, ka) = splitPlace(a);
+    let (pb, kb) = splitPlace(b);
+    if (sizeOf(ka) != sizeOf(kb)) return false;
+
+    endsWith(pa, pb) || endsWith(pb, pa)
+}
+
+/**
+ * @returns: the places a store of a value of type `type` at the path `path` writes, none if it may write any location
+ * */
+pub fn placesOf(path: [c8], type: &YILType)-> ([[c8]])? {
+    match type {
+        tu: &YILTuple => {
+            if (tu.isUnion) return none;
+
+            let mut res: [[c8]] = [];
+            for i, inner in tu.inners {
+                if let Ok(p) = placesOf(join(path, fieldPart(tu, i, "")), inner) { res ~= p; }
+                else { return none; }
+            }
+
+            res?
+        }
+        a: &YILArray => { placesOf("", a.inner) }
+        _: &YILVoid => { none }
+        _ => { (copy [path ~ "@" ~ kindOf(type)])? }
+    }
+}
+
+/**
+ * @returns: the fields leading to the location a value is, from the pointer or the variable it is
+ * reached through, none if they do not tell it apart
+ * */
+pub fn pathOf(value: &YILValue)-> ([c8])? {
+    match value {
+        f: &YILFieldValue => {
+            if let tu: &YILTuple = f.tuple.type && !tu.isUnion {
+                if let Ok(p) = pathOf(f.tuple) return join(p, fieldPart(tu, f.index, f.name))?;
+            }
+
+            none
+        }
+        _: &YILCastValue => { none }
+        _ => { ""? }
+    }
+}
+
+/**
+ * @returns: the places an assignment to the location the value is writes, none if it may write any location
+ * */
+pub fn writtenPlaces(value: &YILValue)-> ([[c8]])? {
+    if let Ok(p) = pathOf(value) return placesOf(p, value.type);
+
+    none
+}
+
+/**
+ * @returns: the kind of the integer or the pointer a location of the type holds
+ * */
+pub fn kindOf(type: &YILType)-> [c8] {
+    match type {
+        i: &YILInt => { format("%%", if (i.signed) { "i" } else { "u" }, bitsOf(i)) }
+        _: &YILPointer => { "p" }
+        _ => { format("f%", type.size) }
+    }
+}
+
+/**
+ * @returns: true iif a call to the runtime function writes nothing but its results, and the memory it allocates
+ * */
+pub fn runtimeKeepsMemory(name: [c8])-> bool {
+    name != "_yrt_map_insert" && defuse::runtimeParamModes(name).len != 0us
+}
+
+/**
+ * @returns: the part of the key of the field of index `index` or named `name` of a tuple
+ * */
+pub fn fieldPart(tu: &YILTuple, index: usize, name: [c8])-> [c8] {
+    if (name != "") return name;
+    if (index < tu.fieldNames.len && tu.fieldNames[index] != "") return tu.fieldNames[index];
+
+    format("#%", index)
+}
+
+/**
+ * @returns: the path of the field `part` of the location at the path `path`
+ * */
+fn join(path: [c8], part: [c8])-> [c8] {
+    if (path.len == 0us) { part } else { path ~ "." ~ part }
+}
+
+/**
+ * @returns: true iif the place is a byte a pointer points at directly
+ * */
+fn isByte(place: [c8])-> bool {
+    place == "@u8" || place == "@i8"
+}
+
+/**
+ * @returns: the path of a place and its kind
+ * */
+pub fn splitPlace(place: [c8])-> ([c8], [c8]) {
+    for i in 0us .. place.len {
+        if (place[i] == '@') return (place[0us .. i], place[i + 1us .. $]);
+    }
+
+    (place, "")
+}
+
+/**
+ * @returns: the kind without its sign, two integers of the same size sharing their location
+ * */
+fn sizeOf(kind: [c8])-> [c8] {
+    if (kind.len != 0us && (kind[0us] == 'i' || kind[0us] == 'u')) { kind[1us .. $] } else { kind }
+}
+
+/**
+ * @returns: true iif the last fields of the path are the ones of `end`
+ * */
+fn endsWith(path: [c8], end: [c8])-> bool {
+    if (end.len == 0us || path == end) return true;
+    if (path.len <= end.len) return false;
+
+    let begin = path.len - end.len;
+    path[begin .. $] == end && path[begin - 1us] == '.'
+}

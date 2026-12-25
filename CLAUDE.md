@@ -387,7 +387,7 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    query of each, `<hash>.smt2`, built from the exported YIL, the build tool runs the solver and
    writes its answer as `<hash>.proof`, and `brokkr -fproofs <dir> -fyil <out>` rewrites the YIL
    files without the goals the proofs prove. The values failing an obligation are an error when
-   they are certain (`SmtQuery.isCertain`: no loop, call, memory read or clause left out decides
+   they are certain (`SmtQuery.isCertain`: no loop, call, read of memory the frame did not write or clause left out decides
    the goal); any other refuted goal keeps its run-time check.
    What is left unknown is warned of or listed (`smt/report`), unless an interval test reached it:
    a unittest build marks its undecided goals (`lint/tested`, `_yrt_unittest_reach_goal`), the runner
@@ -395,7 +395,9 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    `-fproofs` reads it. A goal is named by the text of its function, its place in it and its clause.
    `FrameEncoder` encodes a goal in SSA over the control flow graph, cut at the heads of the
    loops, in a theory of `SmtTheory`: bounded integers by default, bitvectors with
-   `-fsmt-bitvectors`.
+   `-fsmt-bitvectors`. A location reached through a pointer is followed by the name of the pointer
+   and its fields (`SmtMemory`): a write forgets the ones it may alias, a call that is not `@pure`
+   all of them.
 
    
 Cross-cutting: `ymirc/src/ymirc/errors` (the `ErrorMsg` type and its pretty-printing/formatting —
