@@ -75,7 +75,8 @@ characters start at 0, the characters are counted in bytes. A malformed command 
 cleaned up (`sroa`, `early-cse`, `simplifycfg`), then cut into parts of about the same number of instructions, four per thread
 and none under 5000, each optimized and emitted in an LLVM context of its own. A symbol is defined in one part; the others
 import the body of a function of at most 200 instructions, to inline it. `ld -r` merges the parts, and `objcopy
---localize-hidden` makes the symbols they share local again.
+--localize-hidden` makes the symbols they share local again, the section groups being dissolved (`--force-group-allocation`)
+for the linker not to drop one holding a local symbol, as the reference of LLVM to the personality routine.
 
 `-fwhole-program` drops what an executable does not use before the optimizations: its Ymir symbols become internal, the weak
 ones, which midgard may define as well, are kept only when used. It is refused with `-shared` and `-rdynamic`, and is not to be
