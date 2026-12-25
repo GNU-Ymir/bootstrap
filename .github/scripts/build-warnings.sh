@@ -9,10 +9,8 @@
 # Writes `build-warnings.md` beside it: the same list as markdown, for the job summary and for
 # the body of that check run.
 #
-# A warning is only *reported* in debug mode, which is how that stage compiles - outside it the
-# same diagnostic is thrown - so a warning never fails the build here either. It is made visible
-# instead: the job stays green, `count` drives the neutral check run the workflow publishes next
-# to it, and a release is no longer the first thing to notice.
+# A warning is only reported, so it never fails the build. It is made visible instead: the job
+# stays green, and `count` drives the neutral check run the workflow publishes next to it.
 #
 # The compiler prints a warning over two lines, the second carrying the location:
 #

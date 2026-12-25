@@ -98,9 +98,9 @@ RUN dpkg -i /deb/release/*.deb \
     && for t in gymidgard_wasm_debug gymidgard_wasm_tests; do gyllir build "midgard.$t" || exit 1; done \
     && tools/make-wasm-zip.sh /wasm/release
 
-# The compiler output is kept in the image rather than only in the build log: a warning is
-# non-fatal in debug, which is how this stage compiles, so CI has to read them back afterwards -
-# and it must still see them when this layer comes from the cache and prints nothing.
+# The compiler output is kept in the image rather than only in the build log: a warning does
+# not fail the build, so CI has to read them back afterwards - and it must still see them when
+# this layer comes from the cache and prints nothing.
 FROM stage1 AS test
 RUN dpkg -i /deb/stage1/*.deb \
     && rm -rf ymirc/.target brokkr/.target \

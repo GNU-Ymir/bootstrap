@@ -564,9 +564,8 @@ an `#if` leaves out is skipped, and so is a block whose fence names a condition 
 ```` ```ymir !WASI ```` - for the doc of a module, which comes before the `#if` emptying its body, and
 the examples of a symbol kept that use one put out.
 
-Note that `gyc` stops compiling on an unused symbol (it prints it as a `Warning`, then terminates),
-so an example that declares a value it never uses does not compile for a reader either - `println`
-it rather than dropping the diagnostic.
+An example that declares a value it never uses prints a `Warning` for a reader too -
+`println` it rather than dropping the diagnostic.
 
 ### Coverage/call-tree feature, if you're extending it
 
