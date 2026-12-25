@@ -31,7 +31,7 @@ RUN test -n "$GYLLIR_VERSION" && test -n "$LLVM_VERSION" || \
 # What the brokkr .deb depends on, the LLVM and the gmp/mpfr it is built against, and what the
 # gyllir installing the stage 0 brokkr needs (curl, dpkg-deb).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git binutils build-essential libgc-dev libdwarf-dev \
+        ca-certificates curl git binutils build-essential lld libgc-dev libdwarf-dev \
         libgmp-dev libmpfr-dev "llvm-${LLVM_VERSION}-dev" \
     && rm -rf /var/lib/apt/lists/*
 
