@@ -25,8 +25,8 @@ check lives:
 |---|---|---|---|
 | `E1xxx` | lexing | `LexingErrorMessage` -- `src/ymirc/lexing/errors.yr` | 24 |
 | `E2xxx` | parsing | `SyntaxErrorMessage` -- `src/ymirc/syntax/errors.yr` | 19 |
-| `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 39 |
-| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 346 |
+| `E3xxx` | declaration | `DeclareErrorMessage` -- `src/ymirc/semantic/declarator/errors.yr` | 38 |
+| `E4xxx` | validation | `ValidateErrorMessage` -- `src/ymirc/semantic/validator/errors.yr` | 347 |
 | `E5xxx` | lowering (YIL) | `SerializeYILErrorMessage` -- `src/ymirc/lint/serialize/errors.yr`, `OptimizerErrorMessage` -- `src/ymirc/lint/optimizer/errors.yr`, `LoweringErrorMessage` -- `src/ymirc/lint/lowering/errors.yr`, `SmtErrorMessage` -- `src/ymirc/lint/smt/errors.yr` | 22 |
 
 Each page carries an example wherever a case in the suite raises the code: the
@@ -132,7 +132,6 @@ deliberately carry no code, and have no page here.
 | [E3026](E3026.md) | `UNDEFINED_ATTRIBUTE_NO_RECORD` | custom attribute <> may only be applied to records |
 | [E3027](E3027.md) | `UNDEF_VAR` | undefined symbol <> |
 | [E3029](E3029.md) | `UNEXPECTED_IN_EXTERN` | unexpected declaration inside an extern block |
-| [E3030](E3030.md) | `UNEXPECTED_IN_IMPL` | unexpected declaration inside an impl block |
 | [E3033](E3033.md) | `UNEXPECTED_IN_TRAIT` | unexpected declaration inside a trait |
 | [E3034](E3034.md) | `WRONG_MODULE_NAME` | module <> must be defined in a file named <> |
 | [E3035](E3035.md) | `EXCLUSIVE_MOVE_ATTRIBUTES` | a ctor cannot be both no_move and only_move |
@@ -463,6 +462,7 @@ deliberately carry no code, and have no page here.
 | [E4444](E4444.md) | `PURE_RESUMABLE` | <> cannot be pure |
 | [E4445](E4445.md) | `PURE_OVERRIDE` | the override <> of a pure method must be pure |
 | [E4446](E4446.md) | `MALFORMED_UTF8` | the <> literal holds the malformed UTF-8 byte <> |
+| [E4447](E4447.md) | `TRAIT_TEMPLATE_METHOD` | the trait method <> gives no type or value to its template parameter <> |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
@@ -587,6 +587,7 @@ ever reused.
 | [E3011](E3011.md) | `NOT_OVERRIDE` | method <> is marked override but does not override any base method |
 | [E3013](E3013.md) | `NO_SUCH_FILE` | module should be located in <> or <>, but no such file exists or access is denied |
 | [E3028](E3028.md) | `UNEXPECTED_IN_CLASS` | unexpected declaration inside a class |
+| [E3030](E3030.md) | `UNEXPECTED_IN_IMPL` | unexpected declaration inside an impl block |
 | [E3031](E3031.md) | `UNEXPECTED_IN_MACRO` | unexpected declaration inside a macro |
 | [E3032](E3032.md) | `UNEXPECTED_IN_MODULE` | unexpected declaration |
 | [E4004](E4004.md) | `ALREADY_INIT_BY_CTOR_REDIRECT` | field <> was already initialized by ctor redirection |
