@@ -11,7 +11,8 @@ gyllir test brokkr
 
 `brokkr` is a target of the root `gyllir.toml`, linking its `ymirc` path target, the package
 `../ymirc/`. It is built by the compiler of that manifest, with the gyllir its `[gyllir]` table names. It links
-`libLLVM-21` (`apt install llvm-21-dev`).
+`libLLVM-21` (`apt install llvm-21-dev`), and `native/native.cc`, what the C API of LLVM does not expose, which
+`tools/build-native.sh` compiles before the build.
 
 ```sh
 brokkr main.yr                  # a.out, linked with midgard as gyc does
@@ -112,6 +113,7 @@ Each package exports through its root module only what the others use, one class
 | `brokkr::codegen::debug` | the debug info of the module: its compile unit, the subprograms, locations, variables and types |
 | `brokkr::error` | `BackendError`, a failure of LLVM or of the link |
 | `brokkr::llvm` | the declarations of the LLVM C API |
+| `brokkr::native` | the declarations of `native/native.cc`, what LLVM exposes in C++ only |
 
 ## State
 
@@ -146,7 +148,8 @@ code generation level of the target machine) before it is emitted, `--emit-llvm`
 
 What brokkr does not lower it lists as not supported, exits with 1, writing the `--emit-llvm` IR of
 what it lowered first. The x86, aarch64 and WebAssembly back ends of LLVM are initialized, `--target aarch64-apple-darwin -c` writing a
-Mach-O object. brokkr links the object file with `cc`, `libgymidgard-<release|debug>_<version>`,
+Mach-O object. brokkr links the object file with `cc`, and LLD when `ld.lld` is in the `PATH` and no `-fuse-ld=` names another linker,
+`libgymidgard-<release|debug>_<version>`,
 `pthread`, `m` and `dwarf` (`libgymidgard-tests` before midgard with `-funittest`, none of them with `-nomidgardlib`).
 
 `--target wasm32-wasip1` (the versions `WebAssembly` and `WASI`, and `NO_THREADS` without the `-threads` of
@@ -155,9 +158,8 @@ clang of the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) of `WASI_SDK_PA
 the triple and `-fwasm-exceptions`, a stack of 8MiB (wasm-ld gives it 64KiB), the midgard of `<iprefix>/lib/<triple>` before any
 other directory, and no library of the system after midgard but `libunwind` and the `printf` of a `long double`
 (`c-printscan-long-double`), its libc holding the others; a command line of C sources naming a wasm
-`--target` goes to that clang as well, never position independent, the directories of the libraries dropped when it only compiles. That clang also compiles the bitcode of the module into the object file, or the
-assembly, with the exceptions in their exnref form (`-mllvm -wasm-use-legacy-eh=false`): a target machine of the C API of LLVM has no exception
-model, and lowers away the exceptions of WebAssembly. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
+`--target` goes to that clang as well, never position independent, the directories of the libraries dropped when it only compiles. The object file, or the assembly, of the module needs no wasi-sdk: its target machine,
+made by `native/native.cc`, lowers the exceptions in their exnref form, which one of the C API of LLVM, having no exception model, lowers away. The `main` of the program is `__main_argc_argv`, as the C runtime of WASI calls it, and hands
 the runtime a frame of the type it calls the main of the program with, a WebAssembly indirect call trapping on a callee of another
 type, which catches what the main lets through and hands it to `_yrt_exc_uncaught`: the unwinder of WebAssembly throws an
 exception out of the program when no frame catches it. A function only known by its address (a vtable entry) is declared as
