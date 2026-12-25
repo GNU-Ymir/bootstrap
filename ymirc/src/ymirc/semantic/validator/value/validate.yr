@@ -144,6 +144,7 @@ pub mod ValueValidation {
      *   - context:  validation context
      *   - value:    expression to validate
      *   - noReduce: skip compile-time reduction
+     *   - canBeOverload: whether the context expects a type, cf. OverloadValue
      *
      * @returns:
      *   - the validated Value(possibly reduced)
@@ -155,14 +156,34 @@ pub mod ValueValidation {
                     value:        &Expression,
                     canBeRef:     bool = false,
                     canBeLazy:    bool = false,
-                    noReduce:     bool = false)-> &Value
+                    noReduce:     bool = false,
+                    canBeOverload: bool = false)-> &Value
 
         throws ErrorMsg
     {
         let val = ValueValidation::validateImpl(alias context, value,
                                                 canBeRef-> canBeRef,
-                                                canBeLazy-> canBeLazy);
+                                                canBeLazy-> canBeLazy,
+                                                canBeOverload-> canBeOverload);
 
+        ValueValidation::verifyResult(context, val);
+        if (!noReduce) {
+            return context.cteInterpret:.reduce(val);
+        }
+
+        return val;
+    }
+
+    /**
+     * Verify that the value of an expression can be held, and destroyed, by the current frame.
+     *
+     * @throws:
+     *   - GENERATOR_MOVABLE if a generator or an async holds an entity
+     *   - ErrorMsg if a `@nogc` function cannot destroy the value
+     */
+    pub fn verifyResult(context: &ValidationContext, val: &Value)
+        throws ErrorMsg
+    {
         // the destructor of a value held by a suspended generator or async would never run
         if (context.isInGenerator() || context.isInAsync()) && val.type.isMovable {
             throw copy ErrorMsg::fatal(val.loc, format(ValidateErrorMessage::GENERATOR_MOVABLE, val.type));
@@ -172,12 +193,6 @@ pub mod ValueValidation {
         if val of CallOperatorValue || val of MoverValue {
             ValueVerification::verifyNoGCDestroy(context, val.loc, val.type);
         }
-
-        if (!noReduce) {
-            return context.cteInterpret:.reduce(val);
-        }
-
-        return val;
     }
 
     /**
@@ -204,6 +219,7 @@ pub mod ValueValidation {
      *   - value:     expression to validate
      *   - canBeRef:  allow reference values
      *   - canBeLazy: allow lazy values
+     *   - canBeOverload: whether the context expects a type, cf. OverloadValue
      *
      * @returns:
      *   - the validated Value
@@ -214,13 +230,14 @@ pub mod ValueValidation {
     fn validateImpl(dmut context: &ValidationContext,
                     value:        &Expression,
                     canBeRef:     bool = false,
-                    canBeLazy:    bool = false)-> &Value
+                    canBeLazy:    bool = false,
+                    canBeOverload: bool = false)-> &Value
 
         throws ErrorMsg
     {
         match value {
             e: &EmptyExpr => return ValueValidation::validateEmpty(e);
-            b: &BlockExpr => return ValueValidation::validateBlock(alias context, b);
+            b: &BlockExpr => return ValueValidation::validateBlock(alias context, b, canBeOverload-> canBeOverload);
             s: &SetExpr => return ValueValidation::validateSet(alias context, s);
 
             c: &ComposeExpr => return ComposeValidation::validate(alias context, c);
@@ -230,7 +247,7 @@ pub mod ValueValidation {
             l: &LiteralExpr => return LiteralValidation::validate(alias context, l);
 
             m: &MemoryExpr => return MemoryValidation::validate(alias context, m, canBeRef-> canBeRef);
-            o: &OperatorExpr => return OperatorValidation::validate(alias context, o, canBeRef-> canBeRef, canBeLazy-> canBeLazy);
+            o: &OperatorExpr => return OperatorValidation::validate(alias context, o, canBeRef-> canBeRef, canBeLazy-> canBeLazy, canBeOverload-> canBeOverload);
 
             // Throw Invalid(either because they are types, or because they cannot be encountered in root context)
             m: &MacroRuleExpr => throw copy ErrorMsg::fatal(m.loc, ValidateErrorMessage::USE_AS_VALUE);
@@ -374,12 +391,14 @@ pub mod ValueValidation {
      * @throws:
      *   - ErrorMsg list if any part of the block fails validation
      */
-    fn validateBlock(dmut context: &ValidationContext, b: &BlockExpr)-> &Value
+    fn validateBlock(dmut context: &ValidationContext, b: &BlockExpr, canBeOverload: bool = false)-> &Value
         throws ErrorMsg
     {
         let mut errors: [mut &ErrorMsg] = [];
 
-        let tryBlock = ValueValidation::validateTryBlock(alias context, b, ref errors);
+        let isPlain = b.catcher of EmptyExpr && b.guards.len == 0us;
+        let tryBlock = ValueValidation::validateTryBlock(alias context, b, ref errors,
+                                                         canBeOverload-> (canBeOverload && isPlain));
         let (catchBlock, type, canThrow) = match (b.catcher, errors.len) {
             (c: &MatcherExpr, 0us) => {
                 let (catcher, ctVar, finType, tryValue) = ValueValidation::validateCatcher(alias context,
@@ -432,7 +451,7 @@ pub mod ValueValidation {
      *   - return/break locations
      *   - list of throwers
      */
-    fn validateTryBlock(dmut context: &ValidationContext, b: &BlockExpr, ref mut errors: [&ErrorMsg])-> &BlockValue {        
+    fn validateTryBlock(dmut context: &ValidationContext, b: &BlockExpr, ref mut errors: [&ErrorMsg], canBeOverload: bool = false)-> &BlockValue {
         let hasCatcher = b.catcher !of EmptyExpr;
         let savedScope = context.getInScopeGuard();
         if (hasCatcher && !savedScope.isEof) context:.exitScopeGuard();
@@ -450,7 +469,7 @@ pub mod ValueValidation {
             }
 
             let value = {
-                ValueValidation::validateInnerBlock(alias context, b.loc, b.content, ref errors)
+                ValueValidation::validateInnerBlock(alias context, b.loc, b.content, ref errors, canBeOverload-> canBeOverload)
             } exit {
                 if module.hasValue {
                     context:.popReferent();
@@ -543,7 +562,7 @@ pub mod ValueValidation {
      *   - report the unused warnings of the scopes a statement quits after that statement
      *
      */
-    fn validateInnerBlock(dmut context: &ValidationContext, loc: &Word, exprs: [&Expression], ref mut errors: [&ErrorMsg])-> &BlockValue {
+    fn validateInnerBlock(dmut context: &ValidationContext, loc: &Word, exprs: [&Expression], ref mut errors: [&ErrorMsg], canBeOverload: bool = false)-> &BlockValue {
         let mut rtLoc = EOF_WORD;
         let mut brLoc = EOF_WORD;
         let mut valueLoc = loc;
@@ -565,9 +584,15 @@ pub mod ValueValidation {
                                                 notes-> copy [copy ErrorMsg::note(rtLoc, ValidateErrorMessage::EXITING_SCOPE_HERE)]);
                 }
 
-                let val = ValueValidation::validate(alias context, exprs[i]);
+                let val = ValueValidation::validate(alias context, exprs[i],
+                                                    canBeOverload-> (canBeOverload && i == exprs.len - 1us));
 
-                TypeVerification::verifyCompleteWithValue(exprs[i].loc, val.type, val, construct-> false);
+                if OverloadValidation::isUnresolved(val) {
+                    // the block is left before the candidate is chosen
+                    OverloadValidation::markCandidates(alias context, val);
+                } else {
+                    TypeVerification::verifyCompleteWithValue(exprs[i].loc, val.type, val, construct-> false);
+                }
 
                 rtLoc = val.returnLoc;
                 brLoc = val.breakLoc;
@@ -599,7 +624,7 @@ pub mod ValueValidation {
             }
         }
 
-        if type !of VoidType {
+        if type !of VoidType && type !of OverloadType {
             {
                 // Verify implicit aliases and stuff
                 values[$ - 1] = TypeInference::inferValueForType(alias context, valueLoc, values[$ - 1], type, byReference-> false);
