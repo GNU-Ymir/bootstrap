@@ -63,7 +63,8 @@ Options: `-c`, `-fsyntax-only` (validate without generating code), `-o <file>`, 
 `include/ymir/<std>`, `/usr` by default), `--fversion <v>`, `--nostdinc`, `--target <triple>` (the
 host's by default), `-freport-obligations` (report the obligations of the contracts and the bounds checks the compiler cannot
 prove, checked at run time, with their goal and what is known where they stand, and the holes `invariant none`
-and `ensures none` with the goals depending on them, which a normal compilation keeps silent), `-v`; `brokkr --help` lists them.
+and `ensures none` with the goals depending on them, which a normal compilation keeps silent), `-Werror` (fail the compilation on a warning, which is only
+printed otherwise, except the ones of `-freport-obligations`), `-v`; `brokkr --help` lists them.
 
 `-fdiagnostics-format=json` prints the errors and the warnings on the error output as JSON instead of text, one object per
 line, all of them where the text stops at the first ones without `-v`: an LSP `Diagnostic` (`range`, `severity`, `code`,
