@@ -47,7 +47,9 @@ and `gyllir.toml.override`), and resolves their dependencies into its `.deps/`; 
 - `brokkr`: gyllir installs the release the `[compiler]` table of `gyllir.toml` pins, for a command run from the root. A
   package built from its own folder takes the one of `PATH`.
 - The [`gyllir`](https://github.com/GNU-Ymir/Gyllir) build tool, of the release the `[gyllir]` table of `gyllir.toml` names or later.
-- `gmp`, `mpfr` and `llvm-21` development libraries.
+- `gmp`, `mpfr` and `llvm-21` development libraries, `LLVM_PREFIX` naming the root of an LLVM installed elsewhere than
+  `/usr/lib/llvm-21`, and a C++ compiler.
+- `lld`, which brokkr links with when it is installed.
 
 ## Building
 
@@ -133,7 +135,7 @@ ymirc/src/ymirc/
 ymirc/test/            self-test suite sources
 ymirc/test_resources/  inputs and golden output files used by the self-tests
 ymirc/docs/errors/     one page per diagnostic code, indexed by ymirc/docs/errors/README.md
-brokkr/                the LLVM compiler, its sources (src/) and unit tests (test/)
+brokkr/                the LLVM compiler, its sources (src/), its C++ part (native/) and unit tests (test/)
 ymirfmt/               the formatter library, its sources (src/), tests (test/) and their cases (test_resources/), and its command line (cli/)
 midgard/               the standard library (midgard/), its runtime (rt/, test-rt/) and tests (tests/)
 packaging/             the control file of the .deb and the bash completions of brokkr and ymirfmt
