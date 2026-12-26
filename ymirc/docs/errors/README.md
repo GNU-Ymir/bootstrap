@@ -463,6 +463,7 @@ deliberately carry no code, and have no page here.
 | [E4445](E4445.md) | `PURE_OVERRIDE` | the override <> of a pure method must be pure |
 | [E4446](E4446.md) | `MALFORMED_UTF8` | the <> literal holds the malformed UTF-8 byte <> |
 | [E4447](E4447.md) | `TRAIT_TEMPLATE_METHOD` | the trait method <> gives no type or value to its template parameter <> |
+| [E4448](E4448.md) | `OPTION_OK_THROWS` | the value of <> cannot throw |
 | [E4256](E4256.md) | `UNKNOWN_AT_COMPILE_TIME` | value of type <> is needed but unknown at compilation time |
 | [E4257](E4257.md) | `UNKNOWN_LENGTH_OF_EXPANSION` | unknown length of expansion for type <> |
 | [E4258](E4258.md) | `UNKNOWN_PRAGMA` | unknown __pragma expression <> |
