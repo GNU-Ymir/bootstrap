@@ -32,7 +32,7 @@ RUN test -n "$GYLLIR_VERSION" && test -n "$LLVM_VERSION" || \
 # gyllir installing the stage 0 brokkr needs (curl, dpkg-deb).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git binutils build-essential lld libgc-dev libdwarf-dev \
-        libgmp-dev libmpfr-dev "llvm-${LLVM_VERSION}-dev" \
+        libgmp-dev libmpfr-dev z3 "llvm-${LLVM_VERSION}-dev" \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL -o /tmp/gyllir.deb \
@@ -74,6 +74,7 @@ FROM stage1 AS stage2
 RUN dpkg -i /deb/stage1/*.deb \
     && rm -rf ymirc/.target brokkr/.target midgard/.target ymirfmt/.target \
     && gyllir build brokkr --release \
+    && gyllir verify brokkr \
     && gyllir build midgard.gymidgard_release --release \
     && for t in gymidgard_debug gymidgard_tests; do gyllir build "midgard.$t" || exit 1; done \
     && gyllir build ymirfmt.cli --release \
