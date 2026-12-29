@@ -38,6 +38,8 @@ use ymirc::lint::optimizer::defuse;
 use ymirc::lint::smt::term;
 use ymirc::utils::format;
 
+use std::algorithm::sorting;
+
 /**
  * The versions of the memory at a point of a frame: two reads of a location in the same version
  * give the same value. It is never modified, a write giving a new one.
@@ -45,6 +47,9 @@ use ymirc::utils::format;
  * A place is what tells the locations apart, `<path>@<type>`: the names of the fields leading to
  * the location from the pointer, separated by dots, and the kind of the integer or the pointer it
  * holds, as `_data.len@u64`. The path is empty for a location a pointer points at directly.
+ *
+ * The locations in an immutable field of a class instance have versions of their own, a call
+ * changing none of them.
  * */
 pub class SmtMemory {
 
@@ -54,60 +59,116 @@ pub class SmtMemory {
     // The version the last write of every place gives the locations it may change, by place
     let _writes: [[c8] => usize];
 
+    // The version of the immutable locations no write in `_fixed` may change
+    let _fixedBase: usize;
+
+    // The version the last write of every place gives the immutable locations it may change, by place
+    let _fixed: [[c8] => usize];
+
     /**
      * @returns: the memory whose every location is in the version `base`
      * */
     pub self (base: usize)
         with _base = base
         , _writes = copy []
+        , _fixedBase = base
+        , _fixed = copy []
     {}
 
-    prv self (base: usize, writes: [[c8] => usize])
+    prv self (base: usize, writes: [[c8] => usize], fixedBase: usize, fixed: [[c8] => usize])
         with _base = base
         , _writes = writes
+        , _fixedBase = fixedBase
+        , _fixed = fixed
     {}
 
     /**
-     * @returns: the version of the locations of the place
+     * @returns: the version of the locations of the place, the immutable ones iif `isImmutable`
      * */
-    pub fn versionOf(self, place: [c8])-> usize {
-        let mut res = self._base;
-        for w, v in self._writes { if (v > res && mayAlias(w, place)) res = v; }
+    pub fn versionOf(self, place: [c8], isImmutable: bool = false)-> usize {
+        let mut res = if (isImmutable) { self._fixedBase } else { self._base };
+        for w, v in (if (isImmutable) { self._fixed } else { self._writes }) {
+            if (v > res && mayAlias(w, place)) res = v;
+        }
 
         res
+    }
+
+    /**
+     * @returns: a name two memories share only if every location has the same value in both
+     * */
+    pub fn name(self)-> [c8] {
+        format("%[%]%[%]", self._base, nameOf(self._writes), self._fixedBase, nameOf(self._fixed))
+    }
+
+    /**
+     * @returns: the memory once a call gave `version` to every location that is not immutable
+     * */
+    pub fn call(self, version: usize)-> &SmtMemory {
+        copy SmtMemory(version, copy [], self._fixedBase, self._fixed)
     }
 
     /**
      * @returns: the memory once a write to the place gave `version` to the locations it may change
      * */
     pub fn write(self, place: [c8], version: usize)-> &SmtMemory {
-        let mut writes: [[c8] => mut usize] = copy [];
-        for w, v in self._writes { writes[w] = v; }
-
-        writes[place] = version;
-        copy SmtMemory(self._base, writes)
+        copy SmtMemory(self._base, written(self._writes, place, version), self._fixedBase, written(self._fixed, place, version))
     }
 
     /**
      * @returns: the memory entering a block this one and `o` enter, the locations whose version differs taking `version`
      * */
     pub fn merge(self, o: &SmtMemory, version: usize)-> &SmtMemory {
-        if (self._base != o._base) return copy SmtMemory(version);
+        let (base, writes) = mergeWrites((self._base, self._writes), (o._base, o._writes), version);
+        let (fixedBase, fixed) = mergeWrites((self._fixedBase, self._fixed), (o._fixedBase, o._fixed), version);
 
-        let mut writes: [[c8] => mut usize] = copy [];
-        for w, v in self._writes { writes[w] = if (o.lastWrite(w) == v) { v } else { version }; }
-        for w, v in o._writes { writes[w] = if (self.lastWrite(w) == v) { v } else { version }; }
-
-        copy SmtMemory(self._base, writes)
+        copy SmtMemory(base, writes, fixedBase, fixed)
     }
 
-    /**
-     * @returns: the version the last write of the place gave, 0 if nothing writes it
-     * */
-    fn lastWrite(self, place: [c8])-> usize {
-        if let Ok(v) = self._writes[place] { v } else { 0us }
-    }
+}
 
+/**
+ * @returns: the writes, the last one of the place giving `version`
+ * */
+fn written(writes: [[c8] => usize], place: [c8], version: usize)-> [[c8] => usize] {
+    let mut res: [[c8] => mut usize] = copy [];
+    for w, v in writes { res[w] = v; }
+
+    res[place] = version;
+    res
+}
+
+/**
+ * @returns: the base and the writes entering a block from two others, the locations whose version differs taking `version`
+ * */
+fn mergeWrites(a: (usize, [[c8] => usize]), b: (usize, [[c8] => usize]), version: usize)-> (usize, [[c8] => usize]) {
+    if (a.0 != b.0) return (version, copy []);
+
+    let mut res: [[c8] => mut usize] = copy [];
+    for w, v in a.1 { res[w] = if (lastWrite(b.1, w) == v) { v } else { version }; }
+    for w, v in b.1 { res[w] = if (lastWrite(a.1, w) == v) { v } else { version }; }
+
+    (a.0, res)
+}
+
+/**
+ * @returns: the version the last write of the place gave, 0 if nothing writes it
+ * */
+fn lastWrite(writes: [[c8] => usize], place: [c8])-> usize {
+    if let Ok(v) = writes[place] { v } else { 0us }
+}
+
+/**
+ * @returns: the writes as a text, in the order of their places
+ * */
+fn nameOf(writes: [[c8] => usize])-> [c8] {
+    let mut places: [mut [c8]] = copy [w for w, _ in writes];
+    places = sort(alias places, |a, b| => a < b);
+
+    let mut res = "";
+    for p in places { res ~= format("%=% ", p, lastWrite(writes, p)); }
+
+    res
 }
 
 /**
