@@ -149,6 +149,8 @@ enum _yrt_type_ids {
     MAP          = 15,
     UNION_RECORD = 16,
     UNION_CLASS  = 17,
+    OPTION       = 18,
+    RANGE        = 19,
 };
 
 /*!
