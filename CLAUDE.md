@@ -421,5 +421,5 @@ uncaught. A `throw` inside a nested block that has its own `catch` handling all 
 does not count as crossing the guard, even though it's lexically inside one — see
 `ValueValidation::validateTryBlock` in `ymirc/src/ymirc/semantic/validator/value/validate.yr` and the
 `THROW_SCOPE_GUARD`/`THROW_SCOPE_GUARD_RETHROW` errors in `validator/errors.yr` for the
-distinction. `ValidationContext`'s `_inScopeGuard` flag is per function-frame, not per block, so
+distinction. The `guardLoc` of a `ForeignFrame` is per function-frame, not per block, so
 this had to be explicitly suspended/restored around caught try-bodies.
