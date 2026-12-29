@@ -397,7 +397,10 @@ The whole frontend is orchestrated by `Parser` (`ymirc/src/ymirc/parser.yr`), in
    loops, in a theory of `SmtTheory`: bounded integers by default, bitvectors with
    `-fsmt-bitvectors`. A location reached through a pointer is followed by the name of the pointer
    and its fields (`SmtMemory`): a write forgets the ones it may alias, a call that is not `@pure`
-   all of them.
+   all of them but the immutable fields of the class instances. Two calls of a `@pure` function on the
+   same arguments and memory are one value. A clause whose evaluation calls or branches is assumed
+   without being run (`ClauseFacts`, `lint/expander/contract/facts`): a block declaring its variables
+   and assuming what each is equal to, which the lowering removes whole.
 
    
 Cross-cutting: `ymirc/src/ymirc/errors` (the `ErrorMsg` type and its pretty-printing/formatting —
