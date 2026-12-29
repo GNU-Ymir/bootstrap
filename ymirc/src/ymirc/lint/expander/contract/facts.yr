@@ -1,0 +1,389 @@
+/*
+ * Declares ClauseFacts, writing the evaluation of a clause as assumptions.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::lint::expander::contract::facts
+ * @File: ymirc/lint/expander/contract/facts.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-29
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in facts;
+
+use ymirc::lexing::{keys, word};
+use ymirc::lint::node::{_, instr::_, type::_, value::_};
+use ymirc::lint::optimizer::defuse;
+
+/**
+ * Writes the instructions evaluating a clause known to hold as assumptions, for a clause whose
+ * evaluation calls or branches: it is never run, the lowering removing it whole.
+ *
+ * Its variables are declared and never assigned, an assumption stating what each of them is equal
+ * to, under the conditions of the jumps taken to reach its assignment. A branch panicking is
+ * never taken, the clause having been evaluated where it was checked.
+ * */
+pub class ClauseFacts {
+
+    // The location, the callee and the text of the clause, the ones of its assumptions
+    let _loc: &Word;
+    let _callee: [c8];
+    let _clause: [c8];
+
+    // The assumptions written so far
+    let mut _facts: [&YILInstr] = [];
+
+    // The variables the evaluation declares, by identifier
+    let mut _decls: [usize => mut &YILVarDecl] = copy [];
+
+    // The number of assignments of each of them, by identifier
+    let mut _counts: [usize => mut usize] = copy [];
+
+    // The paths each of them is assigned on, by identifier
+    let mut _assigned: [usize => mut [[(&YILValue, bool)]]] = copy [];
+
+    // The conditions of the jumps taken to reach the current instruction and whether each holds, none if nothing reaches it
+    let mut _path: ([(&YILValue, bool)])? = (copy [])?;
+
+    // The paths jumping to every label, by identifier
+    let mut _entering: [usize => mut [[(&YILValue, bool)]]] = copy [];
+
+    // The labels met so far
+    let mut _labels: [usize => mut ()] = copy [];
+
+    // The paths panicking
+    let mut _panics: [[(&YILValue, bool)]] = [];
+
+    // True iif the evaluation holds an instruction no assumption stands for
+    let mut _fails: bool = false;
+
+    /**
+     * @params:
+     *    - loc:    the location of the assumptions
+     *    - callee: the path of the function whose contract holds the clause
+     *    - clause: the clause as written
+     * */
+    pub self (loc: &Word, callee: [c8], clause: [c8])
+        with _loc = loc
+        , _callee = callee
+        , _clause = clause
+    {}
+
+    /**
+     * @params:
+     *    - instrs: the instructions evaluating the clause
+     *    - test:   its condition, read once they ran
+     * @returns: the block of the declarations and of the assumptions, none if the evaluation cannot be written with them
+     * */
+    pub fn write(mut self, instrs: [&YILInstr], test: &YILValue)-> (&YILInstr)? {
+        self:.count(instrs);
+        self:.walkList(instrs);
+        for l, _ in self._entering { if (l !in self._labels) self._fails = true; }
+
+        if let Ok(p) = self._path { self:.assume(p, test); }
+        if (self._fails || self._facts.len == 0us) return none;
+
+        let mut used: [usize => mut ()] = copy [];
+        for f in self._facts {
+            for v in defuse::allValues(f) { if let x: &YILVar = v { used[x.id] = (); } }
+        }
+
+        let mut res: [&YILInstr] = [];
+        for d in declsOf(instrs) { if (d.id in used) res ~= [d]; }
+
+        (copy YILBlock(self._loc, res ~ self._facts))?
+    }
+
+    /**
+     * @returns: the assumptions of a location holding a value, one per integer and per pointer
+     * */
+    pub fn equality(mut self, location: &YILValue, value: &YILValue)-> [&YILInstr] {
+        self:.equate(copy [], location, value);
+        self._facts
+    }
+
+    /**
+     * Count the assignments of every variable.
+     * */
+    fn count(mut self, instrs: [&YILInstr]) {
+        for i in instrs {
+            match i {
+                b: &YILBlock => { self:.count(b.instrs); }
+                a: &YILAffect => {
+                    if let v: &YILVar = a.left { self._counts[v.id] = defuse::countOf(self._counts, v.id) + 1us; }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /**
+     * Write a list of instructions.
+     * */
+    fn walkList(mut self, instrs: [&YILInstr]) {
+        for i in instrs {
+            if (self._fails) return;
+            self:.walk(i);
+        }
+    }
+
+    /**
+     * Write an instruction, on the path reaching it.
+     * */
+    fn walk(mut self, instr: &YILInstr) {
+        match instr {
+            v: &YILVarDecl => { self._decls[v.id] = v; return; }
+            b: &YILBlock => { self:.walkList(b.instrs); return; }
+            l: &YILLabel => { self:.enter(l.id); return; }
+            _ => {}
+        }
+
+        let path = if let Ok(p) = self._path { p } else { return; };
+        match instr {
+            a: &YILAffect => { self:.assign(path, a); }
+            o: &YILObligation => { self:.assume(path, o.test); }
+            a: &YILAssume => { if (!a.isHole && !a.isLeftOut) self:.assume(path, a.test); }
+            g: &YILGoto => { self:.leave(g.label.id, path); self._path = none; }
+            c: &YILCondJmp => {
+                self:.leave(c.then.id, path ~ [(c.cond, true)]);
+                self:.leave(c.else_.id, path ~ [(c.cond, false)]);
+                self._path = none;
+            }
+            c: &YILCall => {
+                if let n: &YILNameCallValue = c.content && defuse::runtimeNeverReturns(n.funcName) {
+                    self:.panics(path);
+                } else {
+                    self._fails = true;
+                }
+            }
+            _ => { self._fails = true; }
+        }
+    }
+
+    /**
+     * Record a jump to a label, which only goes forward.
+     * */
+    fn leave(mut self, label: usize, path: [(&YILValue, bool)]) {
+        if (label in self._labels) { self._fails = true; return; }
+
+        let entering = if let Ok(e) = self._entering[label] { e } else { [] };
+        self._entering[label] = entering ~ [path];
+    }
+
+    /**
+     * Enter a label, from the instruction before it and from the jumps to it.
+     * */
+    fn enter(mut self, label: usize) {
+        self._labels[label] = ();
+        let mut paths = if let Ok(e) = self._entering[label] { e } else { [] };
+        if let Ok(p) = self._path { paths ~= [p]; }
+
+        self._path = none;
+        if (paths.len == 0us) return;
+
+        if let Ok(p) = joined(paths, self._panics) { self._path = p?; }
+        else { self._fails = true; }
+    }
+
+    /**
+     * State that the path is never taken.
+     * */
+    fn panics(mut self, path: [(&YILValue, bool)]) {
+        self:.assume(path, copy YILIntValue(self._loc, YIL_UINT_8, 0us));
+        self._panics ~= [path];
+        self._path = none;
+    }
+
+    /**
+     * State what the variable an instruction assigns is equal to. Another assignment reached on
+     * the same path would contradict it. A variable assigned once is read on its path only, and is
+     * equal to its value on every path.
+     * */
+    fn assign(mut self, path: [(&YILValue, bool)], a: &YILAffect) {
+        if let v: &YILVar = a.left && v.id in self._decls {
+            let paths = if let Ok(p) = self._assigned[v.id] { p } else { [] };
+            for p in paths { if (!excludes(p, path)) { self._fails = true; return; } }
+
+            self._assigned[v.id] = paths ~ [path];
+            self:.equate(if (defuse::countOf(self._counts, v.id) == 1us) { copy [] } else { path }, v, a.right);
+        } else {
+            self._fails = true;
+        }
+    }
+
+    /**
+     * State that a location holds a value, field by field for a tuple.
+     * */
+    fn equate(mut self, path: [(&YILValue, bool)], left: &YILValue, right: &YILValue) {
+        match left.type {
+            _: &YILInt => {
+                if (right.type of YILInt) self:.assume(path, copy YILBinaryValue(self._loc, YIL_UINT_8, BinaryOperators::DEQUAL, left, right));
+            }
+            _: &YILPointer => {
+                if (path.len == 0us && right.type of YILPointer && isRead(right)) {
+                    self:.assume(path, copy YILBinaryValue(self._loc, YIL_UINT_8, BinaryOperators::DEQUAL, left, right));
+                }
+            }
+            tu: &YILTuple => {
+                if (hasCall(right) || (tu.isUnion && right of YILTupleValue)) return;
+                for i, inner in tu.inners {
+                    self:.equate(path, copy YILFieldValue(self._loc, inner, left, i), partOf(right, inner, i));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /**
+     * Write the assumption of a condition holding on the path, nothing if it calls a function whose result may change.
+     * */
+    fn assume(mut self, path: [(&YILValue, bool)], test: &YILValue) {
+        let mut res = test;
+        for i in 0us .. path.len {
+            let (cond, holds) = path[path.len - 1us - i];
+            let zero = copy YILIntValue(self._loc, cond.type, 0us);
+            let op = if (holds) { BinaryOperators::DEQUAL } else { BinaryOperators::NOT_EQUAL };
+            let skipped = copy YILBinaryValue(self._loc, YIL_UINT_8, op, cond, zero);
+            res = copy YILBinaryValue(self._loc, YIL_UINT_8, BinaryOperators::DPIPE, skipped, res);
+        }
+
+        if (!isStable(res)) return;
+        self._facts ~= [copy YILAssume(self._loc, res, self._callee, self._clause)];
+    }
+
+}
+
+/**
+ * @returns: the declarations of the instructions, the ones of the blocks they hold included
+ * */
+fn declsOf(instrs: [&YILInstr])-> [&YILVarDecl] {
+    let mut res: [&YILVarDecl] = [];
+    for i in instrs {
+        match i {
+            v: &YILVarDecl => { res ~= [v]; }
+            b: &YILBlock => { res ~= declsOf(b.instrs); }
+            _ => {}
+        }
+    }
+
+    res
+}
+
+/**
+ * @returns: true iif no execution takes both paths
+ * */
+fn excludes(a: [(&YILValue, bool)], b: [(&YILValue, bool)])-> bool {
+    for x in a {
+        for y in b { if (x.0 is y.0 && x.1 != y.1) return true; }
+    }
+
+    false
+}
+
+/**
+ * @returns: the path taken whenever one of the paths is, the ones of `never` being never taken, none if no path is
+ * */
+fn joined(paths: [[(&YILValue, bool)]], never: [[(&YILValue, bool)]])-> ([(&YILValue, bool)])? {
+    let mut res = paths;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0us .. res.len {
+            for o in res ~ never {
+                if (!isOpposite(res[i], o)) continue;
+
+                let short = res[i][0us .. $ - 1us];
+                let mut kept: [[(&YILValue, bool)]] = copy [short];
+                for p in res { if (!startsWith(p, short)) kept ~= [p]; }
+
+                res = kept;
+                changed = true;
+                break;
+            }
+
+            if (changed) break;
+        }
+    }
+
+    if (res.len == 1us) return (res[0us])?;
+
+    none
+}
+
+/**
+ * @returns: true iif the two paths only differ by the last jump, taken on one and not on the other
+ * */
+fn isOpposite(a: [(&YILValue, bool)], b: [(&YILValue, bool)])-> bool {
+    if (a.len != b.len || a.len == 0us) return false;
+
+    let x = a[$ - 1us], y = b[$ - 1us];
+    x.0 is y.0 && x.1 != y.1 && startsWith(a, b[0us .. $ - 1us])
+}
+
+/**
+ * @returns: true iif the path begins with the jumps of `start`
+ * */
+fn startsWith(path: [(&YILValue, bool)], start: [(&YILValue, bool)])-> bool {
+    if (path.len < start.len) return false;
+    for i, s in start { if (path[i].0 !is s.0 || path[i].1 != s.1) return false; }
+
+    true
+}
+
+/**
+ * @returns: the field of index `index` and of type `type` of a tuple
+ * */
+fn partOf(tuple: &YILValue, type: &YILType, index: usize)-> &YILValue {
+    if let t: &YILTupleValue = tuple && index < t.values.len { return t.values[index]; }
+
+    copy YILFieldValue(tuple.loc, type, tuple, index)
+}
+
+/**
+ * @returns: true iif the value, a pointer, is read from a location or returned by a call, no address nor literal
+ * */
+fn isRead(value: &YILValue)-> bool {
+    match value {
+        _: &YILVar => { true }
+        _: &YILFieldValue => { true }
+        _: &YILUnrefValue => { true }
+        _: &YILNameCallValue => { true }
+        _: &YILPtrCallValue => { true }
+        c: &YILCastValue => { isRead(c.value) }
+        b: &YILBinaryValue => { isRead(b.left) }
+        _ => { false }
+    }
+}
+
+/**
+ * @returns: true iif every function the value calls is pure
+ * */
+fn isStable(value: &YILValue)-> bool {
+    for v in defuse::subValues(value) {
+        if let n: &YILNameCallValue = v && !n.isPure { return false; }
+        if let p: &YILPtrCallValue = v && !p.isPure { return false; }
+    }
+
+    true
+}
