@@ -1,0 +1,181 @@
+/*
+ * Declares the FunctionFinder class, searching the modules declaring a function
+ * the scope of a call does not see.
+ *
+ * <hr>
+ *
+ * @Package: ymirc
+ * @Module: ymirc::semantic::declarator::finder
+ * @File: ymirc/semantic/declarator/finder.yr
+ * @Author(s):
+ *   - Emile Cadorel <ecadorel@gmail.com>
+ *
+ * @Created(YYYY-MM-DD): 2026-12-28
+ * @Copyright(C) 2021–2026 GNU-Ymir
+ * @License
+ *   ```text
+ *   This file is part of the Ymir language project.
+ *
+ *   Ymir is free software: you can redistribute it and/or modify it
+ *   under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   Ymir is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with Ymir.  If not, see <https://www.gnu.org/licenses/>.
+ *   ```
+ */
+
+in finder;
+
+use ymirc::global::common;
+use ymirc::lexing::keys;
+use ymirc::semantic::symbol;
+use ymirc::semantic::declarator::importable;
+use ymirc::syntax::{declaration::_, visitor};
+use ymirc::utils::string;
+
+use std::fs;
+use std::algorithm::sorting;
+
+/**
+ * Searches the public functions of a given name in the modules of the
+ * compilation. A module that is not loaded yet is read, but never declared: the
+ * search leaves the symbol table as it was.
+ */
+@final
+pub class FunctionFinder {
+
+    // The syntax trees already read by the session
+    let dmut _syntaxCache: &SyntaxCache;
+
+    // The name of the searched functions
+    let _name: [c8];
+
+    // The functions found, one per module
+    let mut _found: [ImportableFunction] = [];
+
+    /**
+     * @params:
+     *    - name:        the name of the functions to search
+     *    - syntaxCache: where the modules that are not loaded are read from
+     */
+    pub self (name: [c8], dmut syntaxCache: &SyntaxCache)
+        with _syntaxCache = alias syntaxCache
+        , _name = name
+    {}
+
+    /**
+     * @returns: the functions found, sorted by the path of their module
+     */
+    pub fn found(self)-> [ImportableFunction] {
+        let mut res: [mut ImportableFunction] = copy self._found;
+        sort(alias res, |x, y| => x.module.toStr(sep-> "::") < y.module.toStr(sep-> "::"));
+        res
+    }
+
+    /**
+     * Search the functions declared in a module, and in its submodules
+     * @params:
+     *    - module: the module to search, or the root of the packages
+     *    - scopes: the modules a scope must be inside of to use `module`
+     */
+    pub fn searchSymbol(mut self, module: &Symbol, scopes: [Path] = []) {
+        let path = module.path.asStdPath();
+        for s in module.allLocalSymbols(protection-> Protection::PRIVATE) {
+            let inner = if (s.protection == Protection::PUBLIC) { scopes } else { scopes ~ [path] };
+            match s {
+                f: &FunctionSymbol => {
+                    if (f.protection == Protection::PUBLIC) self:.searchFunction(f.decl, path, scopes);
+                }
+                t: &TemplateSymbol => {
+                    if (t.protection == Protection::PUBLIC) self:.searchFunction(t.decl, path, scopes);
+                }
+                m: &ModuleSymbol => { self:.searchSymbol(m, scopes-> inner); }
+                l: &LazyModuleSymbol => {
+                    self:.searchFile(l.importPath, l.packageDir, path.push(l.moduleName), inner);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /**
+     * Search the functions declared in a module that is not loaded
+     * @params:
+     *    - file:       the file of the module
+     *    - packageDir: the root directory of its package
+     *    - module:     the path of the module
+     *    - scopes:     the modules a scope must be inside of to use `module`
+     * @info: a file that cannot be read declares nothing, its errors are the ones of a `use` of it
+     */
+    fn searchFile(mut self, file: Path, packageDir: Path, module: Path, scopes: [Path]) {
+        {
+            let content = readSource(file);
+            if (!string::contains(content, self._name) && !string::contains(content, Keys::MOD ~ " ")) return {};
+
+            let (tree, _) = self._syntaxCache:.read(file);
+            self:.searchDecls(tree.decls, packageDir, module, scopes, Protection::PRIVATE);
+        } catch {
+            _ => {}
+        }
+    }
+
+    /**
+     * Search the functions among the declarations of a module that is not loaded
+     * @params:
+     *    - decls:      the declarations
+     *    - packageDir: the root directory of the package of the module
+     *    - module:     the path of the module
+     *    - scopes:     the modules a scope must be inside of to use `module`
+     *    - protection: the protection of the declarations
+     */
+    fn searchDecls(mut self, decls: [&Declaration], packageDir: Path, module: Path, scopes: [Path], protection: Protection) {
+        let inner = if (protection == Protection::PUBLIC) { scopes } else { scopes ~ [module] };
+        for d in decls match d {
+            b: &BlockDecl => {
+                self:.searchDecls(b.decls, packageDir, module, scopes, if (b.isSet) { protection } else { b.protection });
+            }
+            e: &ExternBlockDecl => { self:.searchDecls(e.decls, packageDir, module, scopes, protection); }
+            m: &ModuleDecl => {
+                self:.searchDecls(m.decls, packageDir, module.push(m.name.str), inner, Protection::PRIVATE);
+            }
+            i: &ImportDecl => {
+                let path = (if (i.isSibling) { module.parent() } else { module }).push(i.name.str);
+                self:.searchFile(packageDir.push(path).addExtension(CommonVars::YMIR_EXTENSION), packageDir, path, inner);
+            }
+            _ => {
+                if (protection == Protection::PUBLIC) self:.searchFunction(d, module, scopes);
+            }
+        }
+    }
+
+    /**
+     * Record a declaration if it is a function of the searched name with a
+     * parameter, unless its module already has one
+     * @params:
+     *    - decl:   the declaration
+     *    - module: the path of the module declaring it
+     *    - scopes: the modules a scope must be inside of to use `module`
+     */
+    fn searchFunction(mut self, decl: &Declaration, module: Path, scopes: [Path]) {
+        match decl {
+            t: &TemplateDecl => { self:.searchFunction(t.decl, module, scopes); }
+            t: &TaggedDecl => { self:.searchFunction(t.decl, module, scopes); }
+            f: &FunctionDecl => {
+                if (f.name.str != self._name || f.proto.params.len == 0us) return {};
+                for o in self._found {
+                    if (o.module == module) return {};
+                }
+
+                self._found ~= [ImportableFunction(module, f.name, scopes)];
+            }
+            _ => {}
+        }
+    }
+}
