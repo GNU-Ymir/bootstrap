@@ -44,9 +44,14 @@ use ymirc::lint::optimizer::copyprop;
 use ymirc::semantic::symbol;
 use ymirc::semantic::generator::{_, value::_, value::literal};
 use ymirc::semantic::generator::type::native;
+use ymirc::syntax::expression::literal;
 use ymirc::utils::format;
 
 use std::io;
+
+mod ::facts;
+
+def ClauseFacts: facts::ClauseFacts;
 
 /**
  * The suffix of the name of the frame checking the requires clauses of a function before calling
@@ -229,9 +234,9 @@ pub mod ContractExpander {
 
     /**
      * Expand the assumption of a clause, a fact for the optimizer that costs nothing at run
-     * time. A condition calling a function, or branching other than by a disjunction, is left
-     * out: its evaluation would stay in the frame once the assumption is removed. With `marked`,
-     * an assumption whose test is true stands for it.
+     * time. A condition calling a function, or branching other than by a disjunction, is
+     * assumed without being evaluated, cf. `ClauseFacts`. With `marked`, an assumption whose
+     * test is true stands for a condition left out.
      *
      * @params:
      *   - context:  the expansion context
@@ -245,21 +250,27 @@ pub mod ContractExpander {
      */
     pub fn finalizeAssumption(dmut context: &Expander, frameLoc: &Word, loc: &Word, callee: [c8], clause: ContractClause, ref mut list: StmtList, ref mut errors: [&ErrorMsg], marked: bool = false) {
         for c in conjunctsOf(clause) {
-            let mark = list.getMark();
-            let destroys = list.getToDestroyVars().len;
+            let mut inner = StmtList();
 
             context:.enterBlock();
-            let test = if let Ok(d) = ContractExpander::finalizeDisjunction(alias context, c.test, ref list) { d } else {
-                ContractExpander::finalizeTest(alias context, frameLoc, c, ref list, ref errors)
+            let test = if let Ok(d) = ContractExpander::finalizeDisjunction(alias context, c.test, ref inner) { d } else {
+                ContractExpander::finalizeTest(alias context, frameLoc, c, ref inner, ref errors)
             };
             context:.exitBlock();
 
-            if (isStraight(list.getInstrsFrom(mark)) && !hasCall(test)) {
-                list:.append(copy YILAssume(loc, test, callee, c.text));
-                continue;
+            if (!inner.hasDestroy) {
+                if (isStraight(inner.getInstrsFrom(0us)) && !hasCall(test)) {
+                    list:.append(inner);
+                    list:.append(copy YILAssume(loc, test, callee, c.text));
+                    continue;
+                }
+
+                if (!context.isInGenerator()) {
+                    let dmut facts = copy ClauseFacts(loc, callee, c.text);
+                    if let Ok(b) = facts:.write(inner[], test) { list:.append(b); continue; }
+                }
             }
 
-            if (list.getToDestroyVars().len == destroys) list:.truncate(mark);
             if marked list:.append(copy YILAssume(loc, copy YILIntValue(loc, YIL_UINT_8, 1us), callee, c.text));
         }
     }
@@ -276,7 +287,13 @@ pub mod ContractExpander {
     fn finalizeDisjunction(dmut context: &Expander, test: &Value, ref mut list: StmtList)-> (&YILValue)? {
         if let b: &LogicalBoolOperatorValue = test {
             let mut operands = StmtList();
-            if let Ok(v) = ContractExpander::finalizeOperand(alias context, b, ref operands) {
+
+            // a call expanded here would be read again by the evaluation replacing the one given up
+            context:.enterBlock();
+            let value = ContractExpander::finalizeOperand(alias context, b, ref operands);
+            context:.exitBlock();
+
+            if let Ok(v) = value {
                 list:.append(operands);
                 return v?;
             }
@@ -488,6 +505,38 @@ pub mod ContractExpander {
 
         ContractExpander::finalizeEnsuresHole(loc, result, ContractExpander::calleeName(proto), proto.contract.ensuresHole, ref list);
         context:.exitBlock();
+    }
+
+    /**
+     * Expand what the caller of the constructor of a record knows of the record: each immutable
+     * field initialized with an immutable parameter is equal to the argument.
+     *
+     * @params:
+     *   - context: the expansion context
+     *   - c:       the call
+     *   - result:  the record built
+     *   - args:    the arguments, already expanded
+     *   - list:    the statement list to append the assumptions to
+     */
+    pub fn finalizeFields(dmut context: &Expander, c: &CtorCallValue, result: &YILValue, args: [&YILValue], ref mut list: StmtList) {
+        let proto = c.delegate.proto;
+        if (!proto.classRef.sym.isStruct || c.type.isMovable || c.addParams.len != 0us || args.len != proto.params.len) return;
+        if (!context.isInAFrame() || context.isInGenerator()) return;
+
+        let ctor = if let s: &CtorSymbol = proto.sym { s.decl } else { return; };
+        for f in ctor.fields {
+            let name = if let v: &VarExpr = f.value { v.name.str } else { continue; };
+            for v in proto.classRef.localFields if v.name == f.name.str && !v.isMutable {
+                for i, p in proto.params if p.loc.str == name && !p.isMutable && !p.isReference && !p.isLazy {
+                    let type = context:.finalizeType(v.varType);
+                    if (type != args[i].type || !copyprop::isMovable(args[i])) continue;
+
+                    let field = copy YILFieldValue(c.loc, type, result, name-> v.name);
+                    let dmut facts = copy ClauseFacts(c.loc, ContractExpander::calleeName(proto), format("with % = %", v.name, name));
+                    for a in facts:.equality(field, args[i]) { list:.append(a); }
+                }
+            }
+        }
     }
 
     /**
